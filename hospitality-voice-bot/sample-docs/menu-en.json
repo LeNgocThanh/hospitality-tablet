@@ -1,0 +1,33 @@
+[
+  {
+    "name": "Vietnamese Beef Pho",
+    "description": "Traditional Vietnamese beef noodle soup with 12-hour bone broth, thinly sliced fresh beef, soft rice noodles. Served with fresh herbs, bean sprouts, lime, and chili.",
+    "price": "USD 5.50",
+    "ingredients": "Rice noodles, beef, beef bones, onion, ginger, cinnamon, star anise",
+    "note": "Can be made with less noodles or extra beef. Broth is gluten-free."
+  },
+  {
+    "name": "Grilled Pork Broken Rice",
+    "description": "Southern Vietnamese broken rice with honey-glazed grilled pork ribs, shredded pork skin with roasted rice powder, steamed egg cake. House-made sweet fish sauce.",
+    "price": "USD 5.00",
+    "note": "No preservatives. Add fried egg +USD 1.00."
+  },
+  {
+    "name": "Fresh Spring Rolls",
+    "description": "Light and refreshing rice paper rolls with poached shrimp, pork, vermicelli, fresh vegetables, perilla leaves. Served with hoisin sauce or sweet fish sauce.",
+    "price": "USD 4.00 / 2 rolls",
+    "note": "Low calorie, suitable for dietary needs. Gluten-free without vermicelli."
+  },
+  {
+    "name": "Hanoi Egg Coffee",
+    "description": "Iconic Hanoi specialty with rich egg cream foam over strong black coffee. Available hot or iced.",
+    "price": "USD 3.50",
+    "note": "Traditional recipe since 1946. Best enjoyed within 10 minutes."
+  },
+  {
+    "name": "Fresh Pineapple Ginger Juice",
+    "description": "Freshly pressed pineapple juice with fresh ginger and a hint of honey. Refreshing, aids digestion.",
+    "price": "USD 3.00",
+    "note": "No added sugar, no preservatives. Suitable for diabetics."
+  }
+]

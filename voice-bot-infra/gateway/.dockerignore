@@ -1,0 +1,14 @@
+node_modules
+dist
+.env
+.env.local
+test-inputs
+test-outputs
+*.wav
+*.mp3
+*.tar.gz
+.git
+.gitignore
+README.md
+scripts
+sample-docs

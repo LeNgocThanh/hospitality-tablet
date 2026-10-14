@@ -1,0 +1,721 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  Clock3,
+  History,
+  Minus,
+  Plus,
+  ReceiptText,
+  RefreshCw,
+  Shirt,
+  ShoppingBag,
+  Sparkles,
+  Trash2,
+  WashingMachine,
+  X,
+} from 'lucide-react';
+import { Badge, Button, Card, CardContent, CardHeader, Input, Sheet, SheetContent, SheetFooter, SheetHeader, Textarea, cn } from '@hospitality/ui';
+import {
+  DEFAULT_ROOM_NUMBER,
+  RUNTIME_APP_KEY,
+  RUNTIME_HOTEL_ID,
+  RUNTIME_LANG,
+  RUNTIME_SESSION_ID,
+  RUNTIME_SOURCE,
+  RUNTIME_SOURCE_TABLET_LABEL,
+  RUNTIME_TABLE_CODE,
+  type LaundryItem,
+  type LaundryOrder,
+  type LaundryPrice,
+  type LaundryVietqrPayment,
+  laundryApi,
+} from './api/client';
+
+type CartLine = { key: string; item: LaundryItem; price: LaundryPrice; quantity: number; note?: string };
+type Toast = { type: 'success' | 'error'; message: string };
+type ViewMode = 'catalog' | 'history';
+type VietqrState = { loading?: boolean; error?: string; data?: LaundryVietqrPayment };
+
+const HISTORY_KEY = `hospitality_laundry_history:${RUNTIME_SESSION_ID || 'default'}`;
+const APP_KEY = 'laundry';
+
+const SERVICE_LABEL: Record<string, string> = {
+  wash: 'Giặt',
+  dry_clean: 'Giặt khô',
+  iron: 'Là/Ủi',
+  wash_iron: 'Giặt + là',
+  express: 'Nhanh',
+};
+
+const STATUS_LABEL: Record<string, string> = {
+  submitted: 'Mới gửi',
+  accepted: 'Đã nhận',
+  processing: 'Đang xử lý',
+  ready: 'Sẵn sàng giao',
+  delivered: 'Đã giao',
+  completed: 'Hoàn thành',
+  cancelled: 'Đã hủy',
+};
+
+const STATUS_CLASS: Record<string, string> = {
+  submitted: 'border-blue-200 bg-blue-50 text-blue-700',
+  accepted: 'border-indigo-200 bg-indigo-50 text-indigo-700',
+  processing: 'border-amber-200 bg-amber-50 text-amber-700',
+  ready: 'border-emerald-200 bg-emerald-50 text-emerald-700',
+  delivered: 'border-cyan-200 bg-cyan-50 text-cyan-700',
+  completed: 'border-slate-200 bg-slate-100 text-slate-700',
+  cancelled: 'border-red-200 bg-red-50 text-red-700',
+};
+
+function pickText(value: string | Record<string, string> | undefined, lang = RUNTIME_LANG) {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  return value[lang] ?? value.vi ?? value.en ?? Object.values(value).find(Boolean) ?? '';
+}
+
+function money(value: string | number, currency = 'VND') {
+  return `${Number(value ?? 0).toLocaleString('vi-VN')} ${currency}`;
+}
+
+function formatDateTime(value?: string) {
+  if (!value) return '';
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) return '';
+  return parsed.toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' });
+}
+
+function miniAppPayload(extra?: Record<string, any>) {
+  return {
+    hotelId: RUNTIME_HOTEL_ID,
+    lang: RUNTIME_LANG,
+    source: RUNTIME_SOURCE,
+    sourceTabletLabel: RUNTIME_SOURCE_TABLET_LABEL,
+    roomNumber: DEFAULT_ROOM_NUMBER,
+    tableCode: RUNTIME_TABLE_CODE,
+    ...(extra ?? {}),
+  };
+}
+
+function postMiniAppEvent(event: string, payload?: Record<string, any>, action?: Record<string, any>) {
+  if (typeof window === 'undefined') return;
+  window.parent?.postMessage({
+    type: 'miniapp.event',
+    appKey: RUNTIME_APP_KEY || APP_KEY,
+    event,
+    sessionId: RUNTIME_SESSION_ID,
+    payload: miniAppPayload(payload),
+    action: {
+      refreshActivities: ['submitted', 'cancelled', 'completed', 'payment', 'status', 'updated'].some(keyword => event.includes(keyword)),
+      closeModal: false,
+      ...(action ?? {}),
+    },
+  }, '*');
+}
+
+function readHistory(): LaundryOrder[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeHistory(rows: LaundryOrder[]) {
+  if (typeof window === 'undefined') return;
+  localStorage.setItem(HISTORY_KEY, JSON.stringify(rows.slice(0, 20)));
+}
+
+export default function App() {
+  const [items, setItems] = useState<LaundryItem[]>([]);
+  const [prices, setPrices] = useState<LaundryPrice[]>([]);
+  const [cart, setCart] = useState<CartLine[]>([]);
+  const [history, setHistory] = useState<LaundryOrder[]>(() => readHistory());
+  const [viewMode, setViewMode] = useState<ViewMode>('catalog');
+  const [guestName, setGuestName] = useState('');
+  const [guestPhone, setGuestPhone] = useState('');
+  const [roomNumber, setRoomNumber] = useState(DEFAULT_ROOM_NUMBER);
+  const [note, setNote] = useState('');
+  const [cartOpen, setCartOpen] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [refreshingHistory, setRefreshingHistory] = useState(false);
+  const [cancellingId, setCancellingId] = useState('');
+  const [vietqrByOrderId, setVietqrByOrderId] = useState<Record<string, VietqrState>>({});
+  const [toast, setToast] = useState<Toast | null>(null);
+  const [lastOrderCode, setLastOrderCode] = useState('');
+
+  const pricesByItem = useMemo(() => {
+    return prices.reduce<Record<string, LaundryPrice[]>>((acc, price) => {
+      acc[price.itemId] = [...(acc[price.itemId] ?? []), price];
+      return acc;
+    }, {});
+  }, [prices]);
+
+  const quantityByKey = useMemo(() => {
+    return cart.reduce<Record<string, number>>((acc, line) => {
+      acc[line.key] = line.quantity;
+      return acc;
+    }, {});
+  }, [cart]);
+
+  const totalQuantity = cart.reduce((sum, line) => sum + line.quantity, 0);
+  const total = cart.reduce((sum, line) => sum + Number(line.price.price) * line.quantity, 0);
+
+  useEffect(() => {
+    postMiniAppEvent('miniapp.ready', { appKey: APP_KEY }, { refreshActivities: false });
+    loadCatalog();
+    refreshHistory(false);
+  }, []);
+
+  function saveHistory(rows: LaundryOrder[]) {
+    setHistory(rows);
+    writeHistory(rows);
+  }
+
+  function upsertHistory(order: LaundryOrder) {
+    saveHistory([order, ...history.filter(item => item.id !== order.id)]);
+  }
+
+  async function refreshHistory(showLoading = true) {
+    const source = readHistory();
+    if (!source.length) return;
+    if (showLoading) setRefreshingHistory(true);
+    try {
+      const rows = await Promise.all(source.map(order =>
+        laundryApi.getOrder(order.id, RUNTIME_SESSION_ID).then(res => res.data).catch(() => order),
+      ));
+      saveHistory(rows.sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? 0).getTime() - new Date(a.updatedAt ?? a.createdAt ?? 0).getTime()));
+    } finally {
+      setRefreshingHistory(false);
+    }
+  }
+
+  async function loadCatalog() {
+    setLoading(true);
+    try {
+      const res = await laundryApi.catalog();
+      setItems(res.data.items ?? []);
+      setPrices(res.data.prices ?? []);
+    } catch {
+      postMiniAppEvent('miniapp.error', {
+        code: 'LAUNDRY_CATALOG_LOAD_FAILED',
+        message: 'Không tải được bảng giá giặt là.',
+      }, { refreshActivities: false });
+      setToast({ type: 'error', message: 'Không tải được bảng giá giặt là.' });
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function addToCart(item: LaundryItem, price: LaundryPrice) {
+    const key = `${item.id}:${price.id}`;
+    setCart(prev => {
+      const existing = prev.find(line => line.key === key);
+      if (existing) return prev.map(line => line.key === key ? { ...line, quantity: line.quantity + 1 } : line);
+      return [...prev, { key, item, price, quantity: 1 }];
+    });
+  }
+
+  function changeQty(key: string, delta: number) {
+    setCart(prev => prev
+      .map(line => line.key === key ? { ...line, quantity: Math.max(0, line.quantity + delta) } : line)
+      .filter(line => line.quantity > 0));
+  }
+
+  function removeLine(key: string) {
+    setCart(prev => prev.filter(line => line.key !== key));
+  }
+
+  async function submitOrder() {
+    if (!cart.length) return;
+    setSubmitting(true);
+    try {
+      const res = await laundryApi.createOrder({
+        guestName,
+        guestPhone,
+        roomNumber,
+        note,
+        sessionId: RUNTIME_SESSION_ID,
+        lines: cart.map(line => ({
+          itemId: line.item.id,
+          priceId: line.price.id,
+          serviceType: line.price.serviceType,
+          quantity: line.quantity,
+          note: line.note,
+        })),
+      });
+      setLastOrderCode(res.data.orderCode);
+      setCart([]);
+      setCartOpen(false);
+      upsertHistory(res.data);
+      setViewMode('history');
+      setToast({ type: 'success', message: `Đã gửi yêu cầu ${res.data.orderCode}. Bộ phận giặt là sẽ xử lý.` });
+      postMiniAppEvent('laundry_order.submitted', {
+        orderId: res.data.id,
+        orderCode: res.data.orderCode,
+        status: res.data.status,
+        total: res.data.total,
+        currency: res.data.currency,
+      });
+    } catch {
+      postMiniAppEvent('miniapp.error', {
+        code: 'LAUNDRY_ORDER_CREATE_FAILED',
+        message: 'Không gửi được yêu cầu giặt là.',
+      }, { refreshActivities: false });
+      setToast({ type: 'error', message: 'Không gửi được yêu cầu giặt là.' });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function cancelOrder(order: LaundryOrder) {
+    if (order.status !== 'submitted') return;
+    const reason = window.prompt('Lý do hủy yêu cầu này là gì?');
+    if (reason === null) return;
+    setCancellingId(order.id);
+    try {
+      const res = await laundryApi.cancelOrder(order.id, { sessionId: RUNTIME_SESSION_ID, reason: reason.trim() || undefined });
+      upsertHistory(res.data);
+      setToast({ type: 'success', message: `Đã hủy yêu cầu ${res.data.orderCode}.` });
+      postMiniAppEvent('laundry_order.cancelled', {
+        orderId: res.data.id,
+        orderCode: res.data.orderCode,
+        status: res.data.status,
+      });
+    } catch {
+      postMiniAppEvent('miniapp.error', {
+        code: 'LAUNDRY_ORDER_CANCEL_FAILED',
+        message: 'Không thể hủy yêu cầu lúc này.',
+        orderId: order.id,
+        orderCode: order.orderCode,
+      }, { refreshActivities: false });
+      setToast({ type: 'error', message: 'Không thể hủy yêu cầu lúc này.' });
+    } finally {
+      setCancellingId('');
+    }
+  }
+
+  async function loadVietqr(order: LaundryOrder) {
+    setVietqrByOrderId(current => ({ ...current, [order.id]: { loading: true } }));
+    try {
+      const res = await laundryApi.getVietqr(order.id, RUNTIME_SESSION_ID);
+      setVietqrByOrderId(current => ({ ...current, [order.id]: { data: res.data } }));
+      postMiniAppEvent('laundry_order.payment.updated', {
+        orderId: order.id,
+        orderCode: order.orderCode,
+        paymentStatus: res.data.paid ? 'paid' : order.paymentStatus ?? 'unpaid',
+        transactionId: res.data.transactionId,
+        transactionStatus: res.data.transactionStatus,
+      });
+      if (!res.data.enabled && !res.data.paid) {
+        setToast({ type: 'error', message: 'Khách sạn chưa bật VietQR cho dịch vụ giặt là.' });
+      }
+    } catch {
+      setVietqrByOrderId(current => ({ ...current, [order.id]: { error: 'Không tạo được mã VietQR.' } }));
+      postMiniAppEvent('miniapp.error', {
+        code: 'LAUNDRY_VIETQR_CREATE_FAILED',
+        message: 'Không tạo được mã VietQR cho order này.',
+        orderId: order.id,
+        orderCode: order.orderCode,
+      }, { refreshActivities: false });
+      setToast({ type: 'error', message: 'Không tạo được mã VietQR cho order này.' });
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-[radial-gradient(circle_at_top_left,#eef2ff,transparent_36%),linear-gradient(180deg,#f8fafc,#eef2ff)] pb-28 text-slate-950">
+      {toast && (
+        <div className="fixed left-3 right-3 top-3 z-50 mx-auto max-w-xl">
+          <div className={cn('rounded-2xl px-4 py-3 text-white shadow-xl ring-1 ring-white/20', toast.type === 'success' ? 'bg-emerald-600' : 'bg-red-600')}>
+            <div className="flex items-center gap-2">
+              {toast.type === 'success' ? <CheckCircle2 className="h-5 w-5" /> : <WashingMachine className="h-5 w-5" />}
+              <span className="text-sm font-semibold">{toast.message}</span>
+              <button className="ml-auto rounded-full p-1 hover:bg-white/10" onClick={() => setToast(null)}><X className="h-4 w-4" /></button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <header className="sticky top-0 z-30 border-b border-white/70 bg-white/85 px-4 py-3 shadow-sm backdrop-blur-xl">
+        <div className="mx-auto max-w-xl">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-indigo-600 text-white shadow-lg shadow-indigo-200">
+                <WashingMachine className="h-6 w-6" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold uppercase tracking-[0.22em] text-indigo-500">Laundry service</p>
+                <h1 className="truncate text-xl font-bold text-slate-950">Giặt là</h1>
+              </div>
+            </div>
+            <Button
+              onClick={() => viewMode === 'history' ? refreshHistory() : loadCatalog()}
+              variant="outline"
+              size="icon"
+              aria-label="Làm mới"
+            >
+              <RefreshCw className={cn('h-5 w-5', refreshingHistory && 'animate-spin')} />
+            </Button>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-1 rounded-2xl border border-slate-200 bg-slate-100 p-1">
+            <button type="button" onClick={() => setViewMode('catalog')} className={cn('rounded-xl px-3 py-2.5 text-sm font-bold transition', viewMode === 'catalog' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-500')}>
+              Bảng giá
+            </button>
+            <button type="button" onClick={() => { setViewMode('history'); refreshHistory(false); }} className={cn('rounded-xl px-3 py-2.5 text-sm font-bold transition', viewMode === 'history' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-500')}>
+              Lịch sử ({history.length})
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-xl space-y-4 p-4">
+        {lastOrderCode && (
+          <div className="rounded-3xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800 shadow-sm">
+            Order gần nhất: <strong>{lastOrderCode}</strong>
+          </div>
+        )}
+
+        {viewMode === 'history' ? (
+          <HistoryList orders={history} cancellingId={cancellingId} vietqrByOrderId={vietqrByOrderId} onCancel={cancelOrder} onVietqr={loadVietqr} />
+        ) : loading ? (
+          <LoadingCard />
+        ) : items.length === 0 ? (
+          <EmptyCatalog />
+        ) : (
+          <div className="space-y-3">
+            <Card className="border-indigo-100 bg-white/80">
+              <CardContent>
+              <div className="flex items-center gap-3">
+                <div className="grid h-10 w-10 place-items-center rounded-2xl bg-indigo-50 text-indigo-600">
+                  <Sparkles className="h-5 w-5" />
+                </div>
+                <div>
+                  <p className="text-sm font-bold text-slate-950">Chọn đồ cần giặt</p>
+                  <p className="text-xs text-slate-500">Bấm “Thêm” để chọn đồ. Giỏ chỉ mở khi bạn bấm “Thanh toán”.</p>
+                </div>
+              </div>
+              </CardContent>
+            </Card>
+
+            {items.map(item => (
+              <Card key={item.id} className="overflow-hidden">
+                <CardHeader className="flex flex-row items-start gap-3">
+                  <div className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-slate-100 text-slate-700">
+                    <Shirt className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h2 className="truncate text-base font-bold text-slate-950">{pickText(item.name)}</h2>
+                    {item.description && <p className="mt-1 text-sm text-slate-500">{pickText(item.description)}</p>}
+                  </div>
+                </CardHeader>
+
+                <div className="divide-y divide-slate-100">
+                  {(pricesByItem[item.id] ?? []).map(price => {
+                    const key = `${item.id}:${price.id}`;
+                    const selectedQty = quantityByKey[key] ?? 0;
+                    return (
+                      <div key={price.id} className="flex items-center justify-between gap-3 px-4 py-3">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="font-semibold text-slate-900">{SERVICE_LABEL[price.serviceType] ?? price.serviceType}</p>
+                            {selectedQty > 0 && <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-bold text-indigo-700">Đã chọn x{selectedQty}</span>}
+                          </div>
+                          <p className="mt-0.5 text-sm text-slate-500">{money(price.price, price.currency)}</p>
+                        </div>
+                        <Button
+                          onClick={() => addToCart(item, price)}
+                          variant="secondary"
+                          size="sm"
+                          className="shrink-0 bg-slate-950 text-white hover:bg-slate-800"
+                        >
+                          <Plus className="h-4 w-4" />
+                          Thêm
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </Card>
+            ))}
+          </div>
+        )}
+      </main>
+
+      <CheckoutBar totalQuantity={totalQuantity} total={total} onOpen={() => setCartOpen(true)} />
+
+      {cartOpen && (
+        <CartSheet
+          cart={cart}
+          total={total}
+          totalQuantity={totalQuantity}
+          guestName={guestName}
+          guestPhone={guestPhone}
+          roomNumber={roomNumber}
+          note={note}
+          submitting={submitting}
+          onClose={() => setCartOpen(false)}
+          onChangeQty={changeQty}
+          onRemove={removeLine}
+          onGuestNameChange={setGuestName}
+          onGuestPhoneChange={setGuestPhone}
+          onRoomNumberChange={setRoomNumber}
+          onNoteChange={setNote}
+          onSubmit={submitOrder}
+        />
+      )}
+    </div>
+  );
+}
+
+function LoadingCard() {
+  return (
+    <div className="rounded-3xl border border-slate-200 bg-white p-8 text-center text-slate-500 shadow-sm">
+      <RefreshCw className="mx-auto mb-3 h-8 w-8 animate-spin text-indigo-500" />
+      Đang tải bảng giá...
+    </div>
+  );
+}
+
+function EmptyCatalog() {
+  return (
+    <div className="rounded-3xl border border-dashed border-slate-300 bg-white p-8 text-center text-slate-500 shadow-sm">
+      <WashingMachine className="mx-auto mb-3 h-9 w-9 text-slate-300" />
+      Khách sạn chưa cấu hình bảng giá giặt là.
+    </div>
+  );
+}
+
+function CheckoutBar({ totalQuantity, total, onOpen }: { totalQuantity: number; total: number; onOpen: () => void }) {
+  return (
+    <div className="fixed inset-x-0 bottom-0 z-30 border-t border-white/70 bg-white/90 p-3 backdrop-blur-xl">
+      <div className="mx-auto max-w-xl">
+        <Button
+          onClick={onOpen}
+          size="lg"
+          className={cn(
+            'flex w-full justify-between',
+            totalQuantity > 0 ? 'bg-indigo-600 text-white shadow-indigo-200' : 'bg-slate-900 text-white shadow-slate-200',
+          )}
+        >
+          <span className="flex items-center gap-2 font-bold">
+            <ShoppingBag className="h-5 w-5" />
+            Thanh toán · {totalQuantity} món
+          </span>
+          <span className="font-bold">{money(total)}</span>
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function CartSheet({
+  cart,
+  total,
+  totalQuantity,
+  guestName,
+  guestPhone,
+  roomNumber,
+  note,
+  submitting,
+  onClose,
+  onChangeQty,
+  onRemove,
+  onGuestNameChange,
+  onGuestPhoneChange,
+  onRoomNumberChange,
+  onNoteChange,
+  onSubmit,
+}: {
+  cart: CartLine[];
+  total: number;
+  totalQuantity: number;
+  guestName: string;
+  guestPhone: string;
+  roomNumber: string;
+  note: string;
+  submitting: boolean;
+  onClose: () => void;
+  onChangeQty: (key: string, delta: number) => void;
+  onRemove: (key: string) => void;
+  onGuestNameChange: (value: string) => void;
+  onGuestPhoneChange: (value: string) => void;
+  onRoomNumberChange: (value: string) => void;
+  onNoteChange: (value: string) => void;
+  onSubmit: () => void;
+}) {
+  return (
+    <Sheet open onClose={onClose}>
+        <SheetHeader>
+          <div className="mx-auto mb-3 h-1.5 w-12 rounded-full bg-slate-200" />
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-bold text-slate-950">Giỏ giặt là</h2>
+              <p className="text-sm text-slate-500">{totalQuantity} món · {money(total)}</p>
+            </div>
+            <Button variant="secondary" size="icon" className="rounded-full" onClick={onClose}>
+              <ChevronDown className="h-5 w-5" />
+            </Button>
+          </div>
+        </SheetHeader>
+
+        <SheetContent>
+          <div className="space-y-3">
+            {cart.length === 0 ? (
+              <div className="rounded-3xl border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-sm text-slate-500">
+                Chưa có đồ trong giỏ.
+              </div>
+            ) : cart.map(line => (
+              <div key={line.key} className="rounded-3xl border border-slate-200 bg-slate-50 p-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-bold text-slate-900">{pickText(line.item.name)}</p>
+                    <p className="mt-1 text-sm text-slate-500">{SERVICE_LABEL[line.price.serviceType]} · {money(line.price.price, line.price.currency)}</p>
+                  </div>
+                  <Button onClick={() => onRemove(line.key)} variant="outline" size="icon" className="rounded-full text-red-500">
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
+                </div>
+                <div className="mt-3 flex items-center justify-between">
+                  <span className="text-sm font-semibold text-slate-500">Số lượng</span>
+                  <div className="flex items-center gap-2">
+                    <Button onClick={() => onChangeQty(line.key, -1)} variant="outline" size="icon" className="rounded-full"><Minus className="h-4 w-4" /></Button>
+                    <span className="w-8 text-center font-bold">{line.quantity}</span>
+                    <Button onClick={() => onChangeQty(line.key, 1)} variant="outline" size="icon" className="rounded-full"><Plus className="h-4 w-4" /></Button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-5 rounded-3xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="mb-3 flex items-center gap-2">
+              <ReceiptText className="h-5 w-5 text-indigo-600" />
+              <h3 className="font-bold text-slate-950">Thông tin nhận đồ</h3>
+            </div>
+            <div className="grid gap-3">
+              <Input placeholder="Tên khách" value={guestName} onChange={e => onGuestNameChange(e.target.value)} />
+              <div className="grid grid-cols-2 gap-3">
+                <Input placeholder="Số điện thoại" value={guestPhone} onChange={e => onGuestPhoneChange(e.target.value)} />
+                <Input placeholder="Phòng" value={roomNumber} onChange={e => onRoomNumberChange(e.target.value)} />
+              </div>
+              <Textarea placeholder="Ghi chú: cần lấy trước 18h, đồ dễ phai màu..." value={note} onChange={e => onNoteChange(e.target.value)} />
+            </div>
+          </div>
+        </SheetContent>
+
+        <SheetFooter>
+          <div className="mb-3 flex items-center justify-between">
+            <span className="text-sm font-semibold text-slate-500">Tổng tạm tính</span>
+            <strong className="text-2xl text-slate-950">{money(total)}</strong>
+          </div>
+          <Button disabled={!cart.length || submitting} onClick={onSubmit} size="lg" className="w-full">
+            {submitting ? 'Đang gửi...' : 'Gửi yêu cầu giặt là'}
+          </Button>
+        </SheetFooter>
+    </Sheet>
+  );
+}
+
+function HistoryList({ orders, cancellingId, vietqrByOrderId, onCancel, onVietqr }: {
+  orders: LaundryOrder[];
+  cancellingId: string;
+  vietqrByOrderId: Record<string, VietqrState>;
+  onCancel: (order: LaundryOrder) => void;
+  onVietqr: (order: LaundryOrder) => void;
+}) {
+  if (!orders.length) {
+    return (
+      <div className="rounded-3xl border border-dashed border-slate-300 bg-white p-8 text-center text-slate-500 shadow-sm">
+        <History className="mx-auto mb-3 h-8 w-8 text-slate-300" />
+        Chưa có lịch sử đặt giặt là trên thiết bị này.
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-3">
+      {orders.map(order => (
+        <div key={order.id} className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm">
+          {(() => {
+            const vietqr = vietqrByOrderId[order.id];
+            return (
+              <>
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">Order</p>
+              <h2 className="text-lg font-bold text-slate-950">{order.orderCode}</h2>
+              <p className="mt-1 inline-flex items-center gap-1 text-sm text-slate-500"><Clock3 className="h-4 w-4" /> {formatDateTime(order.updatedAt ?? order.createdAt)}</p>
+            </div>
+            <Badge className={STATUS_CLASS[order.status] ?? 'border-slate-200 bg-slate-100 text-slate-700'}>
+              {STATUS_LABEL[order.status] ?? order.status}
+            </Badge>
+          </div>
+          <div className="mt-3 rounded-2xl bg-slate-50 p-3 text-sm">
+            <div className="flex justify-between gap-3">
+              <span className="text-slate-500">Phòng/khách</span>
+              <span className="font-semibold text-slate-900">{[order.roomNumber ? `Phòng ${order.roomNumber}` : '', order.guestName].filter(Boolean).join(' · ') || '—'}</span>
+            </div>
+            <div className="mt-2 flex justify-between gap-3">
+              <span className="text-slate-500">Tổng tiền</span>
+              <span className="font-semibold text-slate-900">{money(order.total, order.currency)}</span>
+            </div>
+          </div>
+          {Boolean(order.lines?.length) && (
+            <div className="mt-3 space-y-2">
+              {order.lines?.map(line => (
+                <div key={line.id} className="rounded-2xl border border-slate-100 px-3 py-2 text-sm">
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="font-semibold text-slate-900">{pickText(line.itemSnapshot?.name)} x{line.quantity}</span>
+                    <span className="shrink-0 text-slate-500">{money(line.lineTotal, order.currency)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {order.paymentStatus !== 'paid' && order.status !== 'cancelled' && (
+            <div className="mt-3 rounded-2xl border border-indigo-100 bg-indigo-50 p-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-bold text-indigo-900">Thanh toán VietQR</p>
+                  <p className="text-xs text-indigo-700">Tạo mã QR đúng theo order {order.orderCode}.</p>
+                </div>
+                <Button type="button" variant="secondary" size="sm" onClick={() => onVietqr(order)} disabled={vietqr?.loading}>
+                  {vietqr?.loading ? 'Đang tạo...' : 'Hiện QR'}
+                </Button>
+              </div>
+              {vietqr?.error && <p className="mt-2 text-sm font-semibold text-red-600">{vietqr.error}</p>}
+              {vietqr?.data?.enabled && (
+                <div className="mt-3 grid gap-3 rounded-2xl bg-white p-3 text-sm">
+                  {vietqr.data.qrImageUrl && <img src={vietqr.data.qrImageUrl} alt="VietQR giặt là" className="mx-auto h-56 w-56 rounded-2xl border object-contain" />}
+                  <div className="space-y-1 text-slate-700">
+                    <p><span className="text-slate-500">Ngân hàng:</span> <strong>{vietqr.data.bankCode}</strong></p>
+                    <p><span className="text-slate-500">Tài khoản:</span> <strong>{vietqr.data.accountNo}</strong>{vietqr.data.accountName ? ` · ${vietqr.data.accountName}` : ''}</p>
+                    <p><span className="text-slate-500">Số tiền:</span> <strong>{money(vietqr.data.amount ?? order.total, vietqr.data.currency ?? order.currency)}</strong></p>
+                    <p><span className="text-slate-500">Nội dung:</span> <strong>{vietqr.data.transferContent}</strong></p>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+          {order.status === 'submitted' && (
+            <Button
+              type="button"
+              onClick={() => onCancel(order)}
+              disabled={cancellingId === order.id}
+              variant="destructive"
+              className="mt-3 w-full"
+            >
+              {cancellingId === order.id ? 'Đang hủy...' : 'Hủy yêu cầu'}
+            </Button>
+          )}
+              </>
+            );
+          })()}
+        </div>
+      ))}
+    </div>
+  );
+}

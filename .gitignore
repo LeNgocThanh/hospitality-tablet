@@ -1,0 +1,99 @@
+# Environment variables and local secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.template
+!.env.*.template
+
+# Credentials, private keys, and certificates
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+**/credentials.json
+**/service-account*.json
+**/service_account*.json
+**/*secret*.json
+
+# Dependencies
+node_modules/
+.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# Build outputs and framework caches
+dist/
+dist-ssr/
+build/
+out/
+.next/
+.expo/
+.turbo/
+.cache/
+web-build/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+expo-env.d.ts
+
+# Generated native projects
+**/ios/
+**/android/
+.kotlin/
+
+# Runtime data and test artifacts
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+test-outputs/
+test-inputs/
+uploads/
+tmp/
+temp/
+*.wav
+*.mp3
+emb.json
+
+# Local databases and backups
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.backup
+*.bak
+*.tar.gz
+
+# IDE and operating-system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*.orig.*
+
+# Hosting and local tooling
+.vercel/
+.cursor/
+.roo/
+.metro-health-check*
+
+# Preserved history from repositories consolidated into this monorepo
+**/.git.standalone-backup/

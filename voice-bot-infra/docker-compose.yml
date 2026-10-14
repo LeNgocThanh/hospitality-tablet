@@ -1,0 +1,115 @@
+services:
+
+  # ─────────────────────────────────────────────
+  #  faster-whisper  —  STT  (port 9000)
+  # ─────────────────────────────────────────────
+  faster-whisper:
+    image: fedirz/faster-whisper-server:latest-cuda
+    container_name: faster-whisper
+    restart: unless-stopped
+    ports:
+      - "9000:8000"
+    environment:
+      WHISPER__MODEL: large-v3
+      WHISPER__DEVICE: cuda
+      WHISPER__COMPUTE_TYPE: int8_float16
+      WHISPER__LANGUAGE: null
+      WHISPER__VAD_FILTER: "true"
+      WHISPER__WORD_TIMESTAMPS: "false"
+    volumes:
+      - faster-whisper-models:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+    networks:
+      - voice-bot-net
+
+  # ─────────────────────────────────────────────
+  #  piper-tts  —  TTS  (port 5500)
+  # ─────────────────────────────────────────────
+  piper-tts:
+    build:
+      context: ./piper
+      dockerfile: Dockerfile
+    container_name: piper-tts
+    restart: unless-stopped
+    ports:
+      - "5500:5500"
+    volumes:
+      - piper-voices:/app/voices
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5500/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - voice-bot-net
+
+  # ─────────────────────────────────────────────
+  #  Redis  —  Session store  (port 6379)
+  # ─────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: redis-vbot
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --save 60 1
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - voice-bot-net
+
+volumes:
+  faster-whisper-models:
+    driver: local
+  piper-voices:
+    driver: local
+  postgres-data:
+    driver: local
+  redis-data:
+    driver: local
+
+networks:
+  voice-bot-net:
+    name: voice-bot-net
+    driver: bridge
+
+  # ─────────────────────────────────────────────
+  #  PostgreSQL  —  analytics + hotel data
+  # ─────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres-vbot
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER:     vbot
+      POSTGRES_PASSWORD: vbot123
+      POSTGRES_DB:       hospitality_vbot
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vbot -d hospitality_vbot"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - voice-bot-net

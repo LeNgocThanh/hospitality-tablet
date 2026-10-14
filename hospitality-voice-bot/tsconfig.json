@@ -1,0 +1,124 @@
+{
+  "compilerOptions": {
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "esModuleInterop": true,
+    "declaration": true,
+    "removeComments": true,
+    "emitDecoratorMetadata": true,
+    "experimentalDecorators": true,
+    "allowSyntheticDefaultImports": true,
+    "target": "ES2021",
+    "sourceMap": true,
+    "outDir": "./dist",
+    "baseUrl": "./",
+    "incremental": true,
+    "skipLibCheck": true,
+    "strictNullChecks": false,
+    "noImplicitAny": false,
+    "paths": {
+      "@app/shared": [
+        "libs/shared/src/index.ts"
+      ],
+      "@app/shared/*": [
+        "libs/shared/src/*"
+      ],
+      "@app/stt": [
+        "libs/stt/src/index.ts"
+      ],
+      "@app/stt/*": [
+        "libs/stt/src/*"
+      ],
+      "@app/tts": [
+        "libs/tts/src/index.ts"
+      ],
+      "@app/tts/*": [
+        "libs/tts/src/*"
+      ],
+      "@app/llm": [
+        "libs/llm/src/index.ts"
+      ],
+      "@app/llm/*": [
+        "libs/llm/src/*"
+      ],
+      "@app/rag": [
+        "libs/rag/src/index.ts"
+      ],
+      "@app/rag/*": [
+        "libs/rag/src/*"
+      ],
+      "@app/hotel": [
+        "libs/hotel/src/index.ts"
+      ],
+      "@app/hotel/*": [
+        "libs/hotel/src/*"
+      ],
+      "@app/analytics": [
+        "libs/analytics/src/index.ts"
+      ],
+      "@app/analytics/*": [
+        "libs/analytics/src/*"
+      ],
+      "@app/webhook": [
+        "libs/webhook/src/index.ts"
+      ],
+      "@app/webhook/*": [
+        "libs/webhook/src/*"
+      ],
+      "@app/scenario": [
+        "libs/scenario/src/index.ts"
+      ],
+      "@app/scenario/*": [
+        "libs/scenario/src/*"
+      ],
+      "@app/restaurant": [
+        "libs/restaurant/src/index.ts"
+      ],
+      "@app/restaurant/*": [
+        "libs/restaurant/src/*"
+      ],
+      "@app/laundry": [
+        "libs/laundry/src/index.ts"
+      ],
+      "@app/laundry/*": [
+        "libs/laundry/src/*"
+      ],
+      "@app/transport": [
+        "libs/transport/src/index.ts"
+      ],
+      "@app/transport/*": [
+        "libs/transport/src/*"
+      ],
+      "@app/maintenance": [
+        "libs/maintenance/src/index.ts"
+      ],
+      "@app/maintenance/*": [
+        "libs/maintenance/src/*"
+      ],
+      "@app/lost-found": [
+        "libs/lost-found/src/index.ts"
+      ],
+      "@app/lost-found/*": [
+        "libs/lost-found/src/*"
+      ],
+      "@app/expense": [
+        "libs/expense/src/index.ts"
+      ],
+      "@app/expense/*": [
+        "libs/expense/src/*"
+      ],
+      "@app/vietqr": [
+        "libs/vietqr/src/index.ts"
+      ],
+      "@app/vietqr/*": [
+        "libs/vietqr/src/*"
+      ],
+      "@app/signage": [
+        "libs/signage/src/index.ts"
+      ],
+      "@app/signage/*": [
+        "libs/signage/src/*"
+      ]
+    }
+  }
+}

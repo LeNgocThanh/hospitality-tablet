@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json.schemastore.org/nest-cli",
+  "collection": "@nestjs/schematics",
+  "sourceRoot": "apps/gateway/src",
+  "compilerOptions": {
+    "deleteOutDir": true,
+    "webpack": true,
+    "tsConfigPath": "apps/gateway/tsconfig.app.json"
+  },
+  "monorepo": true,
+  "root": "apps/gateway",
+  "projects": {
+    "gateway": {
+      "type": "application",
+      "root": "apps/gateway",
+      "entryFile": "main",
+      "sourceRoot": "apps/gateway/src",
+      "compilerOptions": {
+        "webpack": true,
+        "tsConfigPath": "apps/gateway/tsconfig.app.json"
+      }
+    },
+    "stt": {
+      "type": "library",
+      "root": "libs/stt",
+      "entryFile": "index",
+      "sourceRoot": "libs/stt/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/stt/tsconfig.lib.json"
+      }
+    },
+    "tts": {
+      "type": "library",
+      "root": "libs/tts",
+      "entryFile": "index",
+      "sourceRoot": "libs/tts/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/tts/tsconfig.lib.json"
+      }
+    },
+    "llm": {
+      "type": "library",
+      "root": "libs/llm",
+      "entryFile": "index",
+      "sourceRoot": "libs/llm/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/llm/tsconfig.lib.json"
+      }
+    },
+    "rag": {
+      "type": "library",
+      "root": "libs/rag",
+      "entryFile": "index",
+      "sourceRoot": "libs/rag/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/rag/tsconfig.lib.json"
+      }
+    },
+    "shared": {
+      "type": "library",
+      "root": "libs/shared",
+      "entryFile": "index",
+      "sourceRoot": "libs/shared/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/shared/tsconfig.lib.json"
+      }
+    },
+    "hotel": {
+      "type": "library",
+      "root": "libs/hotel",
+      "entryFile": "index",
+      "sourceRoot": "libs/hotel/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/hotel/tsconfig.lib.json"
+      }
+    },
+    "analytics": {
+      "type": "library",
+      "root": "libs/analytics",
+      "entryFile": "index",
+      "sourceRoot": "libs/analytics/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/analytics/tsconfig.lib.json"
+      }
+    },
+    "webhook": {
+      "type": "library",
+      "root": "libs/webhook",
+      "entryFile": "index",
+      "sourceRoot": "libs/webhook/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/webhook/tsconfig.lib.json"
+      }
+    },
+    "scenario": {
+      "type": "library",
+      "root": "libs/scenario",
+      "entryFile": "index",
+      "sourceRoot": "libs/scenario/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/scenario/tsconfig.lib.json"
+      }
+    },
+    "restaurant": {
+      "type": "library",
+      "root": "libs/restaurant",
+      "entryFile": "index",
+      "sourceRoot": "libs/restaurant/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/restaurant/tsconfig.lib.json"
+      }
+    },
+    "vietqr": {
+      "type": "library",
+      "root": "libs/vietqr",
+      "entryFile": "index",
+      "sourceRoot": "libs/vietqr/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/vietqr/tsconfig.lib.json"
+      }
+    }
+  }
+}

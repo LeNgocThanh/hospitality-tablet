@@ -1,0 +1,49 @@
+[
+  {
+    "name": "Phở bò đặc biệt",
+    "description": "Phở bò truyền thống với nước dùng hầm 12 tiếng, thịt bò tươi thái lát mỏng, bánh phở mềm dai. Kèm rau thơm, giá, chanh, ớt.",
+    "price": "95.000 VNĐ",
+    "ingredients": "Bánh phở, thịt bò, xương bò, hành, gừng, quế, hồi, thảo quả",
+    "note": "Có thể yêu cầu ít bánh hoặc ít thịt. Phù hợp cho người ăn kiêng tinh bột."
+  },
+  {
+    "name": "Cơm tấm sườn bì chả",
+    "description": "Cơm tấm thơm dẻo kèm sườn nướng mật ong, bì heo trộn thính, chả trứng hấp. Nước mắm chua ngọt pha đặc trưng miền Nam.",
+    "price": "85.000 VNĐ",
+    "ingredients": "Cơm tấm, sườn heo, bì heo, trứng, nước mắm, đồ chua",
+    "note": "Sườn nướng không dùng chất bảo quản. Có thể thêm trứng ốp la +15.000 VNĐ."
+  },
+  {
+    "name": "Bún bò Huế",
+    "description": "Bún bò đậm đà hương vị xứ Huế, nước dùng sả và ruốc, thịt bò bắp thái lát, giò heo, chả cua. Cay nhẹ theo yêu cầu.",
+    "price": "90.000 VNĐ",
+    "ingredients": "Bún, thịt bò bắp, giò heo, chả cua, sả, ruốc bò, hành tím",
+    "note": "Có thể điều chỉnh độ cay. Không phù hợp cho người dị ứng hải sản."
+  },
+  {
+    "name": "Bánh xèo tôm thịt",
+    "description": "Bánh xèo giòn rụm nhân tôm tươi, thịt ba chỉ, giá đỗ, nấm. Ăn kèm rau sống tươi và nước mắm chua ngọt.",
+    "price": "75.000 VNĐ / cái",
+    "ingredients": "Bột gạo, tôm, thịt heo, giá đỗ, nấm, hành lá, nghệ",
+    "note": "Chiên bằng dầu thực vật. Phục vụ nóng, nên ăn ngay."
+  },
+  {
+    "name": "Gỏi cuốn tôm thịt",
+    "description": "Gỏi cuốn tươi mát với tôm luộc, thịt heo luộc, bún, rau sống, lá tía tô. Chấm tương hoisin hoặc nước mắm chua ngọt.",
+    "price": "65.000 VNĐ / 2 cuốn",
+    "ingredients": "Bánh tráng, tôm, thịt heo, bún, xà lách, giá, tía tô, dưa leo",
+    "note": "Ít calo, phù hợp người ăn kiêng. Không chứa gluten nếu bỏ bún."
+  },
+  {
+    "name": "Cà phê trứng Hà Nội",
+    "description": "Cà phê đặc trưng Hà Nội với lớp kem trứng mịn béo phủ trên cà phê đen đậm đà. Uống nóng hoặc lạnh.",
+    "price": "55.000 VNĐ",
+    "note": "Công thức gia truyền từ 1946. Nên uống trong 10 phút để kem không tan."
+  },
+  {
+    "name": "Nước ép dứa gừng",
+    "description": "Nước ép dứa tươi pha gừng tươi và một chút mật ong. Thanh mát, giúp tiêu hóa tốt sau bữa ăn.",
+    "price": "45.000 VNĐ",
+    "note": "Không đường, không chất bảo quản. Phù hợp người tiểu đường."
+  }
+]

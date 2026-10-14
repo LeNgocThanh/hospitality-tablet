@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+.env.local
+test-outputs/
+test-inputs/
+*.wav
+*.mp3
+emb.json

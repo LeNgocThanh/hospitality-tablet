@@ -1,0 +1,520 @@
+import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, Request, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { IsArray, IsIn, IsOptional, IsString } from 'class-validator';
+import { FileInterceptor } from '@nestjs/platform-express';
+import axios from 'axios';
+import * as crypto from 'crypto';
+import FormData from 'form-data';
+import { JwtAuthGuard } from '../auth/auth.guard';
+import { PermissionGuard, RequirePermissions } from '../identity/permission.guard';
+import { RestaurantService } from '@app/restaurant';
+import { FoodOrderPaymentMethod, FoodOrderPaymentStatus, FoodOrderStatus } from '@app/restaurant/entities/food-order.entity';
+import { DiningPaymentMethod, DiningSessionStatus } from '@app/restaurant/entities/dining-session.entity';
+import { VietqrService } from '@app/vietqr';
+import { PaymentTransactionStatus } from '@app/vietqr/entities/payment-transaction.entity';
+import { buildAuditActor, buildAuditActorLabel } from './audit-actor';
+import { NotificationsService } from '../notifications/notifications.service';
+
+class RestaurantCategoryDto {
+  @IsString() key: string;
+  @IsOptional() name?: string | Record<string, string>;
+  @IsOptional() description?: string | Record<string, string>;
+  @IsOptional() priority?: number;
+  @IsOptional() enabled?: boolean;
+  @IsOptional() metadata?: Record<string, any>;
+}
+
+class FoodItemDto {
+  @IsString() sku: string;
+  @IsOptional() @IsString() type?: 'item' | 'combo';
+  @IsOptional() name?: string | Record<string, string>;
+  @IsOptional() description?: string | Record<string, string>;
+  @IsOptional() @IsString() categoryId?: string;
+  @IsOptional() price?: string;
+  @IsOptional() @IsString() currency?: string;
+  @IsOptional() media?: any[];
+  @IsOptional() tags?: string[];
+  @IsOptional() comboItems?: any[];
+  @IsOptional() options?: Record<string, any>;
+  @IsOptional() enabled?: boolean;
+  @IsOptional() available?: boolean;
+  @IsOptional() metadata?: Record<string, any>;
+}
+
+class UpdateFoodItemDto {
+  @IsOptional() @IsString() sku?: string;
+  @IsOptional() @IsString() type?: 'item' | 'combo';
+  @IsOptional() name?: string | Record<string, string>;
+  @IsOptional() description?: string | Record<string, string>;
+  @IsOptional() @IsString() categoryId?: string;
+  @IsOptional() price?: string;
+  @IsOptional() @IsString() currency?: string;
+  @IsOptional() media?: any[];
+  @IsOptional() tags?: string[];
+  @IsOptional() comboItems?: any[];
+  @IsOptional() options?: Record<string, any>;
+  @IsOptional() enabled?: boolean;
+  @IsOptional() available?: boolean;
+  @IsOptional() metadata?: Record<string, any>;
+}
+
+class FoodMenuDto {
+  @IsString() key: string;
+  @IsOptional() name?: string | Record<string, string>;
+  @IsOptional() description?: string | Record<string, string>;
+  @IsOptional() enabled?: boolean;
+  @IsOptional() isDefault?: boolean;
+  @IsOptional() @IsString() serviceWindow?: string;
+  @IsOptional() schedule?: Record<string, any>;
+  @IsOptional() metadata?: Record<string, any>;
+}
+
+class MenuEntriesDto {
+  @IsArray() entries: any[];
+}
+
+class RestaurantTableDto {
+  @IsString() tableCode: string;
+  @IsString() label: string;
+  @IsOptional() @IsString() area?: string;
+  @IsOptional() seats?: number;
+  @IsOptional() @IsString() status?: 'active' | 'inactive' | 'maintenance';
+  @IsOptional() metadata?: Record<string, any>;
+}
+
+class FoodPromotionDto {
+  @IsString() code: string;
+  @IsOptional() name?: string | Record<string, string>;
+  @IsOptional() @IsString() description?: string;
+  @IsOptional() media?: any[];
+  @IsOptional() enabled?: boolean;
+  @IsOptional() autoApply?: boolean;
+  @IsOptional() @IsString() @IsIn(['percent', 'fixed']) discountType?: 'percent' | 'fixed';
+  @IsOptional() @IsString() @IsIn(['order', 'matching_items', 'first_n_items']) applyMode?: 'order' | 'matching_items' | 'first_n_items';
+  @IsOptional() discountValue?: string | number;
+  @IsOptional() maxDiscount?: string | number;
+  @IsOptional() minSubtotal?: string | number;
+  @IsOptional() stackable?: boolean;
+  @IsOptional() @IsString() stackGroup?: string;
+  @IsOptional() limits?: Record<string, any>;
+  @IsOptional() startsAt?: string | Date;
+  @IsOptional() endsAt?: string | Date;
+  @IsOptional() schedule?: Record<string, any>;
+  @IsOptional() scope?: Record<string, any>;
+  @IsOptional() metadata?: Record<string, any>;
+  @IsOptional() priority?: number;
+}
+
+class UpdateOrderStatusDto {
+  @IsString()
+  @IsIn(['draft', 'submitted', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'])
+  status: FoodOrderStatus;
+
+  @IsOptional() @IsString() note?: string;
+}
+
+class UpdateOrderPaymentStatusDto {
+  @IsString()
+  @IsIn(['unpaid', 'partially_paid', 'paid', 'refunded', 'voided'])
+  paymentStatus: FoodOrderPaymentStatus;
+
+  @IsOptional() @IsString()
+  @IsIn(['cash', 'bank_transfer', 'card', 'room_charge', 'qr', 'other'])
+  paymentMethod?: FoodOrderPaymentMethod;
+
+  @IsOptional() @IsString() paymentReference?: string;
+  @IsOptional() @IsString() paymentNote?: string;
+  @IsOptional() @IsString() note?: string;
+}
+
+class CreateDiningPaymentDto {
+  @IsOptional() amount?: string | number;
+  @IsOptional() @IsString()
+  @IsIn(['cash', 'bank_transfer', 'card', 'room_charge', 'qr', 'other'])
+  method?: DiningPaymentMethod;
+  @IsOptional() @IsString() reference?: string;
+  @IsOptional() @IsString() note?: string;
+}
+
+class UpdateDiningSessionStatusDto {
+  @IsString()
+  @IsIn(['open', 'payment_pending', 'paid', 'completed', 'cancelled'])
+  status: DiningSessionStatus;
+
+  @IsOptional() @IsString() note?: string;
+}
+
+class ConfirmPaymentTransactionDto {
+  @IsOptional() @IsString() note?: string;
+}
+
+class DeleteRestaurantMediaDto {
+  @IsString() publicId: string;
+  @IsOptional() @IsIn(['image', 'video', 'raw', 'auto']) resourceType?: 'image' | 'video' | 'raw' | 'auto';
+}
+
+@ApiTags('Restaurant Admin')
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard, PermissionGuard)
+@RequirePermissions('miniapp:food_order:read')
+@Controller('v1/admin/hotels/:slug/restaurant')
+export class RestaurantAdminController {
+  constructor(
+    private readonly restaurant: RestaurantService,
+    private readonly vietqr: VietqrService,
+    private readonly notifications: NotificationsService,
+  ) {}
+
+  @Get('categories')
+  @ApiOperation({ summary: 'Danh sách danh mục món ăn' })
+  listCategories(@Param('slug') slug: string) {
+    return this.restaurant.listCategories(slug);
+  }
+
+  @Post('categories')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Tạo danh mục món ăn' })
+  createCategory(@Param('slug') slug: string, @Body() dto: RestaurantCategoryDto) {
+    return this.restaurant.saveCategory(slug, dto);
+  }
+
+  @Put('categories/:id')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Cập nhật danh mục món ăn' })
+  updateCategory(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: RestaurantCategoryDto) {
+    return this.restaurant.updateCategory(slug, id, dto);
+  }
+
+  @Delete('categories/:id')
+  @RequirePermissions('miniapp:food_order:manage')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Xóa danh mục món ăn' })
+  deleteCategory(@Param('slug') slug: string, @Param('id') id: string) {
+    return this.restaurant.deleteCategory(slug, id);
+  }
+
+  @Get('items')
+  @ApiOperation({ summary: 'Danh sách món ăn/combo' })
+  listItems(@Param('slug') slug: string) {
+    return this.restaurant.listItems(slug);
+  }
+
+  @Post('items')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Tạo món ăn/combo' })
+  createItem(@Param('slug') slug: string, @Body() dto: FoodItemDto) {
+    return this.restaurant.saveItem(slug, dto);
+  }
+
+  @Put('items/:id')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Cập nhật món ăn/combo' })
+  updateItem(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: UpdateFoodItemDto) {
+    return this.restaurant.updateItem(slug, id, dto);
+  }
+
+  @Delete('items/:id')
+  @RequirePermissions('miniapp:food_order:manage')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Xóa món ăn/combo' })
+  deleteItem(@Param('slug') slug: string, @Param('id') id: string) {
+    return this.restaurant.deleteItem(slug, id);
+  }
+
+  @Post('media/upload')
+  @RequirePermissions('miniapp:food_order:manage')
+  @UseInterceptors(FileInterceptor('file'))
+  @ApiOperation({ summary: 'Upload media món/combo lên Cloudinary' })
+  async uploadMedia(@Param('slug') slug: string, @UploadedFile() file: Express.Multer.File, @Body('resourceType') resourceType?: 'image' | 'video' | 'raw' | 'auto') {
+    if (!file) throw new BadRequestException('Missing file');
+    const config = this._cloudinaryConfig();
+    const kind = resourceType === 'video' ? 'video' : resourceType === 'raw' ? 'raw' : 'image';
+    const timestamp = Math.floor(Date.now() / 1000);
+    const publicId = this._cloudinaryPublicId(slug);
+    const folder = config.folder;
+    const signature = this._cloudinarySignature({ folder, public_id: publicId, timestamp }, config.apiSecret);
+    const form = new FormData();
+    form.append('file', file.buffer, { filename: file.originalname, contentType: file.mimetype });
+    form.append('api_key', config.apiKey);
+    form.append('timestamp', String(timestamp));
+    form.append('folder', folder);
+    form.append('public_id', publicId);
+    form.append('signature', signature);
+    const res = await axios.post(`https://api.cloudinary.com/v1_1/${config.cloudName}/${kind}/upload`, form, { headers: form.getHeaders() });
+    return {
+      type: kind === 'video' ? 'video' : 'image',
+      url: res.data.secure_url,
+      publicId: res.data.public_id,
+      resourceType: res.data.resource_type,
+      format: res.data.format,
+      bytes: res.data.bytes,
+      originalName: file.originalname,
+    };
+  }
+
+  @Post('media/delete')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Xóa media món/combo trên Cloudinary' })
+  async deleteMedia(@Body() dto: DeleteRestaurantMediaDto) {
+    const config = this._cloudinaryConfig();
+    const kind = dto.resourceType === 'video' ? 'video' : dto.resourceType === 'raw' ? 'raw' : 'image';
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = this._cloudinarySignature({ public_id: dto.publicId, timestamp }, config.apiSecret);
+    const form = new FormData();
+    form.append('api_key', config.apiKey);
+    form.append('timestamp', String(timestamp));
+    form.append('public_id', dto.publicId);
+    form.append('signature', signature);
+    const res = await axios.post(`https://api.cloudinary.com/v1_1/${config.cloudName}/${kind}/destroy`, form, { headers: form.getHeaders() });
+    return { success: res.data.result === 'ok' || res.data.result === 'not found', result: res.data.result };
+  }
+
+  @Get('menus')
+  @ApiOperation({ summary: 'Danh sách menu' })
+  listMenus(@Param('slug') slug: string) {
+    return this.restaurant.listMenus(slug);
+  }
+
+  @Post('menus')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Tạo menu' })
+  createMenu(@Param('slug') slug: string, @Body() dto: FoodMenuDto) {
+    return this.restaurant.saveMenu(slug, dto);
+  }
+
+  @Put('menus/:id')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Cập nhật menu' })
+  updateMenu(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: FoodMenuDto) {
+    return this.restaurant.updateMenu(slug, id, dto);
+  }
+
+  @Delete('menus/:id')
+  @RequirePermissions('miniapp:food_order:manage')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Xóa menu' })
+  deleteMenu(@Param('slug') slug: string, @Param('id') id: string) {
+    return this.restaurant.deleteMenu(slug, id);
+  }
+
+  @Get('menus/:id/entries')
+  @ApiOperation({ summary: 'Danh sách món trong menu' })
+  listMenuEntries(@Param('slug') slug: string, @Param('id') id: string) {
+    return this.restaurant.listMenuEntries(slug, id);
+  }
+
+  @Put('menus/:id/entries')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Ghi đè món trong menu' })
+  replaceMenuEntries(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: MenuEntriesDto) {
+    return this.restaurant.replaceMenuEntries(slug, id, dto.entries ?? []);
+  }
+
+  @Get('tables')
+  @ApiOperation({ summary: 'Danh sách bàn' })
+  listTables(@Param('slug') slug: string) {
+    return this.restaurant.listTables(slug);
+  }
+
+  @Post('tables')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Tạo bàn' })
+  createTable(@Param('slug') slug: string, @Body() dto: RestaurantTableDto) {
+    return this.restaurant.saveTable(slug, dto);
+  }
+
+  @Put('tables/:id')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Cập nhật bàn' })
+  updateTable(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: RestaurantTableDto) {
+    return this.restaurant.updateTable(slug, id, dto);
+  }
+
+  @Delete('tables/:id')
+  @RequirePermissions('miniapp:food_order:manage')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Xóa bàn' })
+  deleteTable(@Param('slug') slug: string, @Param('id') id: string) {
+    return this.restaurant.deleteTable(slug, id);
+  }
+
+  @Get('promotions')
+  @ApiOperation({ summary: 'Danh sách voucher/khuyến mãi food-order' })
+  listPromotions(@Param('slug') slug: string) {
+    return this.restaurant.listPromotions(slug);
+  }
+
+  @Post('promotions')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Tạo voucher/khuyến mãi food-order' })
+  createPromotion(@Param('slug') slug: string, @Body() dto: FoodPromotionDto) {
+    return this.restaurant.savePromotion(slug, dto as any);
+  }
+
+  @Put('promotions/:id')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Cập nhật voucher/khuyến mãi food-order' })
+  updatePromotion(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: FoodPromotionDto) {
+    return this.restaurant.updatePromotion(slug, id, dto as any);
+  }
+
+  @Delete('promotions/:id')
+  @RequirePermissions('miniapp:food_order:manage')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Xóa voucher/khuyến mãi food-order' })
+  deletePromotion(@Param('slug') slug: string, @Param('id') id: string) {
+    return this.restaurant.deletePromotion(slug, id);
+  }
+
+  @Get('orders')
+  @ApiOperation({ summary: 'Danh sách order' })
+  listOrders(
+    @Param('slug') slug: string,
+    @Query('status') status?: FoodOrderStatus,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('station') station?: 'kitchen' | 'bar' | 'all',
+  ) {
+    return this.restaurant.listOrders(slug, { status, from, to, station });
+  }
+
+  @Get('dining-sessions')
+  @ApiOperation({ summary: 'Danh sách bill/dining sessions' })
+  listDiningSessions(
+    @Param('slug') slug: string,
+    @Query('status') status?: DiningSessionStatus,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+  ) {
+    return this.restaurant.listDiningSessions(slug, { status, from, to });
+  }
+
+  @Get('dining-sessions/:id')
+  @ApiOperation({ summary: 'Chi tiết bill/dining session' })
+  getDiningSession(@Param('slug') slug: string, @Param('id') id: string) {
+    return this.restaurant.getDiningSession(slug, id);
+  }
+
+  @Post('dining-sessions/:id/payments')
+  @RequirePermissions('miniapp:food_order:payment:update')
+  @ApiOperation({ summary: 'Thêm thanh toán vào bill session' })
+  addDiningPayment(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: CreateDiningPaymentDto, @Request() req: any) {
+    return this.restaurant.addDiningPayment(slug, id, { ...dto, actor: buildAuditActorLabel(req.user) });
+  }
+
+  @Get('payment-transactions')
+  @RequirePermissions('miniapp:food_order:payment:update')
+  @ApiOperation({ summary: 'Danh sách giao dịch thanh toán cần đối soát' })
+  listPaymentTransactions(
+    @Param('slug') slug: string,
+    @Query('status') status?: PaymentTransactionStatus,
+    @Query('limit') limit?: string,
+  ) {
+    return this.vietqr.listTransactions(slug, { status, targetType: 'dining_session', limit: Number(limit ?? 100) });
+  }
+
+  @Post('payment-transactions/:id/confirm')
+  @RequirePermissions('miniapp:food_order:payment:update')
+  @ApiOperation({ summary: 'Xác nhận tay giao dịch QR khi số tiền lệch hoặc cần fallback manual' })
+  async confirmPaymentTransaction(
+    @Param('slug') slug: string,
+    @Param('id') id: string,
+    @Body() dto: ConfirmPaymentTransactionDto,
+    @Request() req: any,
+  ) {
+    const actor = buildAuditActorLabel(req.user);
+    const transaction = await this.vietqr.confirmTransactionManually(slug, id, actor, dto.note);
+    if (transaction.targetType === 'dining_session') {
+      return this.restaurant.addDiningPayment(slug, transaction.targetId, {
+        amount: transaction.receivedAmount ?? transaction.expectedAmount,
+        method: 'qr',
+        reference: transaction.providerTransactionId ?? transaction.reference,
+        note: dto.note ?? transaction.note ?? 'Xác nhận tay giao dịch QR',
+        actor,
+      });
+    }
+    return transaction;
+  }
+
+  @Patch('dining-sessions/:id/status')
+  @RequirePermissions('miniapp:food_order:status:update')
+  @ApiOperation({ summary: 'Đổi trạng thái bill session' })
+  updateDiningSessionStatus(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: UpdateDiningSessionStatusDto, @Request() req: any) {
+    return this.restaurant.updateDiningSessionStatus(slug, id, dto.status, buildAuditActorLabel(req.user), dto.note);
+  }
+
+  @Get('orders/:id')
+  @ApiOperation({ summary: 'Chi tiết order' })
+  getOrder(@Param('slug') slug: string, @Param('id') id: string) {
+    return this.restaurant.getOrder(slug, id);
+  }
+
+  @Patch('orders/:id/status')
+  @RequirePermissions('miniapp:food_order:status:update')
+  @ApiOperation({ summary: 'Chuyển trạng thái order' })
+  async updateOrderStatus(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: UpdateOrderStatusDto, @Request() req: any) {
+    const order = await this.restaurant.updateOrderStatus(slug, id, dto.status, dto.note, buildAuditActorLabel(req.user));
+    this.notifications.notifyFoodOrderEvent({
+      eventType: `food_order.status.${dto.status}`,
+      order,
+      status: dto.status,
+      actor: buildAuditActor(req.user),
+    }).catch(() => {});
+    return order;
+  }
+
+  @Patch('orders/:id/payment-status')
+  @RequirePermissions('miniapp:food_order:payment:update')
+  @ApiOperation({ summary: 'Chuyển trạng thái thanh toán order' })
+  async updateOrderPaymentStatus(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: UpdateOrderPaymentStatusDto, @Request() req: any) {
+    const order = await this.restaurant.updateOrderPaymentStatus(slug, id, dto.paymentStatus, dto.note, buildAuditActorLabel(req.user), {
+      method: dto.paymentMethod,
+      reference: dto.paymentReference,
+      paymentNote: dto.paymentNote,
+    });
+    this.notifications.notifyFoodOrderEvent({
+      eventType: `food_order.payment.${dto.paymentStatus}`,
+      order,
+      paymentStatus: dto.paymentStatus,
+      actor: buildAuditActor(req.user),
+    }).catch(() => {});
+    return order;
+  }
+
+  @Get('reports/summary')
+  @ApiOperation({ summary: 'Báo cáo tổng hợp order' })
+  getReport(@Param('slug') slug: string, @Query('from') from?: string, @Query('to') to?: string) {
+    return this.restaurant.getReport(slug, from, to);
+  }
+
+  private _cloudinaryConfig() {
+    const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+    const apiKey = process.env.CLOUDINARY_API_KEY;
+    const apiSecret = process.env.CLOUDINARY_API_SECRET;
+    if (!cloudName || !apiKey || !apiSecret) {
+      throw new BadRequestException('Missing Cloudinary env: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET');
+    }
+    return {
+      cloudName,
+      apiKey,
+      apiSecret,
+      folder: process.env.CLOUDINARY_RESTAURANT_FOLDER || process.env.CLOUDINARY_FOLDER || 'hospitality/restaurant',
+    };
+  }
+
+  private _cloudinaryPublicId(slug: string) {
+    const safeSlug = slug.replace(/[^a-z0-9_-]/gi, '-').toLowerCase();
+    const timestamp = new Date().toISOString().replace(/[-:.TZ]/g, '');
+    const random = crypto.randomBytes(4).toString('hex');
+    return `${safeSlug}_${timestamp}_${random}`;
+  }
+
+  private _cloudinarySignature(params: Record<string, string | number | undefined>, apiSecret: string) {
+    const payload = Object.entries(params)
+      .filter(([, value]) => value !== undefined && value !== '')
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, value]) => `${key}=${value}`)
+      .join('&');
+    return crypto.createHash('sha1').update(`${payload}${apiSecret}`).digest('hex');
+  }
+}

@@ -1,0 +1,9 @@
+packages:
+  - "packages/*"
+  - "hospitality-laundry"
+  - "hospitality-maintenance"
+  - "hospitality-lost-found"
+  - "hospitality-transport"
+  - "hospitality-food-order"
+  - "hospitality-staff"
+  - "hospitality-staff-mobile"
