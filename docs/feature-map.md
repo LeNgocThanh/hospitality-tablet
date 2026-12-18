@@ -2,16 +2,18 @@
 
 File này giúp tránh phát triển chồng chéo. Nếu một domain đã có nguồn dữ liệu sống hoặc module riêng, không nên tạo thêm RAG/scenario/service song song trừ khi có fallback rõ ràng.
 
+> **Review code 2026-12-18:** mục "Đã có" là tính năng đã có code, không có nghĩa đã chạy đúng hoàn toàn. Lỗi và kế hoạch sửa xem [review-summary-and-decisions.md](review-summary-and-decisions.md). Giai đoạn hiện tại ưu tiên sửa cái đang có, chưa làm mục "Nên làm tiếp".
+
 ## Đã có
 
 - **Tablet voice/chat**: text chat, voice input, STT, normalize transcript, TTS, stop voice, đổi ngôn ngữ, quay lại màn hình đầu.
 - **Đa ngôn ngữ**: UI tablet, quick questions, quick services, service labels/form labels, food-order UI/menu/item/options có fallback ngôn ngữ.
-- **Live APIs**: time/date, weather theo lat/lng có fallback, FX, hotel config, priority/fallback/no-data message.
+- **Live APIs**: time/date, weather theo lat/lng có fallback, FX, hotel config, priority, no-data message. Chuyển sang rule kế tiếp khi lỗi chưa chạy đúng (live-apis plan).
 - **RAG knowledge**: upload, list/filter/paging, clone sang nhiều hotel, view/edit/delete chunks, health check, test query, cải thiện từ conversations/survey.
 - **Routing Test Center**: cảnh báo trigger sai và test route dự kiến.
 - **Bot Quality Test Sets**: `/bot-quality` lưu test case theo hotel, chạy dry-run từng câu bằng Next/Stop/Auto run concurrency 1, không ghi conversation thật.
 - **Scenario engine**: keyword, LLM intent, RAG category, always trigger, action chain, CTA URL/video/service form, versioning/rollback, webhook registry.
-- **Catalog gốc**: service/status/department/mini-app catalog quản lý ở Platform App; Hospitality Admin chỉ áp dụng/cấu hình theo khách sạn khi cần.
+- **Catalog gốc**: service/status/department/mini-app catalog quản lý ở Platform App; Hospitality Admin chỉ áp dụng/cấu hình theo khách sạn khi cần. Lưu ý: backend hiện vẫn mở CRUD catalog ở `/v1/admin/*-catalogs` cho quyền `catalog:manage`, mà `hotel_admin` có quyền này (RBAC plan B4).
 - **Hotel Departments**: mỗi khách sạn có danh sách bộ phận riêng; API key và service registry chọn từ DB.
 - **Service Registry**: dịch vụ theo hotel, form động, triggers nhiều cụm từ, SLA, submit, tracking theo API key/session.
 - **Service Submissions**: inbox đăng ký dịch vụ, filter theo hotel/service/status từ DB, bảng động theo payload.
@@ -27,8 +29,10 @@ File này giúp tránh phát triển chồng chéo. Nếu một domain đã có 
 - **Maintenance Mini App**: khách báo lỗi có ảnh/video, staff kỹ thuật xử lý worklog, chi phí, nghiệm thu và knowledge capture.
 - **Lost & Found Mini App**: khách báo mất/nhặt được đồ, upload ảnh/video, xem lịch sử, hủy case sớm; staff/admin xử lý case dài hạn và task ngắn hạn.
 - **Mini App Catalog**: khai báo app nhỏ như `food_order`, `laundry`, `transport`, `maintenance`, `lost_found`, gồm URL/route, trigger keywords, routing priority, CTA mở app bằng nút hoặc reply `mở`, status domain, workflow, department, SLA, notification, inbox mapping; CRUD nằm ở Platform App.
-- **API key actors/scopes**: tablet, staff_device, integration, readonly; scope chọn từ UI.
-- **Telegram notification**: gửi thông báo khi có service submission.
+- **API key actors/scopes**: tablet, staff_device, integration, readonly; scope chọn từ UI (backend chưa validate theo danh mục).
+- **Telegram notification**: gửi thông báo cấp khách sạn khi có service submission mới.
+- **Notification trong app**: rule engine, inbox, SLA escalation cron.
+- **Human-in-the-loop**: bot mode theo hotel và theo session, AI draft cần duyệt, staff chat, realtime WebSocket/SSE.
 - **Lifecycle & survey**: gom conversations theo phiên, survey sau close, admin xem theo lifecycle.
 
 ## Dễ chồng chéo
@@ -49,7 +53,7 @@ File này giúp tránh phát triển chồng chéo. Nếu một domain đã có 
 - **Smart assignment**: gợi ý người nhận việc dựa trên workload, availability, department và lịch offwork.
 - **Ops dashboard realtime sâu hơn**: thêm service/order đang chờ, thiết bị hoạt động, survey xấu, cảnh báo notification lỗi.
 - **Bot Quality import nguồn lỗi**: conversation/survey/RAG issue chỉ làm nguồn tạo test case vào `/bot-quality`, không tạo runner dry-run riêng.
-- **Mini-app adapter mới**: spa booking, tour booking, maintenance, transport.
+- **Mini-app adapter mới**: spa booking, tour booking. Adapter cho maintenance và transport đã có.
 - **Billing/invoice sâu hơn**: theo phòng, theo ngày, export, tích hợp PMS/CRM.
 - **Voice ordering nâng cao**: bot gom món/số lượng/options rồi mở food-order đúng context.
 

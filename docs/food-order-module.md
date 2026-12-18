@@ -23,7 +23,11 @@ DiningSession DS-001
 
 - Bếp/bar xử lý theo từng `FoodOrder`.
 - Thu ngân/in hóa đơn/thanh toán xử lý theo `DiningSession`.
-- Khi bill chưa hoàn tất, order mới từ cùng context được gộp vào dining session đang mở.
+- Khi bill chưa hoàn tất, order mới được gộp vào dining session đang mở nếu:
+  - app gửi `X-Guest-Token` của bill đó (token trả về lúc tạo order đầu tiên); hoặc
+  - cùng bàn (tạm thời, cho tới khi có phiên bàn theo Q25/T2); hoặc
+  - cùng phòng **lấy từ key gắn phòng**. Số phòng do khách tự nhập (Q26) luôn tạo bill riêng, đánh dấu `roomVerified = false`.
+- Backend không nhận `metadata.diningSessionId` từ client.
 - Khi dining session đã `completed/cancelled`, order mới tạo session mới.
 
 ## Entity chính
@@ -79,8 +83,11 @@ App `hospitality-food-order` hỗ trợ:
 
 Food-order đã bám Mini App Protocol chung:
 
-- Nhận context qua query: `apiUrl`, `apiKey`/`xApiKey`/`key`, `hotelId`, `sessionId`, `lang`, `roomNumber`, `tableCode`, `source`, `sourceTabletLabel`.
-- Ưu tiên `miniAppToken` bằng header `Authorization: Bearer ...`; nếu không có token thì fallback `X-API-Key`.
+- Nhận context qua query: `apiUrl`, `miniAppToken`, `hotelId`, `sessionId`, `lang`, `roomNumber`, `tableCode`, `source`, `sourceTabletLabel`. `apiKey`/`xApiKey`/`key` chỉ còn dùng khi mở ngoài tablet (QR bàn, online).
+- Mở từ tablet: tablet **không gắn API key lên URL**, chỉ truyền `miniAppToken`. Không xin được token thì tablet báo lỗi và không mở app.
+- Mini-app token sống 15 phút. App tự làm mới mỗi 10 phút và khi gặp 401 bằng cách gọi lại `POST /v1/hotel/mini-apps/:appKey/session-token` với chính token đang có.
+- Token chỉ mang scope của đúng mini-app; phòng/bàn trong token lấy từ API key, client không gửi `context` được.
+- Key gắn phòng/bàn: app hiển thị phòng/bàn của key và khoá ô nhập; backend cũng luôn dùng vị trí của key.
 - Gửi `postMessage` về tablet với `miniapp.ready`, `food_order.submitted`, `food_order.cancelled`, `miniapp.error`.
 - Các event submit/cancel kèm `orderId`, `orderCode`, `diningSessionId`, `tableCode`, `roomNumber`, `total`, `currency` nếu có.
 - VietQR/payment vẫn refresh trong app nhưng không bắn event lặp mỗi lần polling để tránh tablet refresh activity quá ồn.
@@ -124,7 +131,7 @@ Admin nhập bằng form trực quan:
 - Topping: key/value, label VI/EN, price delta.
 - Nhóm option nâng cao: dùng khi cần lựa chọn đặc biệt ngoài size/topping, nhưng vẫn nên nhập bằng field thay vì bắt admin viết JSON thô.
 
-Backend tính lại giá dựa trên món + option price delta và lưu vào snapshot.
+Backend tính lại giá dựa trên món + option price delta và lưu vào snapshot. `priceOverride` chỉ lấy từ menu đang bật và đang trong giờ. Hiện chưa kiểm nhóm option `required`, và nhóm `single` vẫn nhận nhiều giá trị (đợt 2).
 
 ## Snapshot và bảo toàn lịch sử
 
@@ -165,7 +172,7 @@ unpaid -> partially_paid -> paid
 - `paid` không phải trạng thái phục vụ cuối.
 - Order/bill có thể đã thanh toán nhưng vẫn đang phục vụ.
 - Muốn hoàn tất order/bill ở UI cần đảm bảo payment đã phù hợp.
-- Báo cáo doanh thu dựa trên thanh toán, không dựa trên service status.
+- Báo cáo doanh thu dựa trên `paymentStatus` của order (chỉ order `paid`), không dựa trên service status. Hiện chưa tính từ `dining_payments`, nên bill trả một phần không vào doanh thu.
 
 ## Mini App Catalog và SLA
 
@@ -217,9 +224,18 @@ Các API dùng `X-API-Key` hoặc mini app session token:
 
 - `GET /menu`: lấy menu đang áp dụng hoặc menu được chọn.
 - `GET /tables/:tableCode`: lấy thông tin bàn.
-- `POST /orders`: tạo order.
-- `GET /orders/:id`: khách xem trạng thái order theo context API key/session/table.
-- `POST /orders/:id/cancel`: khách hủy order khi còn trạng thái cho phép.
+- `GET /menus`, `GET /promotions`: menu và khuyến mãi; "đang mở" tính theo `hotel.settings.timezone` (mặc định `Asia/Ho_Chi_Minh`).
+- `POST /orders`: tạo order. Response có thêm `guestAccessToken`.
+- `GET /orders/:id`, `GET /dining-sessions/:id`, `GET /dining-sessions/:id/vietqr`, `POST /orders/:id/cancel`: chỉ cho phép khi có header `X-Guest-Token` đúng bill, hoặc key gắn cố định phòng/bàn và bill do chính key đó tạo. Không nhận `tableCode`/`sessionId` trên query. Response phía khách che số điện thoại và không trả sự kiện nội bộ.
+
+Kiểm tra khi tạo order:
+- `items`: 1–50 dòng; `itemId` và `menuId` dạng UUID; `quantity` số nguyên 1–50; `note` tối đa 500 ký tự.
+- Có món hết hàng, bị tắt hoặc không tồn tại → `400 ITEMS_UNAVAILABLE` kèm `itemIds`, không tạo order.
+- Món không thuộc menu đang bật và đang trong giờ → `400 ITEMS_NOT_IN_ACTIVE_MENU`. Khách sạn chưa có menu nào thì cho đặt mọi món đang bán.
+- Không còn dòng hợp lệ → `400 ORDER_EMPTY`.
+- `tableCode` không tồn tại hoặc bàn không `active` → `400 TABLE_NOT_FOUND`.
+- `source` chỉ nhận `table`, `online`, `tablet`, `voicebot`. `metadata` chỉ nhận `fulfillmentType`, `menuIds`.
+- Mã order `FO` + 8 ký tự ngẫu nhiên, mã bill `DS` + 8 ký tự ngẫu nhiên, unique theo khách sạn.
 
 ## Liên kết với tablet/voice-bot
 
@@ -228,3 +244,20 @@ Các API dùng `X-API-Key` hoặc mini app session token:
 - Order tạo từ tablet hiện trong Guest Activity Feed nếu có tracking.
 - Bot trả lời menu từ Restaurant API.
 - Bot có thể gợi ý khách bấm nút `Đặt món` nếu muốn mở app food-order, nhưng không tự ép mở app.
+
+## Hạn chế đã biết (cập nhật 2026-12-18 sau đợt sửa 1)
+
+Chi tiết và kế hoạch sửa: [restaurant-vietqr-review-plan.md](restaurant-vietqr-review-plan.md).
+
+Đã sửa trong đợt 1: phòng/bàn/bill lấy từ key hoặc guest token thay vì client; bỏ quyền xem/hủy bằng `tableCode`/`sessionId` trên query; validate `items`, từ chối order rỗng hoặc có món không bán được; giá override chỉ từ menu đang mở; menu và promotion theo múi giờ khách sạn; mã bill/order ngẫu nhiên và unique; ghi thanh toán trong transaction có khoá dòng bill; `media/delete` chỉ xoá media của khách sạn mình, upload giới hạn loại file và dung lượng; tablet không gắn API key lên URL; mini-app token tự làm mới.
+
+Còn lại:
+- QR bàn in sẵn vẫn chứa API key dùng chung, và order theo `tableCode` vẫn gộp vào bill đang mở của bàn đó (khách khác cùng bàn hoặc người có ảnh QR nhận được guest token của bill). Sẽ thay bằng phiên bàn T2 (Q25) ở đợt 3.
+- Key gắn phòng thấy mọi bill do key đó tạo, kể cả của khách trước. Sẽ tách theo `stayId` (Q21/Q24).
+- Promotion: lượt dùng/ngân sách không khoá khi nhiều order cùng lúc và không được hoàn khi hủy order.
+- Không kiểm chuyển trạng thái order; staff hủy order đã thanh toán làm bill dư tiền, chưa có luồng hoàn tiền.
+- `PATCH orders/:id/payment-status` sửa trạng thái thanh toán từng order nhưng bị ghi đè ở lần tính lại bill tiếp theo.
+- `createOrder` ghi nhiều bảng không có transaction.
+- Nhóm option `required`/`single` chưa được kiểm.
+- Danh sách order admin và báo cáo không phân trang; báo cáo doanh thu chỉ tính order `paid`.
+- Chưa có phí phục vụ, VAT (Q29, đợt 2) và hóa đơn.

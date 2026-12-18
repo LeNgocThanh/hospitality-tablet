@@ -152,7 +152,13 @@ và fallback:
 X-API-Key: <tablet-api-key>
 ```
 
-Giai đoạn chuyển tiếp có thể truyền cả `apiKey` và `miniAppToken`; app mới nên ưu tiên `miniAppToken` khi backend đã hỗ trợ.
+Từ 2026-12-18 (nhánh `fix/restaurant-vietqr-batch1`), **tablet không còn truyền `apiKey` lên URL mini-app**, chỉ truyền `miniAppToken`. `X-API-Key` chỉ còn dùng khi mini-app được mở ngoài tablet (QR bàn, online). Không xin được token thì tablet báo lỗi và không mở app.
+
+Quy tắc của mini-app token:
+- Sống 15 phút. Làm mới bằng cách gọi lại `POST /v1/hotel/mini-apps/:appKey/session-token` với header `Authorization: Bearer <token đang có>`; chỉ làm mới được cho đúng `appKey` của token.
+- `context` (phòng/bàn) lấy từ API key của tablet; body `context` bị bỏ qua.
+- `scopes` chỉ gồm scope `miniapp:<appKey>:*` và scope guest bắt buộc của app, không mang toàn bộ scope của key.
+- Hiện chỉ food-order tự làm mới token (mỗi 10 phút và khi gặp 401). Laundry, transport, maintenance, lost-found chưa làm mới, nên mở quá 15 phút sẽ lỗi 401 (cần bổ sung khi review từng app).
 
 ## postMessage contract
 

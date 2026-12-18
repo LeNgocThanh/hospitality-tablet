@@ -23,7 +23,7 @@ Cho phép khách sạn chọn mức độ dùng LLM theo từng khách sạn và
   - `handoffRequired`, `handoffReason`: đánh dấu cần người hỗ trợ.
 - Khi staff trả lời, hệ thống log event vào conversation để admin vẫn xem được đầy đủ lịch sử.
 - Thứ tự lấy mode: override theo session/lifecycle → cấu hình API key/tablet → hotel settings.
-- Override theo session được lưu ở `conversation_sessions.context.botOperationModeOverride`, không tạo lifecycle mới.
+- Override theo session được lưu ở `conversation_sessions.context.botOperationModeOverride`, không tạo lifecycle mới. Lưu ý: hiện mỗi lượt chat của khách ghi đè `context`, nên override **bị mất sau 1 tin của khách** (xem "Hạn chế đã biết").
 
 ## Luồng hiện tại
 
@@ -63,7 +63,7 @@ Khách chat/voice
 Khách chat/voice
 → Orchestrator vẫn chạy routing/RAG/LLM để tạo câu trả lời nháp
 → Lưu draft vào conversations với senderType=ai_draft và draftStatus=pending
-→ Tablet chỉ nhận thông báo đã chuyển nhân viên, không nhận draft
+→ Tablet chỉ hiển thị thông báo đã chuyển nhân viên, UI không hiện draft (lưu ý: hiện event draft vẫn được phát tới kênh realtime của session mà tablet đang nghe, xem "Hạn chế đã biết")
 → Staff mở tab Chat khách
 → Staff có thể xem “Cần hỗ trợ” hoặc “Tất cả chat tablet”
 → Staff có thể đổi chế độ trả lời của từng conversation
@@ -138,5 +138,20 @@ Ghi chú:
 
 ## Việc làm tiếp
 
-- Có thể chuyển SSE sang WebSocket khi cần realtime hai chiều mạnh hơn.
 - Platform/Admin gán `conversation:assist` cho đúng role hoặc membership cần trực chat khách.
+- WebSocket đã được thêm song song với SSE, xem `human-in-the-loop-websocket.md`.
+
+## Hạn chế đã biết (review 2026-12-18)
+
+Chi tiết và kế hoạch sửa: [notifications-hitl-review-plan.md](notifications-hitl-review-plan.md) và [session-analytics-review-plan.md](session-analytics-review-plan.md) B1.
+
+Bảo mật:
+- API key của tablet subscribe được realtime của **cả khách sạn**, hoặc của session bất kỳ.
+- Event `ai_draft` (kèm `meta` nội bộ) được phát tới kênh session mà tablet nghe.
+
+Vận hành:
+- Override bot mode của staff mất sau 1 tin của khách, vì context bị ghi đè và lệch tên khóa `botOperationOverride`/`botOperationModeOverride`.
+- Ở `human_full`, **mỗi** tin của khách đều nhận lại câu "đã chuyển cho nhân viên".
+- Không có SLA cho handoff. Không có người phụ trách hội thoại ("nhận chat"). Nhiều nhân viên có thể cùng trả lời một khách.
+- Duyệt draft không kiểm tra `draftStatus = pending`, nên duyệt 2 lần thì khách nhận 2 tin.
+- Tin của nhân viên không được ghi vào memory hội thoại, nên bot không biết nhân viên đã nói gì.

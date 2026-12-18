@@ -44,6 +44,11 @@ Khách chat/voice
 → Lưu conversation, webhook, survey queue
 ```
 
+Lưu ý về thứ tự thực tế (review 2026-12-18):
+- Scenario luôn chạy **sau** dynamic facts/live API và **sau** lượt LLM chính.
+- `routingPriorities.scenario` chỉ quyết định scenario có được sửa câu trả lời sau RAG hay không. Nó không đưa scenario lên trước live API, dù số priority nhỏ hơn.
+- Kịch bản khẩn cấp cũng chạy ở vị trí này, và chỉ khi `botOperationMode = ai_full`.
+
 Trong dry-run của Bot Quality, scenario vẫn được gọi để kiểm tra câu trả lời gần giống chat thật, nhưng không tạo conversation/lifecycle/service/order thật.
 
 ## 3. Nguyên lý matching
@@ -59,7 +64,13 @@ Một scenario chỉ được đưa vào match khi:
 
 Sau đó matcher kiểm tra các trigger:
 
-- `keyword`: so khớp từ/cụm từ sau khi normalize bỏ dấu, lowercase.
+- `keyword`: normalize câu và keyword (bỏ dấu, lowercase), rồi so khớp theo **chuỗi con**, chưa theo ranh giới từ. Hệ quả:
+  - `cháy` → `chay` khớp cả "món **chay**";
+  - `ăn` → `an` khớp "B**ạn**";
+  - `món` → `mon` khớp "**Mon**day";
+  - keyword tiếng Trung, Nhật, Hàn bị normalize xóa gần hết nên không hoạt động.
+  
+  Xem [scenario-review-plan.md](scenario-review-plan.md) A1, A6.
 - `llm_intent`: gọi LLM offline/Ollama để phân loại intent nếu cần.
 - `rag_category`: match nếu RAG chunks hiện tại có category tương ứng.
 - `always`: luôn match, chỉ nên dùng cho fallback có kiểm soát.
@@ -67,7 +78,9 @@ Sau đó matcher kiểm tra các trigger:
 `triggerMode` quyết định cách gom trigger:
 
 - `any`: chỉ cần một trigger đúng là scenario match.
-- `all`: tất cả trigger phải đúng.
+- `all`: tất cả trigger phải đúng. Lưu ý: hiện `all` mà danh sách trigger **rỗng** thì scenario khớp **mọi câu**.
+
+`timeRange` qua đêm (ví dụ 22:00–06:00) hiện không bao giờ khớp.
 
 Khi nhiều scenario match, hệ thống chạy theo `priority` tăng dần. Số nhỏ hơn nghĩa là ưu tiên cao hơn. Nếu scenario có `stopOnMatch = true`, executor dừng và không chạy các scenario priority thấp hơn.
 
@@ -182,6 +195,12 @@ Gọi LLM để sinh lại câu trả lời theo `systemPrompt`, context RAG và
 
 Executor có bước cố gắng ép một ngôn ngữ duy nhất: nếu target không phải English mà câu trả lời bị trộn tiếng Anh, hệ thống gọi LLM rewrite lại về ngôn ngữ target.
 
+Lưu ý chi phí và hành vi hiện tại:
+- `llm_generate` là **một lần gọi LLM nữa** sau lượt LLM chính, và câu trả lời chính bị bỏ.
+- Cách phát hiện "trộn tiếng Anh" coi gần như mọi câu tiếng Việt là bị trộn, nên mỗi `llm_generate` tiếng Việt tốn thêm 1 lần LLM để viết lại.
+- Matcher và executor tự tạo client gọi Ollama, không có timeout.
+- `llm_generate` không có history hội thoại và hotel system prompt.
+
 ### `webhook_call`
 
 Gọi webhook/API ngoài, mặc định `POST`, timeout 5 giây. Nếu response là object, backend merge vào `variables` cho action sau.
@@ -190,6 +209,8 @@ Action hỗ trợ 2 cách cấu hình:
 
 - Chọn `webhookId` từ registry nội bộ trong trang Webhooks.
 - Nhập `url` fallback thủ công nếu chưa có webhook trong registry.
+
+Cảnh báo bảo mật: URL nhập tay có thể trỏ vào địa chỉ nội bộ (SSRF). Backend gửi toàn bộ ngữ cảnh (câu khách, sessionId, RAG chunks) tới URL đó, rồi merge dữ liệu trả về vào `variables` và chèn vào CTA mà không kiểm tra. Plan sửa: chỉ cho dùng webhook trong registry.
 
 Khuyến nghị chọn webhook từ registry để tránh nhập sai URL và để admin quản lý endpoint tập trung hơn. Không nên dùng webhook trong scenario cho nghiệp vụ bắt buộc thành công. Các nghiệp vụ quan trọng nên tách thành module/API riêng có retry/audit rõ.
 
@@ -325,6 +346,8 @@ Endpoints chính:
 - `POST /v1/admin/hotels/:slug/scenarios/import`
 - `POST /v1/admin/hotels/:slug/scenarios/import/text`
 
+Lưu ý bảo mật: guard hiện chỉ kiểm tra `:slug`, chưa đối chiếu `:id` của scenario với khách sạn. Các thao tác theo id (sửa, xóa, toggle, versions, rollback, clone, reorder) cần được sửa (IDOR, scenario plan B1).
+
 Admin UI `/scenarios` đã hỗ trợ:
 
 - CRUD scenario.
@@ -346,8 +369,8 @@ Admin UI `/scenarios` đã hỗ trợ:
 - Tablet hỗ trợ mở URL/video/form; nếu khách đóng CTA/modal thì không tự bật lại liên tục trong cùng ngữ cảnh.
 - Có clone/import/export để tái sử dụng giữa khách sạn.
 - Có versioning/rollback để quay lại cấu hình cũ khi import hoặc chỉnh nhầm.
-- Có match stats `matchCount`, `lastMatchedAt`.
-- Có cache scenario theo hotel 60 giây để giảm query DB.
+- Có cột match stats `matchCount`, `lastMatchedAt`. Câu lệnh cập nhật đang dùng tên cột `match_count` nên nhiều khả năng không tăng; cần kiểm tra trên DB.
+- Có cache scenario theo hotel 60 giây để giảm query DB. Cache này nằm trong từng process, chạy nhiều instance thì có độ trễ.
 - Có guard cho LLM intent để giảm match nhầm travel/room price/FX.
 - Webhook action có thể chọn webhook từ registry nội bộ thay vì chỉ nhập URL thô.
 - Routing Test Center cảnh báo khi scenario trigger trùng service/live API.
@@ -365,7 +388,8 @@ Admin UI `/scenarios` đã hỗ trợ:
 ## 10. Khuyến nghị cấu hình
 
 - Ưu tiên keyword cụm từ dài, rõ nghĩa.
-- Tránh trigger một từ quá rộng.
+- Tránh trigger một từ quá rộng, và tránh từ ngắn mà khi bỏ dấu trùng với từ khác (`cháy`/`chay`, `ăn`, `món`) cho tới khi matcher so theo từ.
+- Template khẩn cấp đang có số điện thoại giả và ghi "113/115" cho trigger cháy. Số cứu hỏa ở Việt Nam là **114**. Không bật template này khi chưa sửa số.
 - Nếu dùng `always`, đặt priority thấp và cân nhắc `stopOnMatch`.
 - Nếu scenario chỉ để append CTA, không nên dùng `replace_response`.
 - Nếu câu trả lời cần dữ liệu sống, dùng Live API hoặc mini-app rồi để scenario chỉ thêm CTA.
@@ -377,3 +401,13 @@ Admin UI `/scenarios` đã hỗ trợ:
 
 - Thêm scenario run log rút gọn để debug production mà không làm nặng conversation.
 - Tự tạo test case Bot Quality từ scenario bị sửa hoặc từ conversation có survey thấp.
+
+## 12. Hạn chế đã biết (review 2026-12-18)
+
+Toàn bộ vấn đề và kế hoạch sửa: [scenario-review-plan.md](scenario-review-plan.md). Ưu tiên cao nhất:
+
+1. Keyword so khớp theo chuỗi con.
+2. Kịch bản khẩn cấp chạy sau cùng, chỉ ở `ai_full`, và không báo nhân viên.
+3. IDOR theo `:id`.
+4. `webhook_call` nhận URL tự do.
+5. `llm_generate` gọi LLM nhiều lần cho mỗi tin nhắn.

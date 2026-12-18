@@ -4,7 +4,7 @@
 
 Khi khách submit form dịch vụ trên tablet, backend lưu `ServiceSubmission` rồi gửi thông báo Telegram nếu khách sạn đã bật cấu hình.
 
-Telegram là kênh notification nhanh cho giai đoạn chưa có staff app riêng.
+Telegram là kênh thông báo nhanh ở **cấp khách sạn** (group lễ tân hoặc bộ phận). Hiện đã có staff app với notification trong app (xem `notification-rules-and-service-assignment.md`), nhưng Telegram vẫn là kênh ngoài app duy nhất đang chạy, và chỉ cho yêu cầu dịch vụ mới.
 
 ## Cấu hình trong admin
 
@@ -81,3 +81,12 @@ Thông báo gồm:
 - Telegram không thay thế audit DB; mọi thay đổi vẫn phải ghi `service_submission_events`.
 - Rule hiện tại áp dụng cho yêu cầu mới `submitted`; các rule đổi trạng thái/SLA escalation nên bổ sung khi có staff workflow ổn định hơn.
 - Google Sheets/Webhook adapter nếu làm sau nên dùng cùng event `ServiceSubmission`, không tạo pipeline riêng.
+
+## Hạn chế đã biết (review 2026-12-18)
+
+- **Bot token nằm trong `hotel.settings`**, kể cả token riêng của rule. Hậu quả:
+  - token bị chép vào context của conversation session;
+  - token trả ra qua staff API và qua API đọc settings.
+  
+  Khi sửa (tách secret khỏi settings), phải **đổi bot token** trên `@BotFather`. Xem [notifications-hitl-review-plan.md](notifications-hitl-review-plan.md) A3 và [session-analytics-review-plan.md](session-analytics-review-plan.md) A1.
+- Telegram chưa dùng cho handoff hội thoại, khẩn cấp hoặc quá SLA. Kênh Telegram cá nhân trong profile user cũng chưa được dùng để gửi (notifications plan C3).

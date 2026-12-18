@@ -51,7 +51,8 @@ Luồng hiện tại:
 
 Nguyên tắc an toàn:
 
-- Không có chunks thì không gọi LLM để đoán.
+- Không có chunks thì không gọi LLM để đoán. Khi đó backend trả câu cố định bằng tiếng Việt (chưa theo `lang`).
+- Câu trả lời giữ lại mục "Người liên quan" (người biên soạn, review, xử lý) nếu context có.
 - Prompt yêu cầu LLM không thêm quy trình ngoài context.
 - Nếu context chưa đủ, câu trả lời phải nói rõ chưa đủ dữ liệu nội bộ.
 
@@ -95,6 +96,26 @@ Quy tắc match:
 - Nếu tài liệu có `hotel_scope=specific`, query từ khách sạn khác không được lấy.
 - Nếu tài liệu có `department_scope=specific`, query không đúng bộ phận không được lấy.
 - Nội dung dùng chung nên lưu một bản với scope `all`, không clone sang từng khách sạn/bộ phận.
+
+Cách lọc hiện tại: search lấy `topK × 5` ứng viên từ Qdrant rồi mới lọc hotel/bộ phận **trong bộ nhớ**. Khi có nhiều khách sạn, kết quả có thể rỗng dù tài liệu tồn tại. Plan chuyển sang lọc bằng filter của Qdrant.
+
+## Hạn chế đã biết (review 2026-12-18)
+
+Chi tiết: [rag-review-plan.md](rag-review-plan.md).
+
+Bảo mật:
+- Các endpoint theo `documentId` (xem, sửa, xóa) chưa kiểm tra tài liệu thuộc khách sạn nào (IDOR).
+- `documents` và `quality` không truyền `hotelId` thì trả dữ liệu mọi khách sạn.
+- Upload dùng `file.originalname` làm đường dẫn file tạm (path traversal).
+
+Lỗi chung với Guest RAG:
+- Chunker cắt overlap giữa chữ. Tài liệu ngắn hơn 50 ký tự sinh 0 chunk mà không báo lỗi.
+- Chunk không mang tiêu đề hoặc heading.
+- `updateDocument` xóa tài liệu cũ trước rồi mới nạp lại.
+
+Riêng `/answer`:
+- Gọi `llm.chat()` kèm system prompt của trợ lý khách, không dùng prompt nội bộ riêng.
+- Không truyền `hotelId` thì mặc định lấy khách sạn đầu tiên trong membership của user.
 
 ## Nguyên tắc dữ liệu
 

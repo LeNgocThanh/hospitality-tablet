@@ -2,6 +2,8 @@
 
 Tài liệu này là bản mô tả hiện trạng theo ngôn ngữ vận hành. Khi một tính năng đã đổi flow, hãy cập nhật file này và xóa mô tả cũ để tránh phát triển chồng chéo.
 
+> **Review code 2026-12-18:** nhiều mục dưới đây đã có nhưng còn lỗi quan trọng (định tuyến tiếng Việt, phân quyền theo khách sạn, secret trong settings, fallback live API…). Danh sách tổng hợp, thứ tự sửa và các câu hỏi cần chốt: [review-summary-and-decisions.md](review-summary-and-decisions.md). Thứ tự ưu tiên ngôn ngữ khi sửa: Việt, English → Trung, Nhật → Hàn, Pháp, Đức.
+
 ## 1. Trải nghiệm khách trên tablet
 
 Khách có thể:
@@ -30,6 +32,12 @@ Pipeline hiện có:
 - Routing qua service, scenario, live API, RAG, LLM.
 - Routing test center để test trigger và cảnh báo cấu hình dễ match sai.
 
+Hạn chế đã biết: xem [llm-orchestrator-review-plan.md](llm-orchestrator-review-plan.md).
+- Regex `\b` không khớp tiếng Việt có dấu.
+- Không có mini-app ứng viên thì không xét service.
+- Text chat chưa tự nhận diện ngôn ngữ.
+- `routingPriorities.scenario` không đưa scenario lên trước live API.
+
 Nguyên tắc routing:
 
 - Mỗi khách sạn có `settings.routingPriorities` để chỉnh thứ tự ưu tiên giữa `mini_app`, `service`, `scenario`, `live_api`, `rag`.
@@ -51,7 +59,7 @@ Live APIs dùng cho dữ liệu realtime hoặc dữ liệu không nên dựa v�
 - Weather theo lat/lng, fallback location text.
 - FX/tỷ giá, có cấu hình hotel FX nội bộ.
 - Hotel config nội bộ.
-- Priority/fallback giữa nhiều nguồn.
+- Priority giữa nhiều nguồn. Fallback sang nguồn kế tiếp chưa chạy đúng, và `config`/`fallbackTo` của rule chưa được dùng ([live-apis-review-plan.md](live-apis-review-plan.md)).
 - Bật/tắt từng API.
 - Áp dụng live API cho một/nhiều/toàn bộ khách sạn.
 - No-data message có thể localized.
@@ -114,7 +122,9 @@ Tablet có thể preview/mở URL/video, auto-open sau X giây, và không bật
 Scenario hiện có thêm:
 
 - Versioning/rollback khi tạo/sửa/xóa/import/rollback kịch bản.
-- Webhook action chọn được webhook từ registry nội bộ, URL thô chỉ là fallback.
+- Webhook action chọn được webhook từ registry nội bộ, URL thô chỉ là fallback. URL thô có rủi ro SSRF, plan sửa sẽ bỏ.
+
+Hạn chế đã biết: keyword so khớp chuỗi con sau khi bỏ dấu (ví dụ "món chay" khớp "cháy"), và kịch bản khẩn cấp chạy sau cùng. Xem [scenario-review-plan.md](scenario-review-plan.md).
 - Routing Test Center cảnh báo khi scenario trigger trùng service/live API.
 
 ## 6. Catalogs và Service Registry
@@ -201,7 +211,7 @@ Admin `/restaurant` hỗ trợ:
 Food-order app hỗ trợ:
 
 - Mở theo QR/tableCode.
-- Mở từ tablet bằng runtime `apiUrl`, `apiKey`, `hotelId`, `sessionId`.
+- Mở từ tablet bằng runtime `apiUrl`, `hotelId`, `sessionId` và `miniAppToken` (không gắn API key lên URL; token tự làm mới).
 - Chọn nhiều menu trong cùng giỏ.
 - Đa ngôn ngữ Việt/Anh cho UI, menu, món, option.
 - Chọn món/combo, size/topping/options.
@@ -211,6 +221,8 @@ Food-order app hỗ trợ:
 - Order lưu snapshot món/giá/menu/options để bảo toàn lịch sử.
 
 Voice-bot hỗ trợ hỏi menu hôm nay/buổi sáng/buổi trưa/buổi tối bằng Restaurant API. Nếu Restaurant API có dữ liệu phù hợp thì không dùng RAG menu/food/restaurant cùng lúc.
+
+Hạn chế đã biết ([restaurant-vietqr-review-plan.md](restaurant-vietqr-review-plan.md)): đợt sửa 1 đã vá bảo mật webhook, order và mini-app token (nhánh `fix/restaurant-vietqr-batch1`). Còn lại: QR bàn chứa key và bill gộp theo bàn (chờ phiên bàn T2); chưa có tra soát lệch tiền, phí phục vụ, VAT; báo cáo doanh thu bỏ qua bill trả một phần.
 
 ## 8.1 Laundry Mini App
 
@@ -276,6 +288,13 @@ Hospitality Admin đã bắt đầu dùng identity mới:
 - Các endpoint nghiệp vụ chính đã gắn `PermissionGuard`: knowledge, scenario, live API, service, API key, analytics, webhook và restaurant/food-order.
 - `PermissionGuard` cũng kiểm tra hotel scope từ `slug`, `hotelSlug`, `hotelId`, `targetSlug`, `hotelIds`, `targetHotelIds` để tránh user thao tác ngoài membership.
 
+Hạn chế đã biết ([rbac-identity-auth-review-plan.md](rbac-identity-auth-review-plan.md)):
+- Permission bị gộp phẳng qua mọi membership.
+- Route chỉ có `:id`, hoặc không truyền hotel, thì không bị kiểm tra phạm vi khách sạn.
+- `hotelIds` dạng chuỗi bị bỏ qua.
+- API key lưu plaintext.
+- Scope mặc định thực tế của API key xem trong `api-key-actors-and-scopes.md`. Tablet có thêm `miniapp:<app>:create/read`, staff device có thêm các scope mini-app.
+
 ## 10. Staff Inbox
 
 Đã có Staff Inbox nhẹ theo user login/JWT:
@@ -323,11 +342,12 @@ Notification nội bộ đã có nền riêng:
 - Nếu chưa có `notification_rules`, hệ thống dùng rule mặc định theo department của service hoặc department `restaurant` cho food-order.
 - Nếu có `notification_rules`, engine match theo `eventType`, `sourceType`, `status`, `paymentStatus`, `serviceKey`, `departmentKey` và gửi theo target user/department/hotel.
 
+SLA scanner đã có: cron mỗi phút tạo các event `service.escalation.*` (xem `notification-rules-and-service-assignment.md` mục 16). Hạn chế: chỉ xét 100 việc cũ nhất, và chạy trùng khi có nhiều instance.
+
 Các phần sẽ nối tiếp:
 
-- Channel ngoài như Telegram/Zalo/Facebook/email theo profile cá nhân.
-- Escalation theo cá nhân, bộ phận, role và toàn khách sạn.
-- SLA scanner tạo event quá hạn định kỳ.
+- Channel ngoài như Telegram/Zalo/Facebook/email theo profile cá nhân. Hiện chỉ lưu trong profile, chưa gửi.
+- Escalation theo cá nhân, role, ca làm việc và availability.
 
 ## 13. Hướng mở rộng còn lại
 
@@ -337,7 +357,7 @@ Các hướng chưa nên xem là đã xong:
 2. Ops dashboard realtime sâu hơn cấp khách sạn/chuỗi: service/order đang chờ, thiết bị hoạt động, survey xấu, notification lỗi.
 3. Notification channel ngoài app: Telegram/Zalo/Facebook/email theo profile cá nhân.
 4. Billing/invoice sâu hơn theo thực tế vận hành.
-5. Mini-app adapter cho spa/tour/maintenance ngoài food-order.
+5. Mini-app adapter cho spa/tour. Adapter cho food-order, laundry, transport, maintenance và lost-found đã có.
 6. Voice ordering sâu hơn: bot gom món/số lượng/options rồi mở food-order đúng context.
 7. KPI/report chính thức khi workflow nhân sự ổn định và được khách sạn xác nhận.
 

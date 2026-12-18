@@ -54,17 +54,22 @@ Mỗi field trong `formSchema` nên có:
 - `order`
 - `helpText`
 
-Role nên dùng khi có thể:
+Role nên dùng khi có thể (đúng tên role code đang đọc, kiểm tra ngày 2026-12-18):
 
 - `guest_name`
+- `guest_phone`
 - `room_number`
-- `time_service`
+- `service_date`: ngày phục vụ (`YYYY-MM-DD`)
+- `service_time`: giờ phục vụ (`HH:mm`, hoặc chuỗi ISO datetime)
+- `quantity`
 - `guest_note`
+
+`service_date` và `service_time` được dùng cho SLA, cảnh báo sắp hoặc quá giờ và escalation. Không có role `time_service`.
 
 ## Luồng vận hành
 
 1. Khách chat/voice hoặc bấm quick service.
-2. Matcher kiểm tra service intent rõ ràng.
+2. Matcher kiểm tra service intent rõ ràng. Hiện có **hai nơi** khớp trigger: tablet (phía client, trước khi gửi câu lên backend) và orchestrator ở backend. Cả hai đều so khớp chuỗi con, xem "Hạn chế đã biết".
 3. Nếu match rõ, bot/tablet mở form dịch vụ.
 4. Nếu không rõ, hệ thống fallback qua scenario, live API, RAG, LLM.
 5. Khách submit form.
@@ -81,3 +86,23 @@ Role nên dùng khi có thể:
 - Không thêm cột DB cho mỗi field dịch vụ mới.
 - Không xóa payload lịch sử khi form schema thay đổi.
 - Không hardcode status/filter nếu đã có catalog DB.
+
+Ghi chú: field `endpoint` hiện được lưu nhưng chưa có code nào dùng. `statusWorkflowKey` cũng được lưu nhưng chưa dùng để kiểm soát chuyển trạng thái.
+
+## Hạn chế đã biết (review 2026-12-18)
+
+Chi tiết và kế hoạch sửa: [hotel-service-registry-review-plan.md](hotel-service-registry-review-plan.md).
+
+Khớp trigger:
+- **Trigger so khớp theo chuỗi con**, và tablet còn so trên bản đã xóa dấu cách. Trigger `hỏng` khớp mọi câu có "không": "Phòng có wifi không?" mở form báo hỏng.
+- Trigger tiếng Trung, Nhật, Hàn khớp mọi tin nhắn.
+
+Route của tablet và dữ liệu khách:
+- Tablet nhận cả service đang tắt kèm `metadata` nội bộ.
+- Submit không kiểm tra service có bật hay không, không kiểm tra scope, không validate payload theo `formSchema`.
+- "Yêu cầu của bạn" lấy theo API key, nên khách sau thấy yêu cầu của khách trước trên cùng tablet.
+
+Giờ phục vụ và trạng thái:
+- Giờ phục vụ được hiểu theo UTC của server, lệch 7 tiếng với giờ Việt Nam.
+- Không kiểm soát chuyển trạng thái.
+- Xóa service là xóa luôn submission và audit.

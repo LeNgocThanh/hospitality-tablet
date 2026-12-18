@@ -318,14 +318,9 @@ API key có thêm scope:
 service:assign
 ```
 
-Default scopes hiện tại:
+Default scopes: xem bảng trong `api-key-actors-and-scopes.md` (đã đối chiếu code ngày 2026-12-18).
 
-- `tablet`: `chat:write`, `service:submit`
-- `staff_device`: `service:read`, `service:assign`, `service:status:update`, `miniapp:food_order:read`, `miniapp:food_order:status:update`
-- `integration`: `service:read`, `service:submit`, `service:assign`, `service:status:update`, `miniapp:food_order:read`, `miniapp:food_order:status:update`, `miniapp:food_order:payment:update`
-- `readonly`: `service:read`
-
-Tablet vẫn không cần `service:assign`.
+Lưu ý: theo code hiện tại, **không loại key nào có `service:assign` mặc định**, kể cả `staff_device` và `integration`. Muốn thiết bị gán việc thì admin phải tick thêm scope này. Tablet không cần `service:assign`.
 
 ## 13. UI hiện tại
 
@@ -356,9 +351,9 @@ Platform/Admin:
 
 Các phần nên làm sau:
 
-- UI gán người xử lý trong `/staff-inbox`.
-- Staff app riêng để nhân viên nhận việc, gán lại, đổi trạng thái và thêm note.
 - Báo cáo theo user/department khi workflow vận hành đã ổn định.
+
+Đã làm sau khi viết doc này: staff app (`hospitality-staff`, `hospitality-staff-mobile`) để nhân viên nhận việc, đổi trạng thái, thêm note. Báo cáo theo user/bộ phận có ở `/operations-reports`.
 
 ## 16. SLA notification escalation
 
@@ -408,3 +403,13 @@ Escalation notification vẫn đi qua cùng rule engine:
 
 - Nếu có `notification_rules` match event escalation, gửi theo rule đó.
 - Nếu không có rule match, fallback gửi hotel-wide và department của service để admin/hotel user dễ thấy hơn.
+
+## 17. Hạn chế đã biết (review 2026-12-18)
+
+Chi tiết: [notifications-hitl-review-plan.md](notifications-hitl-review-plan.md) mục C.
+
+- Notification gửi cho bộ phận là 1 dòng, nên trạng thái **đã đọc dùng chung**: một người đọc thì cả bộ phận thấy đã đọc.
+- Cron escalation lấy **100 việc cũ nhất** ở trạng thái active, gồm cả `sent`/`failed` có thể tồn mãi. Khi có trên 100 việc cũ, việc mới không được xét SLA.
+- Cron chạy trên mọi instance. Chống trùng bằng cách tìm rồi mới ghi, nên chạy nhiều instance sẽ gửi escalation trùng.
+- Rule không có điều kiện nào thì khớp mọi event.
+- Chỉ có kênh `app`. Kênh cá nhân (Telegram, Zalo, Facebook, `preferredChannel`) lưu trong profile nhưng chưa dùng để gửi.

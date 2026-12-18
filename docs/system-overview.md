@@ -2,6 +2,8 @@
 
 Tài liệu này tổng hợp bức tranh hiện tại của dự án: các app thành phần, kiến trúc, công nghệ, module lõi và những năng lực đã xây dựng được.
 
+> **Trạng thái review code (2026-12-18):** backend đang được review theo từng module trước khi code tiếp. Các phần STT/TTS, LLM/orchestrator, RAG, Scenario, Live APIs, Session/analytics, Notifications/HITL và RBAC/auth đã review xong. Kết quả, lỗi xuyên suốt, thứ tự sửa và các câu hỏi cần chốt nằm ở [review-summary-and-decisions.md](review-summary-and-decisions.md). Các năng lực ghi "đã làm được" bên dưới có thể còn lỗi; những chỗ quan trọng có ghi chú "hạn chế" kèm link plan.
+
 ## 1. Mục tiêu sản phẩm
 
 Ban đầu hệ thống là voice-bot cho khách sạn. Hiện tại đã phát triển thành một nền tảng vận hành hospitality gồm:
@@ -57,17 +59,20 @@ Cấu trúc chính:
 ```txt
 hospitality-voice-bot/
 ├─ apps/
-│  ├─ gateway/        # API gateway chính
-│  ├─ llm-service/    # service app phụ cho LLM nếu tách riêng
-│  ├─ rag-service/    # service app phụ cho RAG nếu tách riêng
-│  ├─ stt-service/    # service app phụ cho STT nếu tách riêng
-│  └─ tts-service/    # service app phụ cho TTS nếu tách riêng
+│  ├─ gateway/        # API gateway chính, hiện chứa toàn bộ logic chạy thật
+│  ├─ llm-service/    # boilerplate, chưa dùng (LLM chạy trong gateway)
+│  ├─ rag-service/    # boilerplate, chưa dùng
+│  ├─ stt-service/    # boilerplate, chưa dùng
+│  ├─ tts-service/    # boilerplate, chưa dùng
+│  └─ hospitality-voice-bot/  # boilerplate mặc định của Nest CLI, chưa dùng
 ├─ libs/
 │  ├─ hotel/          # hotel, API key, service registry, submissions, audit
 │  ├─ restaurant/     # food-order, menu, item, combo, bill/session
 │  ├─ laundry/        # laundry catalog, price list, order
 │  ├─ transport/      # transport concierge, partner, request
+│  ├─ maintenance/    # bảo trì, worklog, chi phí, nghiệm thu
 │  ├─ lost-found/     # Lost & Found case, task, event
+│  ├─ signage/        # tablet signage, playlist, analytics
 │  ├─ rag/            # ingest, chunking, query Qdrant
 │  ├─ llm/            # provider LLM offline/cloud
 │  ├─ stt/            # STT provider offline/cloud
@@ -77,7 +82,7 @@ hospitality-voice-bot/
 │  ├─ webhook/        # webhook outbound
 │  ├─ vietqr/         # VietQR, payment transaction, webhook/batch reconcile
 │  ├─ expense/        # sổ chi phí, phiếu duyệt chi phí, báo cáo chi phí
-│  ├─ pms/            # dự kiến: PMS connector, guest stay, room context, post charge
+│  ├─ (pms/)          # dự kiến, CHƯA có thư mục: PMS connector, guest stay, room context, post charge
 │  └─ shared/         # config/session/common types
 └─ scripts/           # seed, ingest, test, preflight
 ```
@@ -292,7 +297,7 @@ Vai trò:
 
 - Khách có thể chat hoặc nói bằng giọng nói.
 - Voice được STT thành text.
-- Có xử lý/wrap lại nội dung STT bằng LLM để giảm lỗi câu chữ trước khi hiểu ý.
+- Có xử lý/wrap lại nội dung STT bằng LLM để giảm lỗi câu chữ trước khi hiểu ý. Hạn chế: bước này đang dùng system prompt của trợ lý khách ([stt-tts-review-plan.md](stt-tts-review-plan.md)).
 - Bot tự nhận diện ngôn ngữ, cố gắng trả lời theo ngôn ngữ khách dùng.
 - TTS đọc câu trả lời, có nút dừng đọc.
 - Tablet có avatar/hiệu ứng bot sinh động theo âm lượng.
@@ -327,6 +332,14 @@ Hệ thống không chỉ gọi RAG/LLM đơn giản mà có routing nhiều ngu
 - Ưu tiên dữ liệu thực tế từ mini-app/service/live API trước RAG khi phù hợp.
 - Nếu admin đặt RAG ưu tiên hơn scenario, scenario sẽ không chen sửa câu trả lời sau LLM/RAG.
 
+Hạn chế đã biết của routing (chi tiết: [llm-orchestrator-review-plan.md](llm-orchestrator-review-plan.md)):
+- Không có mini-app nào khớp ứng viên thì action route trả về luôn mà không xét service.
+- Nhiều regex dùng `\b`, không khớp chữ tiếng Việt có dấu.
+- Câu có chữ "room" bị coi là hỏi giá phòng nên bỏ qua action route.
+- Text chat lấy ngôn ngữ theo `preferredLang ?? 'vi'`, chưa tự nhận diện.
+- `routingPriorities.scenario` không đưa scenario lên trước live API.
+- Ollama được gọi không có timeout, và mỗi lượt gọi LLM 3–4 lần.
+
 ### 5.3 RAG/Knowledge
 
 - Ingest tài liệu/chunk vào Qdrant.
@@ -359,12 +372,13 @@ Bot Quality khác Routing Test Center: `/routing-tests` dùng để soi trigger/
 ### 5.4 Live APIs
 
 - Cấu hình live APIs thành trang riêng.
-- Có bật/tắt, thứ tự ưu tiên, fallback theo thứ tự.
+- Có bật/tắt, thứ tự ưu tiên. Fallback theo thứ tự **chưa chạy đúng**: rule đầu tiên lỗi mà có no-data message thì trả luôn. Trường `config`/`fallbackTo` của rule chưa được dùng ([live-apis-review-plan.md](live-apis-review-plan.md)).
 - Có thể áp cho từng khách sạn hoặc toàn bộ khách sạn.
 - Có live APIs cho thời tiết, thời gian/ngày tháng, tỷ giá.
 - Weather dùng lat/lng là chính, fallback theo city.
 - FX có live API và cấu hình tỷ giá nội bộ.
 - Có message “không có dữ liệu” đa ngôn ngữ.
+- Lưu ý giấy phép: bản free của Open-Meteo chỉ cho phi thương mại. Tỷ giá trả về là mid-market, không phải giá quầy.
 
 ### 5.5 Scenarios/kịch bản
 
@@ -377,12 +391,17 @@ Bot Quality khác Routing Test Center: `/routing-tests` dùng để soi trigger/
 - Webhook action chọn được webhook từ registry nội bộ thay vì chỉ nhập URL thô.
 - Routing Test Center cảnh báo scenario trigger trùng service/live API.
 - Chọn nhiều kịch bản và áp sang khách sạn khác.
-- Có xử lý ngôn ngữ output để tránh mix ngôn ngữ.
+- Có xử lý ngôn ngữ output để tránh mix ngôn ngữ. Hạn chế: bước này hiện viết lại gần như mọi câu tiếng Việt, tốn thêm 1 lần LLM.
+- Hạn chế quan trọng ([scenario-review-plan.md](scenario-review-plan.md)):
+  - keyword so khớp chuỗi con sau khi bỏ dấu, nên "món chay" khớp trigger "cháy" của kịch bản khẩn cấp;
+  - kịch bản khẩn cấp chạy sau cùng và không báo nhân viên;
+  - IDOR theo `:id`;
+  - `webhook_call` nhận URL tự do.
 
 ### 5.6 Service Registry và form động
 
 - Dịch vụ của khách sạn được cấu hình bằng service registry.
-- Form động theo schema, có field role như `guest_name`, `room_number`, `service_time`, `guest_note`.
+- Form động theo schema, có field role như `guest_name`, `guest_phone`, `room_number`, `service_date`, `service_time`, `quantity`, `guest_note`.
 - Form có đa ngôn ngữ label/placeholder/help text.
 - Có select options thân thiện, không bắt admin nhập JSON cho các phần phổ biến.
 - Service có trigger nhiều từ/cụm từ.
@@ -392,6 +411,14 @@ Bot Quality khác Routing Test Center: `/routing-tests` dùng để soi trigger/
 - Form submit tạo `service_submission` và lưu payload lịch sử.
 - Tablet hiển thị danh sách yêu cầu của khách, chia đang thực hiện/đã kết thúc.
 - Khách có thể hủy yêu cầu khi trạng thái còn phù hợp.
+- Hạn chế quan trọng ([hotel-service-registry-review-plan.md](hotel-service-registry-review-plan.md)):
+  - tablet tự khớp trigger theo chuỗi con, nên "… không?" mở form báo hỏng;
+  - tablet thấy service đang tắt và metadata nội bộ;
+  - payload không được validate;
+  - khách sau thấy yêu cầu của khách trước trên cùng tablet;
+  - giờ phục vụ tính theo UTC;
+  - xóa service là xóa luôn lịch sử;
+  - lưu settings qua admin làm mất `routingPriorities`/`signage`.
 
 ### 5.7 SLA, assignment, audit service
 
@@ -454,7 +481,10 @@ Bot Quality khác Routing Test Center: `/routing-tests` dùng để soi trigger/
 - Có notification `survey.low_score` khi khách đánh giá thấp hơn ngưỡng cấu hình.
 - Có seed notification rules mẫu.
 - Có header notification trong admin.
-- Có profile user với kênh thông báo cá nhân: Telegram, Zalo, Facebook, preferred channel, bật/tắt notification.
+- Có profile user với kênh thông báo cá nhân: Telegram, Zalo, Facebook, preferred channel, bật/tắt notification. Hạn chế: các kênh này mới được **lưu**, chưa được dùng để gửi. Hiện chỉ có kênh trong app và Telegram cấp khách sạn cho yêu cầu dịch vụ mới.
+- Hạn chế khác ([notifications-hitl-review-plan.md](notifications-hitl-review-plan.md)):
+  - trạng thái đã đọc dùng chung cho cả bộ phận;
+  - cron escalation chỉ xét 100 việc cũ nhất và chạy trùng khi có nhiều instance.
 
 ### 5.11 User, RBAC, Platform admin
 
@@ -468,6 +498,12 @@ Bot Quality khác Routing Test Center: `/routing-tests` dùng để soi trigger/
 - Hotel membership có roles, permissions, department keys.
 - Admin không được cấp quyền vượt quá quyền mình có theo nguyên tắc thiết kế.
 - API nghiệp vụ đang dần được siết bằng permission guard.
+- Hạn chế nghiêm trọng ([rbac-identity-auth-review-plan.md](rbac-identity-auth-review-plan.md)):
+  - quyền hiện **gộp phẳng qua mọi membership**, chưa tính theo từng khách sạn;
+  - route theo `:id` (api-key, webhook, tài liệu RAG, scenario) chưa đối chiếu khách sạn;
+  - hotel admin sửa được catalog toàn platform;
+  - API key lưu plaintext;
+  - `tokenVersion` chưa được kiểm tra.
 
 ### 5.12 Staff app và availability
 
@@ -515,7 +551,7 @@ Bot Quality khác Routing Test Center: `/routing-tests` dùng để soi trigger/
 - Thanh toán tách khỏi trạng thái phục vụ.
 - Trạng thái cuối là completed, không phải paid.
 - VietQR là lựa chọn bật/tắt theo hotel settings; khi khách mở QR sẽ tạo `payment_transactions.pending`.
-- Webhook hoặc batch reconcile từ API ngân hàng/Casso/SePay match theo mã bill và số tiền.
+- Webhook hoặc batch reconcile từ SePay/Casso/generic match theo mã bill và số tiền; secret bắt buộc, gửi qua header.
 - Production webhook dùng chung backend handler nhưng URL phải tách theo khách sạn và nghiệp vụ, ví dụ `/v1/vietqr/restaurant/webhook/:hotelId` và `/v1/vietqr/laundry/webhook/:hotelId`.
 - Nếu số tiền khớp, backend tự tạo `dining_payment` method `qr` và cập nhật trạng thái thanh toán.
 - Nếu khách chuyển thiếu/thừa, transaction chuyển `amount_mismatch` để admin xác nhận tay.
@@ -526,6 +562,10 @@ Bot Quality khác Routing Test Center: `/routing-tests` dùng để soi trigger/
 - Bestseller filter và báo cáo món bán chạy.
 - Gợi ý mở food-order khi bot trả menu.
 - Food-order đã theo Mini App Protocol như laundry/transport/maintenance: nhận runtime context, dùng mini-app session token nếu có và bắn event submit/cancel/error về tablet.
+
+Hạn chế đã biết (review 2026-12-18, chi tiết: [restaurant-vietqr-review-plan.md](restaurant-vietqr-review-plan.md)):
+- Đợt sửa 1 (nhánh `fix/restaurant-vietqr-batch1`, chưa merge) đã vá: webhook VietQR bắt buộc secret qua header và nhận đúng payload SePay/Casso; chống ghi trùng thanh toán; khách không tự chọn phòng/bàn/bill và không xem được bill người khác; tablet không gắn API key lên URL; validate order; menu/promotion theo múi giờ khách sạn.
+- Còn lại: QR bàn in sẵn vẫn chứa key và bill gộp theo bàn (chờ phiên bàn T2); key phòng thấy bill của khách trước (chờ `stayId`); chưa có tra soát lệch tiền, phí phục vụ, VAT; báo cáo doanh thu chỉ tính order `paid`.
 
 ### 5.14 Maintenance mini app
 
@@ -724,6 +764,8 @@ Một user có thể thuộc nhiều khách sạn. Mỗi membership có thể c�
 - Department keys.
 - Active/disabled.
 
+Lưu ý: department được giữ theo từng khách sạn, nhưng permissions hiện bị gộp thành một danh sách chung khi build token. Xem RBAC plan A1.
+
 ## 8. Những nguyên tắc kiến trúc đã thống nhất
 
 - Tablet/guest không cần login, định danh bằng API key.
@@ -760,6 +802,20 @@ Một user có thể thuộc nhiều khách sạn. Mỗi membership có thể c�
 - Test bot nên chạy qua Bot Quality dry-run để không tạo conversation/lifecycle/service/order giả.
 
 ## 9. Tài liệu liên quan
+
+Kết quả review code và kế hoạch sửa (2026-12-18):
+
+- `docs/review-summary-and-decisions.md`: tổng hợp, thứ tự sửa, câu hỏi cần chốt
+- `docs/stt-tts-review-plan.md`
+- `docs/llm-orchestrator-review-plan.md`
+- `docs/rag-review-plan.md`
+- `docs/scenario-review-plan.md`
+- `docs/live-apis-review-plan.md`
+- `docs/session-analytics-review-plan.md`
+- `docs/notifications-hitl-review-plan.md`
+- `docs/rbac-identity-auth-review-plan.md`
+- `docs/hotel-service-registry-review-plan.md`
+- `docs/restaurant-vietqr-review-plan.md`
 
 Một số docs chi tiết đang có:
 
@@ -800,12 +856,19 @@ Một số docs chi tiết đang có:
 - `docs/signage.sql`
 - `docs/scenario-versions.sql`
 - `docs/stt-offline.md`
+- `docs/stt-provider-selection.md`
 - `docs/tts-language.md`
+- `docs/tts-multilingual-voices.md`
+- `docs/api-key-actors-and-scopes.md`
+- `docs/service-notifications-telegram.md`
+- `docs/lifecycle-survey.md`
 - `docs/notification-rules-and-service-assignment.md`
 - `docs/bot-quality-test-sets.md`
 - `docs/bot-quality-test-cases.sql`
 
 ## 10. Hướng phát triển tiếp theo
+
+**Ưu tiên hiện tại:** chưa làm tính năng mới. Sửa theo kết quả review, bắt đầu bằng Giai đoạn 0 bảo mật chung, rồi tới đúng cho tiếng Việt và English (xem [review-summary-and-decisions.md](review-summary-and-decisions.md)). Các hướng dưới đây làm sau đợt sửa.
 
 Các hướng có giá trị cao tiếp theo:
 

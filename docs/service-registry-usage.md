@@ -90,9 +90,14 @@ Ví dụ:
 Các field role quan trọng:
 
 - `guest_name`: tên khách.
+- `guest_phone`: số điện thoại khách.
 - `room_number`: số phòng.
-- `time_service`: thời gian khách muốn được phục vụ, dùng cho SLA/cảnh báo.
+- `service_date`: ngày khách muốn được phục vụ.
+- `service_time`: giờ khách muốn được phục vụ (`HH:mm` hoặc ISO datetime). Cùng với `service_date`, dùng cho SLA và cảnh báo.
+- `quantity`: số lượng.
 - `guest_note`: ghi chú của khách.
+
+Lưu ý: không có role `time_service`. Form cũ dùng role này sẽ không được tính SLA theo giờ phục vụ. Nếu không có role, backend thử các key dự phòng `serviceDate`/`date`/`pickupDate`… và `serviceTime`/`time`/`pickupTime`…
 
 ### Metadata/SLA
 
@@ -100,16 +105,28 @@ Cấu hình vận hành mở rộng.
 
 Ví dụ:
 
+Các key code đang đọc (kiểm tra ngày 2026-12-18):
+
 ```json
 {
   "sla": {
     "enabled": true,
-    "warningMinutesBefore": 15,
-    "overdueGraceMinutes": 0,
-    "allowGuestCancelBeforeStatus": ["submitted", "acknowledged"]
-  }
+    "assignDueMin": 5,
+    "responseDueMin": 10,
+    "warningBeforeServiceMin": 30,
+    "allowGuestCancelBeforeAck": true
+  },
+  "activeListGraceMin": 0
 }
 ```
+
+- `assignDueMin`: quá số phút này chưa gán người hoặc bộ phận thì escalation `unassigned`. Không có thì dùng `responseDueMin`.
+- `responseDueMin`: quá số phút này còn `submitted` thì escalation `unacknowledged`.
+- `warningBeforeServiceMin`: số phút trước giờ phục vụ để báo "sắp tới hạn" (mặc định 30).
+- `allowGuestCancelBeforeAck: false`: không cho khách hủy. Khách chỉ hủy được khi yêu cầu còn `submitted`.
+- `activeListGraceMin`: sau giờ phục vụ bao nhiêu phút thì ẩn khỏi danh sách "đang thực hiện" của khách.
+
+Các key `warningMinutesBefore`, `overdueGraceMinutes`, `allowGuestCancelBeforeStatus` trong bản doc cũ **không được code đọc**.
 
 ## Khi khách submit form
 
@@ -120,7 +137,7 @@ Backend sẽ:
 - lưu `sourceApiKeyId`, `sourceApiKeyLabel`, `sourceApiKeyType`
 - gắn `sessionId`, `conversationId`, `lifecycleId` nếu có
 - ghi event `submitted`
-- lưu `guestNote`/`timeService` dạng field chuẩn nếu form có role tương ứng
+- chép ghi chú của khách (role `guest_note`) vào `internalNote` dạng "Khách đặt: …". Hiện chỉ chạy khi field dùng key dự phòng, xem plan C7. Giờ phục vụ **không** được lưu thành cột riêng; SLA đọc lại từ payload.
 - gửi Telegram notification nếu khách sạn đã cấu hình
 - lưu thêm message vào conversations để admin thấy bot đã mở form và khách đã gửi form
 
@@ -138,6 +155,15 @@ Tablet hiển thị:
 - quick services ở màn hình đầu.
 - form động khi khách chọn dịch vụ.
 - `Yêu cầu của bạn`/activity feed để khách xem yêu cầu đang thực hiện và yêu cầu đã kết thúc gần đây.
+
+## Hạn chế đã biết (review 2026-12-18)
+
+Xem [hotel-service-registry-review-plan.md](hotel-service-registry-review-plan.md):
+- Tablet tự khớp trigger theo chuỗi con. Trigger mặc định `hỏng` khớp mọi câu có "không". Nên tạm bỏ trigger này cho tới khi sửa bộ so khớp.
+- "Yêu cầu của bạn" lấy theo API key, nên khách sau trên cùng tablet thấy yêu cầu của khách trước.
+- Giờ phục vụ tính theo UTC của server.
+- `priority` của service: admin liệt kê số lớn lên trước, còn routing chọn số nhỏ trước.
+- Lưu cài đặt khách sạn qua admin bị mất các key không có trong DTO, ví dụ `routingPriorities`.
 - khách có thể hủy yêu cầu khi status còn cho phép, kèm lý do.
 
 ## Nguyên tắc tránh match nhầm

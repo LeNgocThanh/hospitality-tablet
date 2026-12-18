@@ -12,6 +12,10 @@ WebSocket là lớp realtime mới cho human-in-the-loop, chạy song song với
 - Tablet/mini app có thể xác thực bằng API key.
 - Staff/admin xác thực bằng JWT Bearer và cần quyền `conversation:assist`.
 - WebSocket chỉ cho subscribe vào hotel/session hợp lệ, không cho đọc chéo khách sạn.
+- **Hạn chế hiện tại (review 2026-12-18):**
+  - API key không truyền `sessionId` thì nhận realtime **cả khách sạn**; truyền `sessionId` bất kỳ thì nghe được phiên của khách khác. Tablet giữ API key trên thiết bị nên rủi ro cao.
+  - JWT chỉ được kiểm tra một lần khi subscribe.
+  - Plan sửa: API key chỉ subscribe đúng session của nó; stream cả khách sạn chỉ cho JWT có `conversation:assist`. Xem [notifications-hitl-review-plan.md](notifications-hitl-review-plan.md) A1, A5.
 
 ## Endpoint socket
 
@@ -36,7 +40,7 @@ Payload:
 }
 ```
 
-Nếu không truyền `sessionId`, client sẽ nhận realtime tất cả conversation của khách sạn mà actor được phép xem.
+Nếu không truyền `sessionId`, client sẽ nhận realtime tất cả conversation của khách sạn. Hiện điều này áp dụng cho cả API key tablet (xem hạn chế ở trên).
 
 Backend trả event:
 

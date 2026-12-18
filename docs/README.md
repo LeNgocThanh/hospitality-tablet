@@ -9,6 +9,24 @@ Thư mục này là tài liệu vận hành cho toàn bộ nền tảng hospital
 - `docs/feature-map.md`: bản đồ tính năng để tránh làm chồng chéo.
 - `docs/deployment-notes.md`: ghi chú chạy/deploy local/VPS.
 
+## Review code và kế hoạch sửa (2026-12-18)
+
+Đọc trước khi sửa code:
+
+- `docs/review-summary-and-decisions.md`: tổng hợp kết quả review, lỗi xuyên suốt, Giai đoạn 0 bảo mật chung, lộ trình và **câu hỏi cần chốt**.
+- `docs/stt-tts-review-plan.md`
+- `docs/llm-orchestrator-review-plan.md`
+- `docs/rag-review-plan.md`
+- `docs/scenario-review-plan.md`
+- `docs/live-apis-review-plan.md`
+- `docs/session-analytics-review-plan.md`
+- `docs/notifications-hitl-review-plan.md`
+- `docs/rbac-identity-auth-review-plan.md`
+- `docs/hotel-service-registry-review-plan.md`
+- `docs/restaurant-vietqr-review-plan.md`
+
+Doc mô tả tính năng có mục "Hạn chế đã biết" trỏ về plan tương ứng. Khi sửa xong một mục trong plan, cập nhật doc tính năng và xóa dòng hạn chế đó.
+
 ## Nhóm AI, bot và tri thức
 
 - `docs/scenario-flow.md`: nguyên lý scenario, matcher, executor, versioning, webhook registry và conflict rules.
@@ -25,6 +43,9 @@ Thư mục này là tài liệu vận hành cho toàn bộ nền tảng hospital
 - `docs/service-registry-spec.md`: nguyên lý Service Registry và form động.
 - `docs/service-registry-usage.md`: cách cấu hình service theo khách sạn.
 - `docs/notification-rules-and-service-assignment.md`: notification rules, assignment và audit actor.
+- `docs/service-notifications-telegram.md`: thông báo Telegram cấp khách sạn cho yêu cầu dịch vụ mới.
+- `docs/human-in-the-loop.md`: bot mode, AI draft, staff chat với khách.
+- `docs/human-in-the-loop-websocket.md`: realtime WebSocket/SSE cho hội thoại.
 - `docs/operations-reports.md`: báo cáo vận hành theo service, mini-app, user, bộ phận và thời gian.
 - `docs/staff-availability.md`: availability, offwork approval, handover và workload.
 - `docs/staff-inbox.md`: staff app/inbox cho nhân viên xử lý service và mini-app.

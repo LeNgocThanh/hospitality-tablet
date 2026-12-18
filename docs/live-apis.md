@@ -25,9 +25,14 @@ Live API có thể:
 - bật/tắt.
 - cấu hình priority.
 - áp dụng cho một/nhiều/toàn bộ khách sạn.
-- fallback sang nguồn khác theo thứ tự.
 - có no-data message thân thiện/đa ngôn ngữ.
-- truyền hotel context như lat/lng, timezone, city, hotel config.
+- dùng hotel context (lat/lng, timezone, city) lấy từ **hotel settings**.
+
+Chưa chạy đúng như cấu hình (xem mục "Hạn chế đã biết" ở cuối):
+
+- Fallback theo thứ tự: rule đầu tiên lỗi mà có `noDataMessage`/`defaultValue` thì trả luôn, không thử rule kế tiếp.
+- Trường `fallbackTo` và `config` của rule được lưu nhưng orchestrator không đọc.
+- Rule `kind = 'custom'` được lưu nhưng không có code chạy.
 
 ## Nguyên tắc trigger
 
@@ -54,7 +59,7 @@ Một nhóm live API có thể có nhiều nguồn:
 3. Fixed value.
 4. No-data message.
 
-Ví dụ weather:
+Ví dụ weather (thiết kế mong muốn; hiện bước chuyển giữa các rule chưa đúng như trên):
 
 1. gọi Open-Meteo theo lat/lng.
 2. fallback theo location/city nếu lat/lng lỗi.
@@ -108,3 +113,26 @@ Ví dụ:
   "en": "I do not have enough real-time data to answer this accurately yet."
 }
 ```
+
+## Hạn chế đã biết (review 2026-12-18)
+
+Chi tiết và phương án nâng cấp nguồn dữ liệu: [live-apis-review-plan.md](live-apis-review-plan.md). Lỗi định tuyến liên quan: [llm-orchestrator-review-plan.md](llm-orchestrator-review-plan.md) A2, A5–A8.
+
+Lỗi:
+- Hỏi "ngày kia" vẫn trả thời tiết ngày mai.
+- Câu thời tiết tiếng Anh chứa mô tả tiếng Việt, vì weather code chỉ được map sang tiếng Việt.
+- Câu FX hiện "(nguồn: registry)" thay vì tên nguồn thật. Tách số tiền kiểu Việt Nam (`1.000.000`, "500k") chưa đúng.
+- API ngoài lỗi mạng có thể làm cả lượt chat trả 500.
+- Regex nhận intent dùng `\b`, không khớp với chữ tiếng Việt có dấu ("tỷ giá", "giờ").
+
+Cấu hình và quản trị:
+- Lưu rule là xóa hết rồi tạo lại, không dùng transaction, và từng rule không được validate.
+- Chưa có nút "chạy thử rule".
+- Chưa có cache cho weather, FX và geocoding.
+
+Nguồn dữ liệu:
+- Bản miễn phí của Open-Meteo chỉ cho phi thương mại.
+- open.er-api cập nhật 1 lần/ngày và bắt buộc ghi nguồn.
+- Tỷ giá trả về là mid-market, không phải giá mua/bán tại quầy.
+- Frankfurter (ECB) không có VND.
+- Các quyết định cần chốt: Q13–Q15 trong [review-summary-and-decisions.md](review-summary-and-decisions.md).

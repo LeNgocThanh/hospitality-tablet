@@ -61,7 +61,7 @@ Trang `/laundry` gồm 4 tab:
 1. Tablet nhận mini-app catalog `laundry`.
 2. Khách nói/chat keyword như `giặt là`, `giặt đồ`, `laundry`.
 3. Bot trả CTA `miniapp://laundry`.
-4. Tablet mở `hospitality-laundry` trong iframe, truyền launch context chuẩn như `apiUrl`, `apiKey`, `hotelId`, `sessionId`, `lang`, `roomNumber`, `sourceTabletLabel` và `miniAppToken` nếu có.
+4. Tablet mở `hospitality-laundry` trong iframe, truyền launch context chuẩn như `apiUrl`, `hotelId`, `sessionId`, `lang`, `roomNumber`, `sourceTabletLabel` và `miniAppToken` (tablet không còn truyền `apiKey`, xem [mini-app-protocol.md](mini-app-protocol.md)).
 5. Mini app tải catalog/bảng giá từ `/v1/laundry/catalog`.
 6. Khách chọn loại đồ + loại giặt + số lượng.
 7. Mini app gửi `/v1/laundry/orders`.
