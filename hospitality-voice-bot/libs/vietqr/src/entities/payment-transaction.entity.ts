@@ -2,7 +2,10 @@ import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, Update
 
 export type PaymentTransactionStatus = 'pending' | 'matched' | 'amount_mismatch' | 'manual_confirmed' | 'cancelled' | 'expired';
 export type PaymentTransactionSource = 'vietqr' | 'bank_api' | 'casso' | 'sepay' | 'manual';
+export type PaymentTransactionTargetType = 'dining_session' | 'service_submission' | 'laundry_order';
 
+// Một giao dịch ngân hàng (mã của provider) chỉ được gắn vào một transaction trong mỗi khách sạn.
+@Index('uq_payment_txn_provider_txn', ['hotelId', 'providerTransactionId'], { unique: true, where: '"providerTransactionId" IS NOT NULL' })
 @Entity('payment_transactions')
 export class PaymentTransaction {
   @PrimaryGeneratedColumn('uuid')
@@ -14,7 +17,7 @@ export class PaymentTransaction {
 
   @Index()
   @Column()
-  targetType: 'dining_session' | 'service_submission' | 'laundry_order';
+  targetType: PaymentTransactionTargetType;
 
   @Index()
   @Column()

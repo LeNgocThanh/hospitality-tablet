@@ -19,6 +19,8 @@ const config: Config = {
     '^@app/webhook(.*)$':   '<rootDir>/libs/webhook/src$1',
     '^@app/scenario(.*)$':  '<rootDir>/libs/scenario/src$1',
     '^@app/restaurant(.*)$': '<rootDir>/libs/restaurant/src$1',
+    '^@app/vietqr(.*)$':    '<rootDir>/libs/vietqr/src$1',
+    '^@app/laundry(.*)$':   '<rootDir>/libs/laundry/src$1',
   },
   globals: {
     'ts-jest': {

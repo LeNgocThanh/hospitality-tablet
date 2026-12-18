@@ -1,5 +1,5 @@
 ﻿import { useState, useRef, useEffect } from 'react';
-import { chatApi, hotelApi, HOTEL_ID, CTA_AUTO_OPEN_SEC, BOT_AVATAR_URL, TABLE_CODE, API_URL, API_KEY, type ApiKeyRoomContext, type ConversationMessage, type MiniAppCatalog, type SignageContent } from './api/client';
+import { chatApi, hotelApi, HOTEL_ID, CTA_AUTO_OPEN_SEC, BOT_AVATAR_URL, TABLE_CODE, API_URL, type ApiKeyRoomContext, type ConversationMessage, type MiniAppCatalog, type SignageContent } from './api/client';
 import { useMemo } from 'react';
 import { useAudioRecorder } from './hooks/useAudioRecorder';
 import { ChevronDown, Languages, Mic, MicOff, Send, Trash2, Volume2, Loader2, Wifi, WifiOff } from 'lucide-react';
@@ -321,6 +321,7 @@ const UI_TEXT: Record<UiLang, {
   serviceSubmitted: string;
   serviceOpenFailed: string;
   foodOrderLabel: string;
+  miniAppOpenError: string;
   myRequests: string;
   myRequestsTitle: string;
   myRequestsEmpty: string;
@@ -380,6 +381,7 @@ const UI_TEXT: Record<UiLang, {
     serviceSubmitted: '✅ Mình đã gửi yêu cầu {serviceName} cho nhân viên khách sạn.',
     serviceOpenFailed: '⚠️ Không thể gửi yêu cầu dịch vụ lúc này.',
     foodOrderLabel: '🍽️ Đặt món',
+    miniAppOpenError: 'Không mở được ứng dụng lúc này. Vui lòng thử lại hoặc gọi lễ tân.',
     myRequests: 'Yêu cầu',
     myRequestsTitle: 'Hoạt động của bạn',
     myRequestsEmpty: 'Chưa có hoạt động nào đang thực hiện.',
@@ -439,6 +441,7 @@ const UI_TEXT: Record<UiLang, {
     serviceSubmitted: '✅ Your {serviceName} request has been sent to the hotel staff.',
     serviceOpenFailed: '⚠️ Unable to send the service request right now.',
     foodOrderLabel: '🍽️ Food order',
+    miniAppOpenError: 'The app cannot be opened right now. Please try again or contact reception.',
     myRequests: 'Requests',
     myRequestsTitle: 'Your activities',
     myRequestsEmpty: 'No activities in progress yet.',
@@ -498,6 +501,7 @@ const UI_TEXT: Record<UiLang, {
     serviceSubmitted: '✅ 您的{serviceName}请求已发送给酒店工作人员。',
     serviceOpenFailed: '⚠️ 当前无法提交服务请求。',
     foodOrderLabel: '🍽️ 点餐',
+    miniAppOpenError: '暂时无法打开应用，请重试或联系前台。',
     myRequests: '请求',
     myRequestsTitle: '您的活动',
     myRequestsEmpty: '暂无进行中的活动。',
@@ -557,6 +561,7 @@ const UI_TEXT: Record<UiLang, {
     serviceSubmitted: '✅ {serviceName}のリクエストをホテルスタッフに送信しました。',
     serviceOpenFailed: '⚠️ 現在サービスを送信できません。',
     foodOrderLabel: '🍽️ 注文する',
+    miniAppOpenError: '現在アプリを開けません。もう一度お試しいただくか、フロントへご連絡ください。',
     myRequests: 'リクエスト',
     myRequestsTitle: 'お客様のアクティビティ',
     myRequestsEmpty: '進行中のアクティビティはありません。',
@@ -616,6 +621,7 @@ const UI_TEXT: Record<UiLang, {
     serviceSubmitted: '✅ {serviceName} 요청을 호텔 직원에게 보냈습니다.',
     serviceOpenFailed: '⚠️ 현재 서비스 요청을 보낼 수 없습니다.',
     foodOrderLabel: '🍽️ 음식 주문',
+    miniAppOpenError: '지금은 앱을 열 수 없습니다. 다시 시도하시거나 프런트에 문의해 주세요.',
     myRequests: '요청',
     myRequestsTitle: '내 활동',
     myRequestsEmpty: '진행 중인 활동이 없습니다.',
@@ -711,7 +717,7 @@ export default function App() {
     try {
       const url = new URL(baseUrl, window.location.href);
       url.searchParams.set('apiUrl', API_URL);
-      url.searchParams.set('apiKey', API_KEY);
+      // Không gắn API key của tablet lên URL (lộ qua lịch sử, log, Referer); mini-app chỉ dùng token ngắn hạn.
       url.searchParams.set('hotelId', HOTEL_ID);
       url.searchParams.set('source', 'tablet');
       url.searchParams.set('sessionId', sessionId);
@@ -727,19 +733,22 @@ export default function App() {
       if (roomContext.roomNumber && !url.searchParams.get('roomNumber')) {
         url.searchParams.set('roomNumber', roomContext.roomNumber);
       }
+      // Phòng/bàn trong token do backend lấy từ API key; tablet không gửi context.
       const tokenRes = await hotelApi.miniAppSessionToken(appKey, {
         sessionId,
         preferredLang: activeLang,
-        context: roomContext,
       }).catch(() => null);
-      if (tokenRes?.data?.token) {
-        url.searchParams.set('miniAppToken', tokenRes.data.token);
-        url.searchParams.set('miniAppTokenType', tokenRes.data.tokenType ?? 'Bearer');
-        url.searchParams.set('miniAppTokenExpiresIn', String(tokenRes.data.expiresInSec ?? 900));
+      if (!tokenRes?.data?.token) {
+        console.warn(`Cannot get mini app session token for ${appKey}`);
+        window.alert(ui.miniAppOpenError);
+        return '';
       }
+      url.searchParams.set('miniAppToken', tokenRes.data.token);
+      url.searchParams.set('miniAppTokenType', tokenRes.data.tokenType ?? 'Bearer');
+      url.searchParams.set('miniAppTokenExpiresIn', String(tokenRes.data.expiresInSec ?? 900));
       return url.toString();
     } catch {
-      return baseUrl;
+      return '';
     }
   }
 

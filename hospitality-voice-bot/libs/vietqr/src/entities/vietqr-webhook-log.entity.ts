@@ -1,6 +1,6 @@
 import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn } from 'typeorm';
 
-export type VietqrWebhookLogStatus = 'matched' | 'unmatched' | 'amount_mismatch' | 'duplicate' | 'error';
+export type VietqrWebhookLogStatus = 'matched' | 'unmatched' | 'amount_mismatch' | 'duplicate' | 'ignored' | 'error';
 
 @Entity('vietqr_webhook_logs')
 export class VietqrWebhookLog {

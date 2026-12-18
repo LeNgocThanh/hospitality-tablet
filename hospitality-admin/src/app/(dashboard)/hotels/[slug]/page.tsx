@@ -935,7 +935,7 @@ export default function HotelDetailPage() {
                     ['accountName', 'Tên tài khoản', 'Tên chủ tài khoản'],
                     ['template', 'Template QR', 'compact2'],
                     ['descriptionPrefix', 'Tiền tố nội dung CK', 'FOOD'],
-                    ['webhookSecret', 'Webhook secret', 'Secret để xác thực webhook'],
+                    ['webhookSecret', 'Webhook secret (bắt buộc)', 'Secret dài, ngẫu nhiên; dùng làm API Key ở SePay'],
                   ].map(([key, label, placeholder]) => (
                     <div key={key} className="space-y-1.5">
                       <Label>{label}</Label>
@@ -968,7 +968,7 @@ export default function HotelDetailPage() {
                       <Copy className="w-4 h-4" /> Copy
                     </Button>
                   </div>
-                  <FieldHint text="URL này được backend tạo theo khách sạn và nghiệp vụ. Dùng URL này để cấu hình webhook ở Casso/SePay/ngân hàng." />
+                  <FieldHint text="URL này được backend tạo theo khách sạn và nghiệp vụ. Bắt buộc nhập Webhook secret: chưa có secret thì webhook bị từ chối. SePay: chọn xác thực API Key và dán secret (gửi qua header Authorization: Apikey ...). Generic: gửi header x-vietqr-secret. Không đưa secret lên URL." />
                 </div>
                 <FieldHint text="QR sẽ dùng mã bill làm nội dung chuyển khoản. Khi webhook xác nhận thành công, hệ thống tự ghi nhận thanh toán QR; admin vẫn có thể ghi nhận tay nếu cần." />
               </div>
@@ -1024,7 +1024,7 @@ export default function HotelDetailPage() {
                     ['accountName', 'Tên tài khoản', 'Tên chủ tài khoản'],
                     ['template', 'Template QR', 'compact2'],
                     ['descriptionPrefix', 'Tiền tố nội dung CK', 'LAUNDRY'],
-                    ['webhookSecret', 'Webhook secret', 'Secret để xác thực webhook'],
+                    ['webhookSecret', 'Webhook secret (bắt buộc)', 'Secret dài, ngẫu nhiên; dùng làm API Key ở SePay'],
                   ].map(([key, label, placeholder]) => (
                     <div key={key} className="space-y-1.5">
                       <Label>{label}</Label>
@@ -1057,7 +1057,7 @@ export default function HotelDetailPage() {
                       <Copy className="w-4 h-4" /> Copy
                     </Button>
                   </div>
-                  <FieldHint text="URL này được backend tạo theo khách sạn và nghiệp vụ. Dùng URL này để cấu hình webhook ở Casso/SePay/ngân hàng." />
+                  <FieldHint text="URL này được backend tạo theo khách sạn và nghiệp vụ. Bắt buộc nhập Webhook secret: chưa có secret thì webhook bị từ chối. SePay: chọn xác thực API Key và dán secret (gửi qua header Authorization: Apikey ...). Generic: gửi header x-vietqr-secret. Không đưa secret lên URL." />
                 </div>
                 <FieldHint text="QR sẽ dùng mã order giặt là làm nội dung chuyển khoản. Webhook hoặc đối soát batch khớp tiền sẽ tự chuyển bill laundry sang đã thanh toán." />
               </div>

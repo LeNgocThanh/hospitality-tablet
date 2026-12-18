@@ -148,6 +148,9 @@ class ConfirmPaymentTransactionDto {
   @IsOptional() @IsString() note?: string;
 }
 
+const MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024;
+const MAX_VIDEO_UPLOAD_BYTES = 50 * 1024 * 1024;
+
 class DeleteRestaurantMediaDto {
   @IsString() publicId: string;
   @IsOptional() @IsIn(['image', 'video', 'raw', 'auto']) resourceType?: 'image' | 'video' | 'raw' | 'auto';
@@ -223,12 +226,17 @@ export class RestaurantAdminController {
 
   @Post('media/upload')
   @RequirePermissions('miniapp:food_order:manage')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_VIDEO_UPLOAD_BYTES } }))
   @ApiOperation({ summary: 'Upload media món/combo lên Cloudinary' })
   async uploadMedia(@Param('slug') slug: string, @UploadedFile() file: Express.Multer.File, @Body('resourceType') resourceType?: 'image' | 'video' | 'raw' | 'auto') {
     if (!file) throw new BadRequestException('Missing file');
     const config = this._cloudinaryConfig();
-    const kind = resourceType === 'video' ? 'video' : resourceType === 'raw' ? 'raw' : 'image';
+    // Chỉ nhận ảnh/video, giới hạn dung lượng theo loại.
+    const isVideo = file.mimetype?.startsWith('video/');
+    const isImage = file.mimetype?.startsWith('image/');
+    if (!isVideo && !isImage) throw new BadRequestException('MEDIA_TYPE_NOT_ALLOWED');
+    if (isImage && file.size > MAX_IMAGE_UPLOAD_BYTES) throw new BadRequestException('MEDIA_TOO_LARGE');
+    const kind = isVideo ? 'video' : 'image';
     const timestamp = Math.floor(Date.now() / 1000);
     const publicId = this._cloudinaryPublicId(slug);
     const folder = config.folder;
@@ -255,8 +263,12 @@ export class RestaurantAdminController {
   @Post('media/delete')
   @RequirePermissions('miniapp:food_order:manage')
   @ApiOperation({ summary: 'Xóa media món/combo trên Cloudinary' })
-  async deleteMedia(@Body() dto: DeleteRestaurantMediaDto) {
+  async deleteMedia(@Param('slug') slug: string, @Body() dto: DeleteRestaurantMediaDto) {
     const config = this._cloudinaryConfig();
+    // Chỉ xoá media do khách sạn này upload (public_id có dạng `<folder>/<slug>_...`).
+    if (!dto.publicId.startsWith(`${config.folder}/${this._safeSlug(slug)}_`)) {
+      throw new BadRequestException('MEDIA_NOT_OWNED_BY_HOTEL');
+    }
     const kind = dto.resourceType === 'video' ? 'video' : dto.resourceType === 'raw' ? 'raw' : 'image';
     const timestamp = Math.floor(Date.now() / 1000);
     const signature = this._cloudinarySignature({ public_id: dto.publicId, timestamp }, config.apiSecret);
@@ -423,15 +435,21 @@ export class RestaurantAdminController {
     @Request() req: any,
   ) {
     const actor = buildAuditActorLabel(req.user);
+    // confirmTransactionManually chỉ thành công một lần (từ pending/amount_mismatch).
     const transaction = await this.vietqr.confirmTransactionManually(slug, id, actor, dto.note);
     if (transaction.targetType === 'dining_session') {
-      return this.restaurant.addDiningPayment(slug, transaction.targetId, {
+      // Mã giao dịch ngân hàng (nếu có) làm reference để unique index chặn ghi trùng với webhook.
+      const reference = transaction.providerTransactionId ?? `manual:${transaction.id}`;
+      const result = await this.restaurant.recordDiningPayment(slug, transaction.targetId, {
         amount: transaction.receivedAmount ?? transaction.expectedAmount,
         method: 'qr',
-        reference: transaction.providerTransactionId ?? transaction.reference,
+        reference,
         note: dto.note ?? transaction.note ?? 'Xác nhận tay giao dịch QR',
         actor,
+        allowClosedSession: true,
       });
+      if (result.status === 'duplicate') throw new BadRequestException('PAYMENT_ALREADY_RECORDED');
+      return this.restaurant.getDiningSession(slug, transaction.targetId);
     }
     return transaction;
   }
@@ -502,8 +520,12 @@ export class RestaurantAdminController {
     };
   }
 
+  private _safeSlug(slug: string) {
+    return slug.replace(/[^a-z0-9_-]/gi, '-').toLowerCase();
+  }
+
   private _cloudinaryPublicId(slug: string) {
-    const safeSlug = slug.replace(/[^a-z0-9_-]/gi, '-').toLowerCase();
+    const safeSlug = this._safeSlug(slug);
     const timestamp = new Date().toISOString().replace(/[-:.TZ]/g, '');
     const random = crypto.randomBytes(4).toString('hex');
     return `${safeSlug}_${timestamp}_${random}`;

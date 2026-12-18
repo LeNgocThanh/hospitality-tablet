@@ -1,11 +1,9 @@
-import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Param, Patch, Post, Query, Request } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Request } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { IsArray, IsOptional, IsString } from 'class-validator';
 import { LaundryService, LaundryServiceType } from '@app/laundry';
 import { HotelService } from '@app/hotel';
 import { VietqrService } from '@app/vietqr';
-import { Public } from '../auth/auth.guard';
-import { VietqrPaymentWebhookService } from './vietqr-payment-webhook.service';
 
 class CreateLaundryOrderDto {
   @IsOptional() @IsString() guestName?: string;
@@ -19,18 +17,6 @@ class CreateLaundryOrderDto {
   @IsOptional() metadata?: Record<string, any>;
 }
 
-class VietqrWebhookDto {
-  @IsOptional() amount?: string | number;
-  @IsOptional() @IsString() reference?: string;
-  @IsOptional() @IsString() content?: string;
-  @IsOptional() @IsString() description?: string;
-  @IsOptional() @IsString() transactionId?: string;
-}
-
-class VietqrReconcileDto {
-  @IsOptional() transactions?: Record<string, any>[];
-}
-
 @ApiTags('Laundry')
 @Controller('v1/laundry')
 export class LaundryController {
@@ -38,7 +24,6 @@ export class LaundryController {
     private readonly laundry: LaundryService,
     private readonly hotels: HotelService,
     private readonly vietqr: VietqrService,
-    private readonly vietqrWebhook: VietqrPaymentWebhookService,
   ) {}
 
   @Get('catalog')
@@ -66,7 +51,6 @@ export class LaundryController {
       amount: order.total,
       currency: order.currency,
       reference: order.orderCode,
-      description: order.roomNumber || order.guestName,
     });
     if (paymentRequest.enabled) {
       const transaction = await this.vietqr.createOrUpdatePendingTransaction({
@@ -78,7 +62,7 @@ export class LaundryController {
         currency: order.currency,
         transferContent: paymentRequest.transferContent,
         source: 'vietqr',
-        metadata: { orderCode: order.orderCode, roomNumber: order.roomNumber, guestName: order.guestName },
+        metadata: { orderCode: order.orderCode, roomNumber: order.roomNumber },
       });
       return { ...paymentRequest, transactionId: transaction.id, transactionStatus: transaction.status };
     }
@@ -92,31 +76,6 @@ export class LaundryController {
       apiKeyId: req.user?.keyId,
       sessionId,
     });
-  }
-
-  @Public()
-  @Post('vietqr/webhook/:hotelId')
-  @ApiOperation({ summary: 'Webhook xác nhận thanh toán VietQR cho order giặt là' })
-  async confirmLaundryVietqrPayment(
-    @Param('hotelId') hotelId: string,
-    @Body() dto: VietqrWebhookDto,
-    @Headers('x-vietqr-secret') secretHeader?: string,
-    @Query('secret') secretQuery?: string,
-  ) {
-    return this.vietqrWebhook.confirmPayment('laundry', hotelId, dto as Record<string, any>, secretHeader || secretQuery);
-  }
-
-  @Public()
-  @Post('vietqr/reconcile/:hotelId')
-  @ApiOperation({ summary: 'Đối soát batch giao dịch ngân hàng/Casso/Sepay cho laundry' })
-  async reconcileLaundryVietqrPayments(
-    @Param('hotelId') hotelId: string,
-    @Body() dto: VietqrReconcileDto,
-    @Headers('x-vietqr-secret') secretHeader?: string,
-    @Query('secret') secretQuery?: string,
-  ) {
-    const rows = Array.isArray(dto.transactions) ? dto.transactions : [];
-    return this.vietqrWebhook.reconcilePayments('laundry', hotelId, rows, secretHeader || secretQuery);
   }
 
   @Patch('orders/:id/cancel')

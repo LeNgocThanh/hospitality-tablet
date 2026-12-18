@@ -4,6 +4,7 @@ export type DiningSessionStatus = 'open' | 'payment_pending' | 'paid' | 'complet
 export type DiningPaymentStatus = 'unpaid' | 'partially_paid' | 'paid' | 'refunded' | 'voided';
 export type DiningPaymentMethod = 'cash' | 'bank_transfer' | 'card' | 'room_charge' | 'qr' | 'other';
 
+@Index('uq_dining_session_code', ['hotelId', 'sessionCode'], { unique: true })
 @Entity('dining_sessions')
 export class DiningSession {
   @PrimaryGeneratedColumn('uuid')
@@ -72,6 +73,8 @@ export class DiningSession {
   updatedAt: Date;
 }
 
+// Một giao dịch QR (mã giao dịch ngân hàng) chỉ được ghi vào bill một lần.
+@Index('uq_dining_payment_qr_reference', ['hotelId', 'method', 'reference'], { unique: true, where: `"method" = 'qr' AND "reference" IS NOT NULL` })
 @Entity('dining_payments')
 export class DiningPayment {
   @PrimaryGeneratedColumn('uuid')

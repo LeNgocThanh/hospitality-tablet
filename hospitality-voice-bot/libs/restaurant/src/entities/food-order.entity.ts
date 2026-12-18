@@ -5,6 +5,7 @@ export type FoodOrderStatus = 'draft' | 'submitted' | 'accepted' | 'preparing' |
 export type FoodOrderPaymentStatus = 'unpaid' | 'partially_paid' | 'paid' | 'refunded' | 'voided';
 export type FoodOrderPaymentMethod = 'cash' | 'bank_transfer' | 'card' | 'room_charge' | 'qr' | 'other';
 
+@Index('uq_food_order_code', ['hotelId', 'orderCode'], { unique: true })
 @Entity('food_orders')
 export class FoodOrder {
   @PrimaryGeneratedColumn('uuid')

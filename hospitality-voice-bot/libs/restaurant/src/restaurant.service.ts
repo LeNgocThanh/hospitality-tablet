@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Between, Brackets, In, Repository } from 'typeorm';
+import { Between, Brackets, DataSource, EntityManager, In, Repository } from 'typeorm';
 import { FoodCategory } from './entities/food-category.entity';
 import { FoodItem } from './entities/food-item.entity';
 import { FoodMenu, FoodMenuEntry } from './entities/food-menu.entity';
@@ -8,6 +8,27 @@ import { FoodOrder, FoodOrderItem, FoodOrderPaymentMethod, FoodOrderPaymentStatu
 import { FoodPromotionRule } from './entities/food-promotion.entity';
 import { RestaurantTable } from './entities/restaurant-table.entity';
 import { DiningPayment, DiningPaymentMethod, DiningSession, DiningSessionEvent, DiningSessionStatus } from './entities/dining-session.entity';
+import { createDiningGuestToken, generateRestaurantCode, maskPhone, verifyDiningGuestToken, zonedClock } from './restaurant-utils';
+
+export const MAX_ORDER_LINES = 50;
+export const MAX_LINE_QUANTITY = 50;
+
+/** Ai đang xem bill/order phía khách. */
+export type GuestActor = {
+  apiKeyId?: string;
+  /** Key gắn cố định với phòng/bàn (context có roomNumber hoặc tableCode). */
+  locationBound?: boolean;
+  /** Token bill trả về lúc tạo order (header `X-Guest-Token`). */
+  guestToken?: string;
+};
+
+export type CreateOrderOptions = {
+  timezone?: string;
+  /** Bill đã được xác thực bằng guest token, order mới gộp vào bill này nếu bill còn mở. */
+  joinDiningSessionId?: string;
+  /** Số phòng lấy từ context của key (true) hay do khách tự nhập (false). */
+  roomVerified?: boolean;
+};
 
 type OrderItemInput = { itemId: string; quantity?: number; note?: string; options?: Record<string, any>; menuId?: string };
 type ComboItemInput = { itemId: string; quantity?: number; groupKey?: string; required?: boolean };
@@ -66,6 +87,7 @@ export class RestaurantService {
     @InjectRepository(DiningSession) private readonly diningSessionRepo: Repository<DiningSession>,
     @InjectRepository(DiningPayment) private readonly diningPaymentRepo: Repository<DiningPayment>,
     @InjectRepository(DiningSessionEvent) private readonly diningEventRepo: Repository<DiningSessionEvent>,
+    private readonly dataSource: DataSource,
   ) {}
 
   listCategories(hotelId: string) {
@@ -183,24 +205,24 @@ export class RestaurantService {
     return this.menuEntryRepo.save(next);
   }
 
-  async getActiveMenu(hotelId: string) {
+  async getActiveMenu(hotelId: string, timezone?: string) {
     const menus = await this.menuRepo.find({
       where: { hotelId, enabled: true },
       order: { isDefault: 'DESC', createdAt: 'DESC' },
     });
-    const menu = menus.find(item => this.isMenuActiveNow(item)) ?? menus.find(item => item.isDefault) ?? menus[0] ?? null;
+    const menu = menus.find(item => this.isMenuActiveNow(item, new Date(), timezone)) ?? menus.find(item => item.isDefault) ?? menus[0] ?? null;
     if (!menu) return null;
     return { ...menu, entries: await this.listMenuEntries(hotelId, menu.id) };
   }
 
-  async listEnabledMenusWithEntries(hotelId: string) {
+  async listEnabledMenusWithEntries(hotelId: string, timezone?: string) {
     const menus = await this.menuRepo.find({
       where: { hotelId, enabled: true },
       order: { isDefault: 'DESC', createdAt: 'DESC' },
     });
     return Promise.all(menus.map(async menu => ({
       ...menu,
-      isActiveNow: this.isMenuActiveNow(menu),
+      isActiveNow: this.isMenuActiveNow(menu, new Date(), timezone),
       entries: await this.listMenuEntries(hotelId, menu.id),
     })));
   }
@@ -230,7 +252,7 @@ export class RestaurantService {
     return this.promotionRepo.find({ where: { hotelId }, order: { priority: 'ASC', createdAt: 'DESC' } });
   }
 
-  async listActivePromotions(hotelId: string) {
+  async listActivePromotions(hotelId: string, timezone?: string) {
     const now = new Date();
     const rows = await this.promotionRepo.find({
       where: { hotelId, enabled: true },
@@ -244,7 +266,7 @@ export class RestaurantService {
         name: rule.name,
         description: rule.description,
         media: rule.media ?? [],
-        isActiveNow: this.isPromotionActive(rule, now),
+        isActiveNow: this.isPromotionActive(rule, now, timezone),
         autoApply: rule.autoApply,
         discountType: rule.discountType,
         applyMode: rule.applyMode,
@@ -307,7 +329,7 @@ export class RestaurantService {
     return { success: true };
   }
 
-  private async resolvePromotions(hotelId: string, subtotal: number, data: Partial<FoodOrder>, lines: OrderLineBuild[]) {
+  private async resolvePromotions(hotelId: string, subtotal: number, data: Partial<FoodOrder>, lines: OrderLineBuild[], timezone?: string) {
     if (Number(data.discountTotal ?? 0) > 0) {
       return { discountTotal: 0, applications: [] as PromotionApplication[], maxTotalDiscount: 0 };
     }
@@ -322,7 +344,7 @@ export class RestaurantService {
     ].filter(Boolean));
     const itemIds = new Set(lines.map(line => line.item.id));
     const candidates = rules
-      .filter(rule => this.isPromotionActive(rule, now))
+      .filter(rule => this.isPromotionActive(rule, now, timezone))
       .filter(rule => subtotal >= Number(rule.minSubtotal ?? 0))
       .filter(rule => this.isPromotionUsageAvailable(rule))
       .filter(rule => this.isPromotionScopeMatched(rule, { menuIds, itemIds, source: data.source, roomNumber: data.roomNumber, tableCode: data.tableCode }))
@@ -373,15 +395,17 @@ export class RestaurantService {
     };
   }
 
-  private isPromotionActive(rule: FoodPromotionRule, now: Date) {
+  private isPromotionActive(rule: FoodPromotionRule, now: Date, timezone?: string) {
     if (rule.startsAt && new Date(rule.startsAt).getTime() > now.getTime()) return false;
     if (rule.endsAt && new Date(rule.endsAt).getTime() < now.getTime()) return false;
+    // Lịch theo giờ của khách sạn, không theo múi giờ máy chủ.
+    const clock = zonedClock(now, timezone);
     const days = Array.isArray(rule.schedule?.days) ? rule.schedule.days.map(Number) : [];
-    if (days.length && !days.includes(now.getDay())) return false;
+    if (days.length && !days.includes(clock.dayIndex)) return false;
     const timeFrom = String(rule.schedule?.timeFrom ?? '');
     const timeTo = String(rule.schedule?.timeTo ?? '');
     if (timeFrom || timeTo) {
-      const current = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const current = `${String(clock.hours).padStart(2, '0')}:${String(clock.minutes).padStart(2, '0')}`;
       if (timeFrom && current < timeFrom) return false;
       if (timeTo && current > timeTo) return false;
     }
@@ -483,10 +507,11 @@ export class RestaurantService {
     return this.tableRepo.findOne({ where: { hotelId, tableCode, status: 'active' } });
   }
 
-  private async findOrCreateDiningSession(hotelId: string, data: Partial<FoodOrder>) {
+  private async findOrCreateDiningSession(hotelId: string, data: Partial<FoodOrder>, options: CreateOrderOptions = {}) {
     const metadata = data.metadata ?? {};
-    if (metadata.diningSessionId) {
-      const existing = await this.diningSessionRepo.findOne({ where: { id: metadata.diningSessionId, hotelId } });
+    // Chỉ gộp vào bill do server xác thực (guest token), không nhận diningSessionId từ client.
+    if (options.joinDiningSessionId) {
+      const existing = await this.diningSessionRepo.findOne({ where: { id: options.joinDiningSessionId, hotelId } });
       if (existing && ['open', 'payment_pending'].includes(existing.status)) return existing;
     }
 
@@ -496,9 +521,13 @@ export class RestaurantService {
       .andWhere('session.status IN (:...statuses)', { statuses: ['open', 'payment_pending'] });
 
     if (data.tableCode) {
+      // Tạm thời: gộp theo bàn cho tới khi có phiên bàn (Q25/T2).
       qb.andWhere('session.tableCode = :tableCode', { tableCode: data.tableCode });
-    } else if (data.roomNumber) {
+    } else if (data.roomNumber && options.roomVerified) {
       qb.andWhere('session.roomNumber = :roomNumber', { roomNumber: data.roomNumber });
+    } else if (data.roomNumber) {
+      // Số phòng do khách tự nhập: không gộp vào bill đang mở của phòng đó.
+      return this.createDiningSession(hotelId, data);
     } else if (metadata.sessionId) {
       qb.andWhere('session.sourceSessionId = :sessionId', { sessionId: metadata.sessionId });
     } else if (metadata.sourceApiKeyId) {
@@ -516,7 +545,7 @@ export class RestaurantService {
     const metadata = data.metadata ?? {};
     const session = await this.diningSessionRepo.save(this.diningSessionRepo.create({
       hotelId,
-      sessionCode: `DS-${Date.now().toString(36).toUpperCase()}`,
+      sessionCode: generateRestaurantCode('DS'),
       status: 'open',
       paymentStatus: 'unpaid',
       source: data.source ?? 'table',
@@ -535,19 +564,21 @@ export class RestaurantService {
         sourceApiKeyLabel: metadata.sourceApiKeyLabel,
         sourceApiKeyType: metadata.sourceApiKeyType,
         fulfillmentType: metadata.fulfillmentType,
+        roomVerified: metadata.roomVerified,
       },
     }));
     await this.addDiningEvent(hotelId, session.id, 'session.created', { sessionCode: session.sessionCode }, 'system');
     return session;
   }
 
-  private addDiningEvent(hotelId: string, diningSessionId: string, event: string, payload: Record<string, any> = {}, actor?: string) {
-    return this.diningEventRepo.save(this.diningEventRepo.create({ hotelId, diningSessionId, event, payload, actor }));
+  private addDiningEvent(hotelId: string, diningSessionId: string, event: string, payload: Record<string, any> = {}, actor?: string, manager?: EntityManager) {
+    const repo = manager ? manager.getRepository(DiningSessionEvent) : this.diningEventRepo;
+    return repo.save(repo.create({ hotelId, diningSessionId, event, payload, actor }));
   }
 
-  async createOrder(hotelId: string, data: Partial<FoodOrder> & { items?: OrderItemInput[] }) {
+  async createOrder(hotelId: string, data: Partial<FoodOrder> & { items?: OrderItemInput[] }, options: CreateOrderOptions = {}) {
     const itemsInput = data.items ?? [];
-    const diningSession = await this.findOrCreateDiningSession(hotelId, data);
+    this.assertOrderItemsShape(itemsInput);
     const itemIds = itemsInput.map(item => item.itemId);
     const itemsById = await this.loadItemsWithComboChildren(hotelId, itemIds);
     const categoriesById = await this.loadCategoriesForItems(hotelId, Array.from(itemsById.values()));
@@ -562,12 +593,20 @@ export class RestaurantService {
         .filter(item => item.enabled && item.available && itemIds.includes(item.id))
         .map(item => [item.id, item]),
     );
-    const orderCode = data.orderCode ?? `FO-${Date.now().toString(36).toUpperCase()}`;
+    const unavailableItemIds = Array.from(new Set(itemIds.filter(id => !purchasableItemsById.has(id))));
+    if (unavailableItemIds.length) {
+      // Từ chối cả order và báo rõ món nào không bán được, thay vì lặng lẽ bỏ món hoặc tạo order 0đ.
+      throw new BadRequestException({ message: 'ITEMS_UNAVAILABLE', itemIds: unavailableItemIds });
+    }
+    await this.assertItemsOrderableFromMenus(hotelId, itemsInput, menuEntriesByKey, options.timezone);
+    const orderCode = generateRestaurantCode('FO');
     const orderLines = itemsInput
       .map(input => this.buildOrderLine(input, purchasableItemsById, categoriesById, menuEntriesByKey))
       .filter(Boolean) as OrderLineBuild[];
+    if (!orderLines.length) throw new BadRequestException('ORDER_EMPTY');
+    const diningSession = await this.findOrCreateDiningSession(hotelId, data, options);
     const subtotal = orderLines.reduce((sum, line) => sum + line.lineTotal, 0);
-    const promotionResult = await this.resolvePromotions(hotelId, subtotal, data, orderLines);
+    const promotionResult = await this.resolvePromotions(hotelId, subtotal, data, orderLines, options.timezone);
     const discountTotal = Math.max(0, Math.min(subtotal, Number(data.discountTotal ?? promotionResult.discountTotal ?? 0)));
     const total = subtotal - discountTotal;
     const rawStatus = (data as any).status;
@@ -661,6 +700,56 @@ export class RestaurantService {
     }
 
     return this.getOrder(hotelId, order.id);
+  }
+
+  /** Kiểm hình dạng `items` ở tầng service (phòng khi có nơi gọi không qua DTO). */
+  private assertOrderItemsShape(itemsInput: OrderItemInput[]) {
+    if (!Array.isArray(itemsInput) || !itemsInput.length) throw new BadRequestException('ORDER_EMPTY');
+    if (itemsInput.length > MAX_ORDER_LINES) throw new BadRequestException('ORDER_TOO_MANY_LINES');
+    for (const input of itemsInput) {
+      if (!input?.itemId || typeof input.itemId !== 'string') throw new BadRequestException('INVALID_ITEM_ID');
+      const quantity = input.quantity ?? 1;
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_LINE_QUANTITY) {
+        throw new BadRequestException('INVALID_QUANTITY');
+      }
+    }
+  }
+
+  /**
+   * Món phải thuộc một menu đang bật và đang trong giờ (theo múi giờ khách sạn).
+   * Nếu khách gửi `menuId` thì menu đó phải đang mở và chứa món; giá override chỉ lấy từ menu đó.
+   * Khách sạn chưa cấu hình menu nào thì cho đặt mọi món đang bán (giữ hành vi cũ).
+   */
+  private async assertItemsOrderableFromMenus(
+    hotelId: string,
+    itemsInput: OrderItemInput[],
+    menuEntriesByKey: Map<string, FoodMenuEntry>,
+    timezone?: string,
+  ) {
+    const menus = await this.menuRepo.find({ where: { hotelId, enabled: true } });
+    if (!menus.length) {
+      if (itemsInput.some(input => input.menuId)) throw new BadRequestException('MENU_NOT_AVAILABLE');
+      return;
+    }
+    const now = new Date();
+    const activeMenuIds = new Set(menus.filter(menu => this.isMenuActiveNow(menu, now, timezone)).map(menu => menu.id));
+    const itemsWithoutMenu = itemsInput.filter(input => !input.menuId).map(input => input.itemId);
+    const activeEntries = itemsWithoutMenu.length && activeMenuIds.size
+      ? await this.menuEntryRepo.find({ where: { hotelId, menuId: In(Array.from(activeMenuIds)), itemId: In(itemsWithoutMenu), enabled: true } })
+      : [];
+    const itemsInActiveMenus = new Set(activeEntries.map(entry => entry.itemId));
+    const notOrderable: string[] = [];
+    for (const input of itemsInput) {
+      if (input.menuId) {
+        const ok = activeMenuIds.has(input.menuId) && menuEntriesByKey.has(`${input.menuId}:${input.itemId}`);
+        if (!ok) notOrderable.push(input.itemId);
+      } else if (!itemsInActiveMenus.has(input.itemId)) {
+        notOrderable.push(input.itemId);
+      }
+    }
+    if (notOrderable.length) {
+      throw new BadRequestException({ message: 'ITEMS_NOT_IN_ACTIVE_MENU', itemIds: Array.from(new Set(notOrderable)) });
+    }
   }
 
   private async loadItemsWithComboChildren(hotelId: string, itemIds: string[]) {
@@ -800,7 +889,7 @@ export class RestaurantService {
   ): OrderLineBuild | null {
     const item = purchasableItemsById.get(input.itemId);
     if (!item) return null;
-    const quantity = Math.max(1, Number(input.quantity ?? 1));
+    const quantity = input.quantity ?? 1;
     const menuEntry = input.menuId ? menuEntriesByKey.get(`${input.menuId}:${input.itemId}`) ?? null : null;
     const appliedOptions = this.resolveAppliedOptions(item, input.options ?? {});
     const optionDelta = appliedOptions.reduce((sum, option) => sum + Number(option.priceDelta ?? 0), 0);
@@ -895,11 +984,14 @@ export class RestaurantService {
     return { ...order, items, statusLogs };
   }
 
-  private async recalculateDiningSessionTotals(hotelId: string, diningSessionId: string) {
+  private async recalculateDiningSessionTotals(hotelId: string, diningSessionId: string, manager?: EntityManager) {
+    const orderRepo = manager ? manager.getRepository(FoodOrder) : this.orderRepo;
+    const paymentRepo = manager ? manager.getRepository(DiningPayment) : this.diningPaymentRepo;
+    const sessionRepo = manager ? manager.getRepository(DiningSession) : this.diningSessionRepo;
     const [orders, payments, session] = await Promise.all([
-      this.orderRepo.find({ where: { hotelId, diningSessionId } }),
-      this.diningPaymentRepo.find({ where: { hotelId, diningSessionId } }),
-      this.diningSessionRepo.findOne({ where: { id: diningSessionId, hotelId } }),
+      orderRepo.find({ where: { hotelId, diningSessionId } }),
+      paymentRepo.find({ where: { hotelId, diningSessionId } }),
+      sessionRepo.findOne({ where: { id: diningSessionId, hotelId } }),
     ]);
     if (!session) return null;
     const billableOrders = orders.filter(order => !['cancelled', 'draft'].includes(order.status));
@@ -918,8 +1010,8 @@ export class RestaurantService {
       .slice()
       .sort((left, right) => new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime())
       .pop();
-    const saved = await this.diningSessionRepo.save(session);
-    await this.syncDiningSessionOrderPayments(hotelId, diningSessionId, saved.paymentStatus, latestPayment);
+    const saved = await sessionRepo.save(session);
+    await this.syncDiningSessionOrderPayments(hotelId, diningSessionId, saved.paymentStatus, latestPayment, manager);
     return saved;
   }
 
@@ -928,8 +1020,10 @@ export class RestaurantService {
     diningSessionId: string,
     paymentStatus: FoodOrderPaymentStatus,
     latestPayment?: DiningPayment,
+    manager?: EntityManager,
   ) {
-    const orders = await this.orderRepo.find({ where: { hotelId, diningSessionId } });
+    const orderRepo = manager ? manager.getRepository(FoodOrder) : this.orderRepo;
+    const orders = await orderRepo.find({ where: { hotelId, diningSessionId } });
     const billableOrders = orders.filter(order => !['cancelled', 'draft'].includes(order.status));
     if (!billableOrders.length) return;
 
@@ -941,7 +1035,7 @@ export class RestaurantService {
         order.paymentReference = latestPayment.reference;
         order.paymentNote = latestPayment.note;
       }
-      return this.orderRepo.save(order);
+      return orderRepo.save(order);
     }));
   }
 
@@ -981,70 +1075,75 @@ export class RestaurantService {
     };
   }
 
-  async getDiningSessionByCode(hotelId: string, sessionCode: string) {
-    const session = await this.diningSessionRepo.findOne({ where: { hotelId, sessionCode } });
-    if (!session) throw new NotFoundException('DINING_SESSION_NOT_FOUND');
-    return this.getDiningSession(hotelId, session.id);
+  /** Tìm bill theo mã (dùng cho đối soát). Trả `null` nếu không có. */
+  findDiningSessionByCode(hotelId: string, sessionCode: string) {
+    return this.diningSessionRepo.findOne({ where: { hotelId, sessionCode } });
   }
 
+  /**
+   * Thêm thanh toán vào bill. Chạy trong một transaction DB, khoá dòng bill để hai thanh toán
+   * đồng thời không làm sai tổng. Thanh toán QR trùng `reference` (mã giao dịch ngân hàng) trả `duplicate`.
+   */
   async addDiningPayment(
     hotelId: string,
     diningSessionId: string,
-    data: { amount?: string | number; method?: DiningPaymentMethod; reference?: string; note?: string; actor?: string },
+    data: { amount?: string | number; method?: DiningPaymentMethod; reference?: string; note?: string; actor?: string; allowClosedSession?: boolean },
   ) {
-    const session = await this.diningSessionRepo.findOne({ where: { id: diningSessionId, hotelId } });
-    if (!session) throw new NotFoundException('DINING_SESSION_NOT_FOUND');
-    if (['completed', 'cancelled'].includes(session.status)) throw new BadRequestException('DINING_SESSION_CLOSED');
-    const remaining = Math.max(0, Number(session.total ?? 0) - Number(session.paidTotal ?? 0));
-    const amount = Number(data.amount ?? remaining);
-    if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
-    const payment = await this.diningPaymentRepo.save(this.diningPaymentRepo.create({
-      hotelId,
-      diningSessionId,
-      amount: amount.toFixed(2),
-      currency: session.currency,
-      method: data.method ?? 'cash',
-      reference: data.reference?.trim() || undefined,
-      note: data.note?.trim() || undefined,
-      actor: data.actor,
-    }));
-    await this.addDiningEvent(hotelId, diningSessionId, 'payment.created', {
-      paymentId: payment.id,
-      amount: payment.amount,
-      method: payment.method,
-      reference: payment.reference,
-    }, data.actor);
-    await this.recalculateDiningSessionTotals(hotelId, diningSessionId);
+    const result = await this.recordDiningPayment(hotelId, diningSessionId, data);
+    if (result.status === 'duplicate') throw new BadRequestException('PAYMENT_ALREADY_RECORDED');
     return this.getDiningSession(hotelId, diningSessionId);
   }
 
-  async confirmDiningQrPayment(
+  async recordDiningPayment(
     hotelId: string,
-    sessionCode: string,
-    data: { amount?: string | number; reference?: string; note?: string; transactionId?: string; actor?: string },
-  ) {
-    const session = await this.diningSessionRepo.findOne({ where: { hotelId, sessionCode } });
-    if (!session) throw new NotFoundException('DINING_SESSION_NOT_FOUND');
-    const reference = data.reference?.trim() || data.transactionId?.trim() || sessionCode;
-    const existing = await this.diningPaymentRepo.findOne({ where: { hotelId, reference, method: 'qr' as DiningPaymentMethod } });
-    if (existing) {
-      return {
-        status: 'duplicate' as const,
-        diningSessionId: session.id,
-        session: await this.getDiningSession(hotelId, session.id),
-      };
+    diningSessionId: string,
+    data: { amount?: string | number; method?: DiningPaymentMethod; reference?: string; note?: string; actor?: string; allowClosedSession?: boolean },
+  ): Promise<{ status: 'recorded' | 'duplicate'; paymentId?: string }> {
+    const method = data.method ?? 'cash';
+    const reference = data.reference?.trim() || undefined;
+    try {
+      return await this.dataSource.transaction(async manager => {
+        const session = await manager.getRepository(DiningSession).findOne({
+          where: { id: diningSessionId, hotelId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!session) throw new NotFoundException('DINING_SESSION_NOT_FOUND');
+        // Tiền đã về tài khoản (webhook) thì vẫn ghi dù bill đã đóng; thao tác tay thì không.
+        if (!data.allowClosedSession && ['completed', 'cancelled'].includes(session.status)) {
+          throw new BadRequestException('DINING_SESSION_CLOSED');
+        }
+        const paymentRepo = manager.getRepository(DiningPayment);
+        if (method === 'qr' && reference) {
+          const existing = await paymentRepo.findOne({ where: { hotelId, method, reference } });
+          if (existing) return { status: 'duplicate' as const, paymentId: existing.id };
+        }
+        const remaining = Math.max(0, Number(session.total ?? 0) - Number(session.paidTotal ?? 0));
+        const amount = Number(data.amount ?? remaining);
+        if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
+        const payment = await paymentRepo.save(paymentRepo.create({
+          hotelId,
+          diningSessionId,
+          amount: amount.toFixed(2),
+          currency: session.currency,
+          method,
+          reference,
+          note: data.note?.trim() || undefined,
+          actor: data.actor,
+        }));
+        await this.addDiningEvent(hotelId, diningSessionId, 'payment.created', {
+          paymentId: payment.id,
+          amount: payment.amount,
+          method: payment.method,
+          reference: payment.reference,
+        }, data.actor, manager);
+        await this.recalculateDiningSessionTotals(hotelId, diningSessionId, manager);
+        return { status: 'recorded' as const, paymentId: payment.id };
+      });
+    } catch (error: any) {
+      // Hai request ghi cùng một giao dịch QR đồng thời: unique index chặn bản thứ hai.
+      if (error?.code === '23505' && method === 'qr') return { status: 'duplicate' };
+      throw error;
     }
-    const remaining = Math.max(0, Number(session.total ?? 0) - Number(session.paidTotal ?? 0));
-    const amount = Number(data.amount ?? remaining);
-    if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
-    const saved = await this.addDiningPayment(hotelId, session.id, {
-      amount,
-      method: 'qr',
-      reference,
-      note: data.note,
-      actor: data.actor ?? 'vietqr',
-    });
-    return { status: 'matched' as const, diningSessionId: session.id, session: saved };
   }
 
   async updateDiningSessionStatus(hotelId: string, id: string, status: DiningSessionStatus, actor?: string, note?: string) {
@@ -1058,24 +1157,48 @@ export class RestaurantService {
     return saved;
   }
 
-  async getGuestOrder(hotelId: string, id: string, actor: { apiKeyId?: string; sessionId?: string; tableCode?: string } = {}) {
-    const order = await this.orderRepo.findOne({ where: { id, hotelId } });
-    if (!order) throw new NotFoundException('ORDER_NOT_FOUND');
-    const sameApiKey = actor.apiKeyId && order.metadata?.sourceApiKeyId === actor.apiKeyId;
-    const sameSession = actor.sessionId && order.metadata?.sessionId === actor.sessionId;
-    const sameTable = actor.tableCode && order.tableCode === actor.tableCode;
-    if (!sameApiKey && !sameSession && !sameTable) throw new NotFoundException('ORDER_NOT_FOUND');
-    return this.getOrder(hotelId, id);
+  /** Token bill trả cho khách lúc tạo order; dùng ở header `X-Guest-Token`. */
+  guestTokenForSession(diningSessionId: string) {
+    return createDiningGuestToken(diningSessionId);
   }
 
-  async getGuestDiningSession(hotelId: string, id: string, actor: { apiKeyId?: string; sessionId?: string; tableCode?: string } = {}) {
+  /** Trả id bill nếu guest token hợp lệ. */
+  resolveGuestToken(token?: string) {
+    return verifyDiningGuestToken(token);
+  }
+
+  /**
+   * Khách chỉ xem được bill của mình:
+   * - có guest token đúng của bill đó; hoặc
+   * - dùng key gắn cố định với phòng/bàn và bill do chính key đó tạo.
+   * Không còn nhận `tableCode`/`sessionId` trên query làm bằng chứng sở hữu.
+   */
+  private canGuestAccessSession(session: Pick<DiningSession, 'id' | 'sourceApiKeyId'>, actor: GuestActor) {
+    if (actor.guestToken && verifyDiningGuestToken(actor.guestToken) === session.id) return true;
+    return Boolean(actor.locationBound && actor.apiKeyId && session.sourceApiKeyId === actor.apiKeyId);
+  }
+
+  async getGuestOrder(hotelId: string, id: string, actor: GuestActor = {}) {
+    const order = await this.orderRepo.findOne({ where: { id, hotelId } });
+    if (!order) throw new NotFoundException('ORDER_NOT_FOUND');
+    const sessionLike = { id: order.diningSessionId ?? '', sourceApiKeyId: order.metadata?.sourceApiKeyId };
+    if (!this.canGuestAccessSession(sessionLike, actor)) throw new NotFoundException('ORDER_NOT_FOUND');
+    const full = await this.getOrder(hotelId, id);
+    return { ...full, guestPhone: maskPhone(full.guestPhone) };
+  }
+
+  async getGuestDiningSession(hotelId: string, id: string, actor: GuestActor = {}) {
     const session = await this.diningSessionRepo.findOne({ where: { id, hotelId } });
     if (!session) throw new NotFoundException('DINING_SESSION_NOT_FOUND');
-    const sameApiKey = actor.apiKeyId && session.sourceApiKeyId === actor.apiKeyId;
-    const sameSession = actor.sessionId && session.sourceSessionId === actor.sessionId;
-    const sameTable = actor.tableCode && session.tableCode === actor.tableCode;
-    if (!sameApiKey && !sameSession && !sameTable) throw new NotFoundException('DINING_SESSION_NOT_FOUND');
-    return this.getDiningSession(hotelId, id);
+    if (!this.canGuestAccessSession(session, actor)) throw new NotFoundException('DINING_SESSION_NOT_FOUND');
+    const full = await this.getDiningSession(hotelId, id);
+    return {
+      ...full,
+      guestPhone: maskPhone(full.guestPhone),
+      orders: full.orders.map(order => ({ ...order, guestPhone: maskPhone(order.guestPhone) })),
+      // Sự kiện nội bộ (actor, ghi chú staff) không trả cho khách.
+      events: [],
+    };
   }
 
   async listOrders(hotelId: string, query: { status?: FoodOrderStatus; from?: string; to?: string; station?: 'kitchen' | 'bar' | 'all' } = {}) {
@@ -1325,9 +1448,11 @@ export class RestaurantService {
     return { totalOrders: orders.length, totalRevenue, byStatus, itemSales };
   }
 
-  private isMenuActiveNow(menu: FoodMenu, now = new Date()) {
+  private isMenuActiveNow(menu: FoodMenu, now = new Date(), timezone?: string) {
     const schedule = menu.schedule ?? {};
-    const dayKey = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][now.getDay()];
+    // Lịch menu theo giờ của khách sạn, không theo múi giờ máy chủ.
+    const clock = zonedClock(now, timezone);
+    const dayKey = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][clock.dayIndex];
     const enabledDays = Array.isArray(schedule.days) ? schedule.days : [];
     if (enabledDays.length && !enabledDays.includes(dayKey)) return false;
 
@@ -1338,7 +1463,7 @@ export class RestaurantService {
         : [];
     if (!windows.length) return true;
 
-    const minutes = now.getHours() * 60 + now.getMinutes();
+    const minutes = clock.hours * 60 + clock.minutes;
     return windows.some(window => this.isMinuteInWindow(minutes, window.from, window.to));
   }
 

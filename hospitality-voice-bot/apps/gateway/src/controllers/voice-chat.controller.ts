@@ -156,14 +156,19 @@ export class VoiceChatController {
     const apps = await this.hotels.listMiniAppCatalogs();
     const app = apps.find(item => item.appKey === appKey && item.enabled !== false);
     if (!app) throw new BadRequestException('MINI_APP_NOT_FOUND');
-    const scopes = Array.isArray(req.user?.scopes) ? req.user.scopes : [];
-    if (!this.hasMiniAppGuestScopes(app.requiredScopes, app.permissions, scopes)) {
+    // Gọi bằng chính mini-app token (làm mới token): chỉ được làm mới cho đúng app đã cấp.
+    const refreshing = Boolean(req.user?.miniAppKey);
+    if (refreshing && req.user.miniAppKey !== appKey) throw new ForbiddenException('MINI_APP_TOKEN_APP_MISMATCH');
+    const scopes: string[] = Array.isArray(req.user?.scopes) ? req.user.scopes : [];
+    const requiredGuestScopes = this.miniAppGuestScopes(app.requiredScopes, app.permissions);
+    if (!requiredGuestScopes.every(scope => scopes.includes(scope))) {
       throw new ForbiddenException(`API key missing mini app scope: ${appKey}`);
     }
-    const context = {
-      ...(req.user?.context ?? {}),
-      ...(body.context ?? {}),
-    };
+    // Token chỉ mang scope của đúng mini-app này, không mang toàn bộ scope của API key.
+    const appScopes = scopes.filter(scope => scope.startsWith(`miniapp:${appKey}:`) || requiredGuestScopes.includes(scope));
+    // Context (phòng/bàn) chỉ lấy từ API key hoặc token đã ký; client không được tự đặt.
+    const context = { ...(req.user?.context ?? {}) };
+    const sessionId = refreshing ? req.user?.sessionId : body.sessionId;
     const expiresInSec = 15 * 60;
     const token = this.jwt.sign({
       typ: 'mini_app_session',
@@ -172,9 +177,9 @@ export class VoiceChatController {
       apiKeyId: req.user?.keyId,
       apiKeyLabel: req.user?.keyLabel,
       apiKeyType: req.user?.keyType,
-      sessionId: body.sessionId,
+      sessionId,
       preferredLang: body.preferredLang,
-      scopes,
+      scopes: appScopes,
       context,
     }, { expiresIn: expiresInSec });
     return {
@@ -183,7 +188,7 @@ export class VoiceChatController {
       expiresInSec,
       appKey,
       hotelId: req.user?.hotelId,
-      sessionId: body.sessionId,
+      sessionId,
       preferredLang: body.preferredLang,
       context,
     };
@@ -1251,6 +1256,14 @@ export class VoiceChatController {
     if (!scopes.includes(scope)) {
       throw new ForbiddenException(`API key missing scope: ${scope}`);
     }
+  }
+
+  private miniAppGuestScopes(requiredScopes: any, permissions: any): string[] {
+    return Array.isArray(requiredScopes?.guest)
+      ? requiredScopes.guest
+      : Array.isArray(permissions?.guestScopes)
+        ? permissions.guestScopes
+        : [];
   }
 
   private hasMiniAppGuestScopes(requiredScopes: any, permissions: any, scopes: string[]) {

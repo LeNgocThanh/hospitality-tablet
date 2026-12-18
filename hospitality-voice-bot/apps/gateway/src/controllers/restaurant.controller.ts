@@ -1,42 +1,70 @@
-import { Body, Controller, Get, Headers, Param, Post, Query, Request } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, Param, Post, Request } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { IsArray, IsOptional, IsString } from 'class-validator';
-import { RestaurantService } from '@app/restaurant';
+import { Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
+  IsIn,
+  IsInt,
+  IsObject,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Max,
+  MaxLength,
+  Min,
+  ValidateNested,
+} from 'class-validator';
+import { DEFAULT_HOTEL_TIMEZONE, GuestActor, MAX_LINE_QUANTITY, MAX_ORDER_LINES, RestaurantService } from '@app/restaurant';
 import { HotelService } from '@app/hotel';
 import { VietqrService } from '@app/vietqr';
 import { NotificationsService } from '../notifications/notifications.service';
-import { Public } from '../auth/auth.guard';
-import { VietqrPaymentWebhookService } from './vietqr-payment-webhook.service';
+
+const GUEST_ORDER_SOURCES = ['table', 'online', 'tablet', 'voicebot'] as const;
+const FULFILLMENT_TYPES = ['table', 'restaurant', 'room', 'room_delivery', 'dine_in', 'pickup', 'online'] as const;
+
+class CreateFoodOrderItemDto {
+  @IsUUID() itemId: string;
+  @IsOptional() @IsInt() @Min(1) @Max(MAX_LINE_QUANTITY) quantity?: number;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+  @IsOptional() @IsObject() options?: Record<string, any>;
+  @IsOptional() @IsUUID() menuId?: string;
+}
+
+class CreateFoodOrderMetadataDto {
+  @IsOptional() @IsIn(FULFILLMENT_TYPES) fulfillmentType?: (typeof FULFILLMENT_TYPES)[number];
+  @IsOptional() @IsArray() @ArrayMaxSize(20) @IsUUID('all', { each: true }) menuIds?: string[];
+}
 
 class CreateFoodOrderDto {
-  @IsOptional() @IsString() tableCode?: string;
-  @IsOptional() @IsString() guestName?: string;
-  @IsOptional() @IsString() guestPhone?: string;
-  @IsOptional() @IsString() roomNumber?: string;
-  @IsOptional() @IsString() source?: 'table' | 'online' | 'tablet' | 'voicebot' | 'staff';
-  @IsOptional() @IsString() note?: string;
-  @IsArray() items: Array<{ itemId: string; quantity?: number; note?: string; options?: Record<string, any>; menuId?: string }>;
-  @IsOptional() metadata?: Record<string, any>;
+  @IsOptional() @IsString() @MaxLength(64) tableCode?: string;
+  @IsOptional() @IsString() @MaxLength(120) guestName?: string;
+  @IsOptional() @IsString() @MaxLength(32) guestPhone?: string;
+  @IsOptional() @IsString() @MaxLength(32) roomNumber?: string;
+  @IsOptional() @IsIn(GUEST_ORDER_SOURCES) source?: (typeof GUEST_ORDER_SOURCES)[number];
+  @IsOptional() @IsString() @MaxLength(1000) note?: string;
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_ORDER_LINES)
+  @ValidateNested({ each: true })
+  @Type(() => CreateFoodOrderItemDto)
+  items: CreateFoodOrderItemDto[];
+  @IsOptional() @ValidateNested() @Type(() => CreateFoodOrderMetadataDto) metadata?: CreateFoodOrderMetadataDto;
 }
 
 class CancelFoodOrderDto {
-  @IsOptional() @IsString() reason?: string;
-  @IsOptional() @IsString() sessionId?: string;
-  @IsOptional() @IsString() tableCode?: string;
+  @IsOptional() @IsString() @MaxLength(500) reason?: string;
 }
 
-class VietqrWebhookDto {
-  @IsOptional() amount?: string | number;
-  @IsOptional() @IsString() reference?: string;
-  @IsOptional() @IsString() content?: string;
-  @IsOptional() @IsString() description?: string;
-  @IsOptional() @IsString() transactionId?: string;
-}
-
-class VietqrReconcileDto {
-  @IsOptional() transactions?: Record<string, any>[];
-}
-
+/**
+ * API phía khách cho food-order.
+ *
+ * Quyền xem/huỷ/thanh toán bill: guest token (header `X-Guest-Token`, trả về lúc tạo order)
+ * hoặc key gắn cố định với phòng/bàn. Không nhận `tableCode`/`sessionId` trên query làm bằng chứng.
+ *
+ * Webhook VietQR nằm ở `/v1/vietqr/restaurant/webhook/:hotelId` (route cũ `/v1/restaurant/vietqr/*` đã bỏ).
+ */
 @ApiTags('Restaurant')
 @Controller('v1/restaurant')
 export class RestaurantController {
@@ -45,25 +73,24 @@ export class RestaurantController {
     private readonly hotels: HotelService,
     private readonly vietqr: VietqrService,
     private readonly notifications: NotificationsService,
-    private readonly vietqrWebhook: VietqrPaymentWebhookService,
   ) {}
 
   @Get('menu')
   @ApiOperation({ summary: 'Menu đang áp dụng cho hotel theo API key' })
-  getActiveMenu(@Request() req: any) {
-    return this.restaurant.getActiveMenu(req.user.hotelId);
+  async getActiveMenu(@Request() req: any) {
+    return this.restaurant.getActiveMenu(req.user.hotelId, await this.hotelTimezone(req.user.hotelId));
   }
 
   @Get('menus')
   @ApiOperation({ summary: 'Danh sách menu đang bật cho app đặt món' })
-  listMenus(@Request() req: any) {
-    return this.restaurant.listEnabledMenusWithEntries(req.user.hotelId);
+  async listMenus(@Request() req: any) {
+    return this.restaurant.listEnabledMenusWithEntries(req.user.hotelId, await this.hotelTimezone(req.user.hotelId));
   }
 
   @Get('promotions')
   @ApiOperation({ summary: 'Danh sách khuyến mãi đang bật cho app đặt món' })
-  listPromotions(@Request() req: any) {
-    return this.restaurant.listActivePromotions(req.user.hotelId);
+  async listPromotions(@Request() req: any) {
+    return this.restaurant.listActivePromotions(req.user.hotelId, await this.hotelTimezone(req.user.hotelId));
   }
 
   @Get('tables/:tableCode')
@@ -74,56 +101,29 @@ export class RestaurantController {
 
   @Get('orders/:id')
   @ApiOperation({ summary: 'Khách xem trạng thái order' })
-  getOrder(
-    @Param('id') id: string,
-    @Query('sessionId') sessionId: string | undefined,
-    @Query('tableCode') tableCode: string | undefined,
-    @Request() req: any,
-  ) {
-    return this.restaurant.getGuestOrder(req.user.hotelId, id, {
-      apiKeyId: req.user?.keyId,
-      sessionId,
-      tableCode,
-    });
+  getOrder(@Param('id') id: string, @Headers('x-guest-token') guestToken: string | undefined, @Request() req: any) {
+    return this.restaurant.getGuestOrder(req.user.hotelId, id, this.guestActor(req, guestToken));
   }
 
   @Get('dining-sessions/:id')
-  @ApiOperation({ summary: 'Khach xem bill gom nhieu order' })
-  getDiningSession(
-    @Param('id') id: string,
-    @Query('sessionId') sessionId: string | undefined,
-    @Query('tableCode') tableCode: string | undefined,
-    @Request() req: any,
-  ) {
-    return this.restaurant.getGuestDiningSession(req.user.hotelId, id, {
-      apiKeyId: req.user?.keyId,
-      sessionId,
-      tableCode,
-    });
+  @ApiOperation({ summary: 'Khách xem bill gồm nhiều order' })
+  getDiningSession(@Param('id') id: string, @Headers('x-guest-token') guestToken: string | undefined, @Request() req: any) {
+    return this.restaurant.getGuestDiningSession(req.user.hotelId, id, this.guestActor(req, guestToken));
   }
 
   @Get('dining-sessions/:id/vietqr')
-  @ApiOperation({ summary: 'Khach lay ma VietQR cho bill neu hotel da bat' })
-  async getDiningSessionVietqr(
-    @Param('id') id: string,
-    @Query('sessionId') sessionId: string | undefined,
-    @Query('tableCode') tableCode: string | undefined,
-    @Request() req: any,
-  ) {
+  @ApiOperation({ summary: 'Khách lấy mã VietQR cho bill nếu hotel đã bật' })
+  async getDiningSessionVietqr(@Param('id') id: string, @Headers('x-guest-token') guestToken: string | undefined, @Request() req: any) {
     const [hotel, session] = await Promise.all([
       this.hotels.findBySlug(req.user.hotelId),
-      this.restaurant.getGuestDiningSession(req.user.hotelId, id, {
-        apiKeyId: req.user?.keyId,
-        sessionId,
-        tableCode,
-      }),
+      this.restaurant.getGuestDiningSession(req.user.hotelId, id, this.guestActor(req, guestToken)),
     ]);
     const remaining = Math.max(0, Number(session.total ?? 0) - Number(session.paidTotal ?? 0));
+    if (remaining <= 0) return { enabled: false, paid: true };
     const paymentRequest = this.vietqr.createPaymentRequest(hotel.settings?.restaurant?.vietqr, {
       amount: remaining,
       currency: session.currency,
       reference: session.sessionCode,
-      description: session.tableCode || session.roomNumber || session.guestName,
     });
     if (paymentRequest.enabled) {
       const transaction = await this.vietqr.createOrUpdatePendingTransaction({
@@ -135,46 +135,22 @@ export class RestaurantController {
         currency: session.currency,
         transferContent: paymentRequest.transferContent,
         source: 'vietqr',
-        metadata: { tableCode: session.tableCode, roomNumber: session.roomNumber, guestName: session.guestName },
+        metadata: { tableCode: session.tableCode, roomNumber: session.roomNumber },
       });
       return { ...paymentRequest, transactionId: transaction.id, transactionStatus: transaction.status };
     }
     return paymentRequest;
   }
 
-  @Public()
-  @Post('vietqr/webhook/:hotelId')
-  @ApiOperation({ summary: 'Webhook xac nhan thanh toan VietQR cho bill' })
-  async confirmVietqrPayment(
-    @Param('hotelId') hotelId: string,
-    @Body() dto: VietqrWebhookDto,
-    @Headers('x-vietqr-secret') secretHeader?: string,
-    @Query('secret') secretQuery?: string,
-  ) {
-    return this.vietqrWebhook.confirmPayment('restaurant', hotelId, dto as Record<string, any>, secretHeader || secretQuery);
-  }
-
-  @Public()
-  @Post('vietqr/reconcile/:hotelId')
-  @ApiOperation({ summary: 'Đối soát batch giao dịch ngân hàng/Casso/Sepay cho VietQR' })
-  async reconcileVietqrPayments(
-    @Param('hotelId') hotelId: string,
-    @Body() dto: VietqrReconcileDto,
-    @Headers('x-vietqr-secret') secretHeader?: string,
-    @Query('secret') secretQuery?: string,
-  ) {
-    const rows = Array.isArray(dto.transactions) ? dto.transactions : [];
-    return this.vietqrWebhook.reconcilePayments('restaurant', hotelId, rows, secretHeader || secretQuery);
-  }
-
   @Post('orders/:id/cancel')
   @ApiOperation({ summary: 'Khách huỷ order khi còn mới gửi' })
-  async cancelOrder(@Param('id') id: string, @Body() dto: CancelFoodOrderDto, @Request() req: any) {
-    await this.restaurant.getGuestOrder(req.user.hotelId, id, {
-      apiKeyId: req.user?.keyId,
-      sessionId: dto.sessionId,
-      tableCode: dto.tableCode,
-    });
+  async cancelOrder(
+    @Param('id') id: string,
+    @Body() dto: CancelFoodOrderDto,
+    @Headers('x-guest-token') guestToken: string | undefined,
+    @Request() req: any,
+  ) {
+    await this.restaurant.getGuestOrder(req.user.hotelId, id, this.guestActor(req, guestToken));
     const order = await this.restaurant.cancelGuestOrder(
       req.user.hotelId,
       id,
@@ -192,31 +168,68 @@ export class RestaurantController {
 
   @Post('orders')
   @ApiOperation({ summary: 'Khách tạo order món ăn' })
-  async createOrder(@Body() dto: CreateFoodOrderDto, @Request() req: any) {
+  async createOrder(@Body() dto: CreateFoodOrderDto, @Headers('x-guest-token') guestToken: string | undefined, @Request() req: any) {
     const context = req.user?.context ?? {};
-    const tableCode = dto.tableCode || context.tableCode;
-    const roomNumber = dto.roomNumber || context.roomNumber;
+    // Key gắn phòng/bàn: vị trí lấy từ key, bỏ qua giá trị client gửi.
+    // Key không gắn vị trí (QR dùng chung, online): khách được nhập (Q26), số phòng đánh dấu chưa xác thực.
+    const keyBound = this.isLocationBound(context);
+    const tableCode = keyBound ? context.tableCode || undefined : dto.tableCode?.trim() || undefined;
+    const roomNumber = keyBound ? context.roomNumber || undefined : dto.roomNumber?.trim() || undefined;
+    const roomVerified = Boolean(context.roomNumber);
+
     const table = tableCode ? await this.restaurant.findTableByCode(req.user.hotelId, tableCode) : null;
+    if (tableCode && !table) throw new BadRequestException('TABLE_NOT_FOUND');
+
+    const joinDiningSessionId = this.restaurant.resolveGuestToken(guestToken) ?? undefined;
+    const timezone = await this.hotelTimezone(req.user.hotelId);
     const order = await this.restaurant.createOrder(req.user.hotelId, {
-      ...dto,
       tableId: table?.id,
       tableCode,
       roomNumber,
+      guestName: dto.guestName?.trim() || undefined,
+      guestPhone: dto.guestPhone?.trim() || undefined,
+      note: dto.note?.trim() || undefined,
       source: dto.source ?? (tableCode ? 'table' : 'online'),
+      items: dto.items,
       metadata: {
-        ...(dto.metadata ?? {}),
+        fulfillmentType: dto.metadata?.fulfillmentType,
+        menuIds: dto.metadata?.menuIds ?? [],
+        // sessionId chỉ lấy từ mini-app token đã ký, không lấy từ body.
+        sessionId: req.user?.sessionId,
+        roomVerified,
         sourceApiKeyId: req.user?.keyId,
         sourceApiKeyLabel: req.user?.keyLabel,
         sourceApiKeyType: req.user?.keyType,
         apiKeyContext: context,
       },
-    });
+    }, { timezone, joinDiningSessionId, roomVerified });
     this.notifications.notifyFoodOrderEvent({
       eventType: 'food_order.submitted',
       order,
       status: order.status,
       actor: { source: 'guest', apiKeyId: req.user?.keyId, label: req.user?.keyLabel },
     }).catch(() => {});
-    return order;
+    return {
+      ...order,
+      // Khách dùng token này để xem/huỷ/thanh toán đúng bill của mình (header X-Guest-Token).
+      guestAccessToken: order.diningSessionId ? this.restaurant.guestTokenForSession(order.diningSessionId) : undefined,
+    };
+  }
+
+  private isLocationBound(context: Record<string, any>) {
+    return Boolean(context?.roomNumber || context?.tableCode);
+  }
+
+  private guestActor(req: any, guestToken?: string): GuestActor {
+    return {
+      apiKeyId: req.user?.keyId,
+      locationBound: this.isLocationBound(req.user?.context ?? {}),
+      guestToken,
+    };
+  }
+
+  private async hotelTimezone(hotelId: string) {
+    const hotel = await this.hotels.findBySlug(hotelId).catch(() => null);
+    return hotel?.settings?.timezone || DEFAULT_HOTEL_TIMEZONE;
   }
 }

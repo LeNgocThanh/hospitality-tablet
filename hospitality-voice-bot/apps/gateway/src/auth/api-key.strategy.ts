@@ -13,6 +13,10 @@ export interface ApiKeyPayload {
   scopes: string[];
   department?: string;
   context?: Record<string, any>;
+  /** Chỉ có khi xác thực bằng mini-app token: app được cấp token. */
+  miniAppKey?: string;
+  /** Chỉ có khi xác thực bằng mini-app token: phiên chat của tablet lúc cấp token (đã ký). */
+  sessionId?: string;
 }
 
 type MiniAppSessionPayload = {
@@ -22,6 +26,7 @@ type MiniAppSessionPayload = {
   apiKeyId?: string;
   apiKeyLabel?: string;
   apiKeyType?: string;
+  sessionId?: string;
   scopes?: string[];
   context?: Record<string, any>;
 };
@@ -70,6 +75,8 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') {
       keyType: payload.apiKeyType ?? 'mini_app_session',
       scopes: payload.scopes ?? [],
       context: payload.context ?? {},
+      miniAppKey: payload.appKey,
+      sessionId: payload.sessionId,
     };
   }
 }

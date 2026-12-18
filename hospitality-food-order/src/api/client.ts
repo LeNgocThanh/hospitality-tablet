@@ -3,7 +3,7 @@ import axios from 'axios';
 const runtimeParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
 const BASE = runtimeParams.get('apiUrl') || import.meta.env.VITE_API_URL || 'http://localhost:3000';
 const API_KEY = runtimeParams.get('apiKey') || runtimeParams.get('xApiKey') || runtimeParams.get('key') || import.meta.env.VITE_API_KEY || '';
-const MINI_APP_TOKEN = runtimeParams.get('miniAppToken') || '';
+let miniAppToken = runtimeParams.get('miniAppToken') || '';
 const MINI_APP_TOKEN_TYPE = runtimeParams.get('miniAppTokenType') || 'Bearer';
 export const RUNTIME_SOURCE = runtimeParams.get('source') || '';
 export const RUNTIME_HOTEL_ID = runtimeParams.get('hotelId') || import.meta.env.VITE_HOTEL_ID || '';
@@ -20,8 +20,53 @@ export const DEFAULT_ROOM_NUMBER = runtimeParams.get('roomNumber') || import.met
 export const api = axios.create({
   baseURL: BASE,
   headers: {
-    ...(MINI_APP_TOKEN ? { Authorization: `${MINI_APP_TOKEN_TYPE} ${MINI_APP_TOKEN}` } : API_KEY ? { 'X-API-Key': API_KEY } : {}),
+    ...(miniAppToken ? {} : API_KEY ? { 'X-API-Key': API_KEY } : {}),
   },
+});
+
+// Token bill do backend trả lúc tạo order: dùng để xem/huỷ/thanh toán đúng bill của mình.
+let guestToken = '';
+export function setGuestToken(token?: string | null) {
+  guestToken = token || '';
+}
+
+api.interceptors.request.use(config => {
+  if (miniAppToken) config.headers.set('Authorization', `${MINI_APP_TOKEN_TYPE} ${miniAppToken}`);
+  if (guestToken) config.headers.set('X-Guest-Token', guestToken);
+  return config;
+});
+
+// Mini-app token sống 15 phút: làm mới bằng chính token trước khi hết hạn và khi gặp 401.
+let refreshing: Promise<boolean> | null = null;
+export function refreshMiniAppToken(): Promise<boolean> {
+  if (!miniAppToken) return Promise.resolve(false);
+  if (!refreshing) {
+    refreshing = axios.post<{ token?: string }>(
+      `${BASE}/v1/hotel/mini-apps/${encodeURIComponent(RUNTIME_APP_KEY)}/session-token`,
+      { preferredLang: RUNTIME_LANG },
+      { headers: { Authorization: `${MINI_APP_TOKEN_TYPE} ${miniAppToken}` } },
+    )
+      .then(res => {
+        if (res.data?.token) miniAppToken = res.data.token;
+        return Boolean(res.data?.token);
+      })
+      .catch(() => false)
+      .finally(() => { refreshing = null; });
+  }
+  return refreshing;
+}
+
+if (typeof window !== 'undefined' && miniAppToken) {
+  window.setInterval(() => { refreshMiniAppToken(); }, 10 * 60 * 1000);
+}
+
+api.interceptors.response.use(undefined, async error => {
+  const original = error?.config;
+  if (error?.response?.status === 401 && miniAppToken && original && !original._miniAppRetried) {
+    original._miniAppRetried = true;
+    if (await refreshMiniAppToken()) return api.request(original);
+  }
+  return Promise.reject(error);
 });
 
 export type LocalizedText = string | Record<string, string>;
@@ -193,13 +238,11 @@ export const restaurantApi = {
   menus: () => api.get<FoodMenu[]>('/v1/restaurant/menus'),
   promotions: () => api.get<FoodPromotion[]>('/v1/restaurant/promotions'),
   table: (tableCode: string) => api.get<RestaurantTable | null>(`/v1/restaurant/tables/${tableCode}`),
-  order: (id: string, params?: { sessionId?: string; tableCode?: string }) =>
-    api.get<FoodOrder>(`/v1/restaurant/orders/${id}`, { params }),
-  diningSession: (id: string, params?: { sessionId?: string; tableCode?: string }) =>
-    api.get<DiningSession>(`/v1/restaurant/dining-sessions/${id}`, { params }),
-  diningSessionVietqr: (id: string, params?: { sessionId?: string; tableCode?: string }) =>
-    api.get<VietqrPaymentRequest>(`/v1/restaurant/dining-sessions/${id}/vietqr`, { params }),
-  cancelOrder: (id: string, payload: { reason?: string; sessionId?: string; tableCode?: string }) =>
+  // Quyền xem/huỷ dựa trên header X-Guest-Token hoặc key gắn phòng/bàn, không qua query.
+  order: (id: string) => api.get<FoodOrder>(`/v1/restaurant/orders/${id}`),
+  diningSession: (id: string) => api.get<DiningSession>(`/v1/restaurant/dining-sessions/${id}`),
+  diningSessionVietqr: (id: string) => api.get<VietqrPaymentRequest>(`/v1/restaurant/dining-sessions/${id}/vietqr`),
+  cancelOrder: (id: string, payload: { reason?: string }) =>
     api.post<FoodOrder>(`/v1/restaurant/orders/${id}/cancel`, payload),
   createOrder: (payload: {
     tableCode?: string;
@@ -208,7 +251,7 @@ export const restaurantApi = {
     roomNumber?: string;
     source?: 'table' | 'online' | 'tablet';
     note?: string;
-    metadata?: Record<string, any>;
+    metadata?: { fulfillmentType?: string; menuIds?: string[] };
     items: Array<{ itemId: string; menuId?: string; quantity: number; note?: string; options?: Record<string, any> }>;
-  }) => api.post<FoodOrder>('/v1/restaurant/orders', payload),
+  }) => api.post<FoodOrder & { guestAccessToken?: string }>('/v1/restaurant/orders', payload),
 };

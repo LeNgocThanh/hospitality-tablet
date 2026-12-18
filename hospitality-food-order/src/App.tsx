@@ -19,6 +19,7 @@ import {
   type RestaurantTable,
   type VietqrPaymentRequest,
   restaurantApi,
+  setGuestToken,
 } from './api/client';
 
 type CartLine = {
@@ -172,6 +173,8 @@ const UI_TEXT = {
     submitSuccess: 'Đã gửi order',
     submitSuccessSuffix: 'Nhà hàng sẽ xử lý ngay.',
     submitError: 'Không gửi được order. Vui lòng thử lại.',
+    itemsUnavailableToast: 'Một số món đã hết hoặc ngoài giờ phục vụ. Vui lòng tải lại menu và chọn lại.',
+    tableNotFoundToast: 'Không tìm thấy bàn này. Vui lòng kiểm tra mã bàn hoặc gọi nhân viên.',
   },
   en: {
     title: 'Table ordering',
@@ -257,6 +260,8 @@ const UI_TEXT = {
     submitSuccess: 'Submitted order',
     submitSuccessSuffix: 'The restaurant will process it right away.',
     submitError: 'Could not submit your order. Please try again.',
+    itemsUnavailableToast: 'Some items are sold out or not served right now. Please reload the menu and choose again.',
+    tableNotFoundToast: 'This table was not found. Please check the table code or ask our staff.',
   },
 } as const;
 
@@ -670,6 +675,7 @@ export default function App() {
   const [fulfillmentType, setFulfillmentType] = useState<'restaurant' | 'room'>(() => DEFAULT_ROOM_NUMBER ? 'room' : 'restaurant');
   const [roomNumber, setRoomNumber] = useState(DEFAULT_ROOM_NUMBER);
   const [apiKeyContext, setApiKeyContext] = useState<ApiKeyRoomContext>({});
+  const locationLocked = Boolean(apiKeyContext.roomNumber || apiKeyContext.tableCode);
   const [note, setNote] = useState('');
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -741,6 +747,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    setGuestToken(window.localStorage.getItem(guestTokenStorageKey()));
     const savedOrderId = window.localStorage.getItem(orderStorageKey());
     if (savedOrderId) refreshTrackedOrder(savedOrderId, false);
   }, []);
@@ -780,6 +787,10 @@ export default function App() {
     return `hospitality-food-order:last-order:${RUNTIME_HOTEL_ID || 'hotel'}:${tableCode || 'online'}:${RUNTIME_SESSION_ID || 'session'}`;
   }
 
+  function guestTokenStorageKey() {
+    return `hospitality-food-order:guest-token:${RUNTIME_HOTEL_ID || 'hotel'}:${tableCode || 'online'}:${RUNTIME_SESSION_ID || 'session'}`;
+  }
+
   function customerStorageKey() {
     return `hospitality-food-order:customer:${RUNTIME_HOTEL_ID || 'hotel'}:${tableCode || 'online'}:${RUNTIME_SESSION_ID || 'session'}`;
   }
@@ -788,10 +799,7 @@ export default function App() {
     if (!orderId) return;
     if (showLoading) setTrackingLoading(true);
     try {
-      const res = await restaurantApi.order(orderId, {
-        sessionId: RUNTIME_SESSION_ID || undefined,
-        tableCode: tableCode.trim() || undefined,
-      });
+      const res = await restaurantApi.order(orderId);
       let nextOrder = res.data;
       if (nextOrder.diningSessionId) {
         const bill = await refreshTrackedBill(nextOrder.diningSessionId, false);
@@ -831,10 +839,7 @@ export default function App() {
     if (!diningSessionId) return null;
     if (showLoading) setTrackingLoading(true);
     try {
-      const res = await restaurantApi.diningSession(diningSessionId, {
-        sessionId: RUNTIME_SESSION_ID || undefined,
-        tableCode: tableCode.trim() || undefined,
-      });
+      const res = await restaurantApi.diningSession(diningSessionId);
       setTrackedBill(res.data);
       if (res.data.paymentStatus === 'paid') {
         setVietqrPayment(null);
@@ -859,10 +864,7 @@ export default function App() {
 
   async function refreshVietqrPayment(diningSessionId: string) {
     try {
-      const res = await restaurantApi.diningSessionVietqr(diningSessionId, {
-        sessionId: RUNTIME_SESSION_ID || undefined,
-        tableCode: tableCode.trim() || undefined,
-      });
+      const res = await restaurantApi.diningSessionVietqr(diningSessionId);
       setVietqrPayment(res.data.enabled ? res.data : null);
     } catch {
       setVietqrPayment(null);
@@ -877,8 +879,6 @@ export default function App() {
     try {
       const res = await restaurantApi.cancelOrder(trackedOrder.id, {
         reason: reason.trim() || undefined,
-        sessionId: RUNTIME_SESSION_ID || undefined,
-        tableCode: tableCode.trim() || undefined,
       });
       setTrackedOrder(res.data);
       if (res.data.diningSessionId) await refreshTrackedBill(res.data.diningSessionId, false);
@@ -937,11 +937,12 @@ export default function App() {
       const res = await restaurantApi.context();
       const context = res.data.context ?? {};
       setApiKeyContext(context);
-      if (!tableCode.trim() && context.tableCode) {
+      // Key gắn phòng/bàn: backend luôn dùng vị trí của key, nên app hiển thị đúng vị trí đó và khoá ô nhập.
+      if (context.tableCode) {
         setTableCode(context.tableCode);
         restaurantApi.table(context.tableCode).then(tableRes => setTable(tableRes.data)).catch(() => {});
       }
-      if (!roomNumber.trim() && context.roomNumber) {
+      if (context.roomNumber) {
         setRoomNumber(context.roomNumber);
         if (context.locationType === 'room') setFulfillmentType('room');
       }
@@ -1033,17 +1034,17 @@ export default function App() {
         roomNumber: fulfillmentType === 'room' ? roomNumber.trim() || undefined : undefined,
         note: note.trim() || undefined,
         source: tableCode.trim() ? 'table' : RUNTIME_SOURCE === 'tablet' ? 'tablet' : 'online',
+        // Bill để gộp order được backend xác định qua X-Guest-Token; phòng/bàn lấy từ key nếu key gắn vị trí.
         metadata: {
-          menuIds: Array.from(new Set(cart.map(line => line.menuId).filter(Boolean))),
-          hotelIdFromQr: RUNTIME_HOTEL_ID || undefined,
-          sessionId: RUNTIME_SESSION_ID || undefined,
-          diningSessionId: trackedBill && ['open', 'payment_pending'].includes(trackedBill.status) ? trackedBill.id : undefined,
-          hasRuntimeApiKey: ['apiKey', 'xApiKey', 'key', 'miniAppToken'].some(key => new URLSearchParams(window.location.search).has(key)),
+          menuIds: Array.from(new Set(cart.map(line => line.menuId).filter(Boolean))) as string[],
           fulfillmentType: tableCode.trim() ? 'table' : fulfillmentType,
-          apiKeyContext,
         },
         items: cart.map(line => ({ itemId: line.item.id, menuId: line.menuId, quantity: line.quantity, note: line.note, options: line.options })),
       });
+      if (res.data.guestAccessToken) {
+        setGuestToken(res.data.guestAccessToken);
+        window.localStorage.setItem(guestTokenStorageKey(), res.data.guestAccessToken);
+      }
       setLastOrderCode(res.data.orderCode);
       setTrackedOrder(res.data);
       if (res.data.diningSessionId) await refreshTrackedBill(res.data.diningSessionId, false);
@@ -1061,12 +1062,16 @@ export default function App() {
         total: res.data.total,
         currency: res.data.currency,
       });
-    } catch {
+    } catch (error: any) {
+      const code = error?.response?.data?.message;
+      const message = code === 'ITEMS_UNAVAILABLE' || code === 'ITEMS_NOT_IN_ACTIVE_MENU'
+        ? text.itemsUnavailableToast
+        : code === 'TABLE_NOT_FOUND' ? text.tableNotFoundToast : text.submitError;
       postMiniAppEvent('miniapp.error', {
         code: 'FOOD_ORDER_CREATE_FAILED',
-        message: text.submitError,
+        message,
       }, { refreshActivities: false });
-      setToast({ type: 'error', message: text.submitError });
+      setToast({ type: 'error', message });
     } finally {
       setSubmitting(false);
     }
@@ -1122,6 +1127,7 @@ export default function App() {
               <Table2 className="ml-2 h-4 w-4 text-slate-500" />
               <input
                 value={tableCode}
+                readOnly={locationLocked}
                 onChange={event => setTableCode(event.target.value)}
                 onBlur={reloadTable}
                 placeholder={text.table}
@@ -1528,6 +1534,7 @@ export default function App() {
                   {fulfillmentType === 'room' && (
                     <Input
                       value={roomNumber}
+                      readOnly={locationLocked}
                       onChange={event => setRoomNumber(event.target.value)}
                       placeholder={text.roomPlaceholder}
                       className="mt-2 h-10 w-full rounded-xl px-3 text-sm"

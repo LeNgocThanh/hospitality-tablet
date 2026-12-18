@@ -1,7 +1,8 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
-import { PaymentTransaction, PaymentTransactionSource, PaymentTransactionStatus } from './entities/payment-transaction.entity';
+import { createHash, timingSafeEqual } from 'crypto';
+import { In, Repository } from 'typeorm';
+import { PaymentTransaction, PaymentTransactionSource, PaymentTransactionStatus, PaymentTransactionTargetType } from './entities/payment-transaction.entity';
 import { VietqrWebhookLog, VietqrWebhookLogStatus } from './entities/vietqr-webhook-log.entity';
 
 export type VietqrProvider = 'generic' | 'casso' | 'sepay';
@@ -18,20 +19,41 @@ export type VietqrConfig = {
 
 export type VietqrPaymentInput = {
   amount: number | string;
+  /** Mã bill/order dùng làm nội dung chuyển khoản. Không đưa tên khách hay thông tin cá nhân vào đây. */
   reference: string;
-  description?: string;
   currency?: string;
 };
 
 export type ParsedVietqrWebhook = {
   provider: VietqrProvider;
+  /** `out` = tiền ra khỏi tài khoản; không bao giờ được tính là khách thanh toán. */
+  direction: 'in' | 'out';
   amount?: number;
   currency?: string;
   reference?: string;
   content?: string;
   transactionId?: string;
+  transactionDate?: string;
   raw: Record<string, any>;
 };
+
+/** Header có thể mang secret webhook. Không nhận secret qua query string vì URL bị ghi vào log. */
+export type VietqrWebhookHeaders = {
+  'x-vietqr-secret'?: string;
+  authorization?: string;
+  'secure-token'?: string;
+};
+
+export type VietqrReferencePattern = {
+  /** Tiền tố của mã, ví dụ `DS` (bill nhà hàng) hoặc `LD` (order giặt là). */
+  codePrefix: string;
+  /** Mã lưu trong DB có dấu `-` sau tiền tố hay không (mã cũ dạng `LD-XXXX`). */
+  storedWithHyphen?: boolean;
+  /** Độ dài cố định của phần sau tiền tố, nếu có. Giúp tách mã khi ngân hàng xoá khoảng trắng. */
+  bodyLength?: number;
+};
+
+export const VIETQR_DEFAULT_PREFIX = 'FOOD';
 
 @Injectable()
 export class VietqrService {
@@ -42,14 +64,17 @@ export class VietqrService {
 
   createPaymentRequest(config: VietqrConfig | undefined, input: VietqrPaymentInput) {
     const safeConfig = this.normalizeConfig(config);
-    if (!safeConfig.enabled) return { enabled: false };
+    if (!safeConfig.enabled) return { enabled: false as const };
+    const currency = (input.currency ?? 'VND').toUpperCase();
+    // VietQR chỉ chuyển VND; bill tiền tệ khác không được sinh QR với con số sai đơn vị.
+    if (currency !== 'VND') return { enabled: false as const, reason: 'VIETQR_VND_ONLY' };
     if (!safeConfig.bankCode || !safeConfig.accountNo) {
       throw new BadRequestException('VIETQR_CONFIG_INCOMPLETE');
     }
 
     const amount = Math.max(0, Math.round(Number(input.amount ?? 0)));
     if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('VIETQR_INVALID_AMOUNT');
-    const transferContent = this.transferContent(safeConfig, input.reference, input.description);
+    const transferContent = this.transferContent(safeConfig, input.reference);
     const template = safeConfig.template || 'compact2';
     const params = new URLSearchParams({
       amount: String(amount),
@@ -58,12 +83,12 @@ export class VietqrService {
     if (safeConfig.accountName) params.set('accountName', safeConfig.accountName);
 
     return {
-      enabled: true,
+      enabled: true as const,
       bankCode: safeConfig.bankCode,
       accountNo: safeConfig.accountNo,
       accountName: safeConfig.accountName,
       amount,
-      currency: input.currency ?? 'VND',
+      currency,
       reference: input.reference,
       transferContent,
       qrImageUrl: `https://img.vietqr.io/image/${encodeURIComponent(safeConfig.bankCode)}-${encodeURIComponent(safeConfig.accountNo)}-${encodeURIComponent(template)}.png?${params.toString()}`,
@@ -73,7 +98,7 @@ export class VietqrService {
 
   async createOrUpdatePendingTransaction(input: {
     hotelId: string;
-    targetType: 'dining_session' | 'service_submission' | 'laundry_order';
+    targetType: PaymentTransactionTargetType;
     targetId: string;
     reference: string;
     expectedAmount: string | number;
@@ -81,18 +106,13 @@ export class VietqrService {
     transferContent?: string;
     source?: PaymentTransactionSource;
     metadata?: Record<string, any>;
+    /** Cho phép expectedAmount = 0, dùng khi tiền về cho bill đã trả đủ (sẽ thành amount_mismatch để tra soát). */
+    allowZeroExpected?: boolean;
   }) {
     const expectedAmount = Number(input.expectedAmount ?? 0);
-    if (!Number.isFinite(expectedAmount) || expectedAmount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
-    const existing = await this.transactionRepo.findOne({
-      where: {
-        hotelId: input.hotelId,
-        targetType: input.targetType,
-        targetId: input.targetId,
-        status: 'pending',
-      },
-      order: { createdAt: 'DESC' },
-    });
+    const invalid = !Number.isFinite(expectedAmount) || expectedAmount < 0 || (expectedAmount === 0 && !input.allowZeroExpected);
+    if (invalid) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
+    const existing = await this.findPendingForTarget(input.hotelId, input.targetType, input.targetId);
     const data = {
       hotelId: input.hotelId,
       targetType: input.targetType,
@@ -103,7 +123,7 @@ export class VietqrService {
       status: 'pending' as PaymentTransactionStatus,
       source: input.source ?? 'vietqr',
       transferContent: input.transferContent,
-      metadata: input.metadata ?? {},
+      metadata: { ...(existing?.metadata ?? {}), ...(input.metadata ?? {}) },
     };
     return this.transactionRepo.save(existing ? { ...existing, ...data } : this.transactionRepo.create(data));
   }
@@ -119,63 +139,65 @@ export class VietqrService {
     });
   }
 
-  async findTransactionForIncoming(input: {
-    hotelId: string;
-    reference: string;
-    transactionId?: string;
-  }) {
-    if (input.transactionId) {
-      const existingByTxn = await this.transactionRepo.findOne({
-        where: { hotelId: input.hotelId, providerTransactionId: input.transactionId },
-      });
-      if (existingByTxn) return existingByTxn;
-    }
+  /** Chỉ trả transaction đang `pending`. Transaction đã matched/mismatch không được dùng lại cho giao dịch mới. */
+  findPendingForTarget(hotelId: string, targetType: PaymentTransactionTargetType, targetId: string) {
     return this.transactionRepo.findOne({
-      where: { hotelId: input.hotelId, reference: input.reference },
+      where: { hotelId, targetType, targetId, status: 'pending' },
       order: { createdAt: 'DESC' },
     });
   }
 
-  async markTransactionFromIncoming(input: {
-    hotelId: string;
-    reference: string;
-    amount?: number;
-    transactionId?: string;
-    content?: string;
-    source?: PaymentTransactionSource;
-    metadata?: Record<string, any>;
+  findByProviderTransactionId(hotelId: string, providerTransactionId: string) {
+    return this.transactionRepo.findOne({ where: { hotelId, providerTransactionId } });
+  }
+
+  /**
+   * Ghi giao dịch ngân hàng vào một transaction đang pending.
+   * Số tiền khớp (trong tolerance) → `matched`, ngược lại `amount_mismatch` để staff tra soát.
+   */
+  applyIncomingToTransaction(transaction: PaymentTransaction, input: {
+    parsed: ParsedVietqrWebhook;
+    providerTransactionId: string;
     tolerance?: number;
   }) {
-    const transaction = await this.findTransactionForIncoming(input);
-    if (!transaction) return null;
-    if (['matched', 'manual_confirmed'].includes(transaction.status)) return transaction;
-    const receivedAmount = Number(input.amount ?? 0);
+    if (transaction.status !== 'pending') throw new BadRequestException('PAYMENT_TRANSACTION_NOT_PENDING');
+    const receivedAmount = Number(input.parsed.amount ?? 0);
     if (!Number.isFinite(receivedAmount) || receivedAmount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
     const expectedAmount = Number(transaction.expectedAmount ?? 0);
     const tolerance = Math.max(0, Number(input.tolerance ?? 0));
-    const amountOk = Math.abs(receivedAmount - expectedAmount) <= tolerance;
+    const amountOk = expectedAmount > 0 && Math.abs(receivedAmount - expectedAmount) <= tolerance;
     transaction.receivedAmount = receivedAmount.toFixed(2);
-    transaction.providerTransactionId = input.transactionId?.trim() || transaction.providerTransactionId;
-    transaction.transferContent = input.content?.trim() || transaction.transferContent;
-    transaction.source = input.source ?? transaction.source;
+    transaction.providerTransactionId = input.providerTransactionId;
+    transaction.transferContent = input.parsed.content?.trim() || transaction.transferContent;
+    transaction.source = input.parsed.provider === 'generic' ? 'vietqr' : input.parsed.provider;
     transaction.status = amountOk ? 'matched' : 'amount_mismatch';
     transaction.matchedAt = new Date();
     transaction.metadata = {
       ...(transaction.metadata ?? {}),
-      ...(input.metadata ?? {}),
       amountDiff: (receivedAmount - expectedAmount).toFixed(2),
+      bankReference: input.parsed.reference,
+      transactionDate: input.parsed.transactionDate,
     };
     return this.transactionRepo.save(transaction);
   }
 
+  /**
+   * Xác nhận tay. Chỉ chạy được một lần, từ `pending` hoặc `amount_mismatch`
+   * (cập nhật có điều kiện nên hai lần bấm đồng thời chỉ một lần thành công).
+   */
   async confirmTransactionManually(hotelId: string, id: string, actor?: string, note?: string) {
     const transaction = await this.transactionRepo.findOne({ where: { id, hotelId } });
     if (!transaction) throw new BadRequestException('PAYMENT_TRANSACTION_NOT_FOUND');
-    transaction.status = 'manual_confirmed';
-    transaction.confirmedAt = new Date();
-    transaction.confirmedBy = actor;
-    transaction.note = [transaction.note?.trim(), note?.trim()].filter(Boolean).join('\n') || undefined;
-    return this.transactionRepo.save(transaction);
+    const confirmable: PaymentTransactionStatus[] = ['pending', 'amount_mismatch'];
+    if (!confirmable.includes(transaction.status)) throw new BadRequestException('PAYMENT_TRANSACTION_ALREADY_CONFIRMED');
+    const mergedNote = [transaction.note?.trim(), note?.trim()].filter(Boolean).join('\n') || null;
+    const confirmedAt = new Date();
+    const result = await this.transactionRepo.update(
+      { id, hotelId, status: In(confirmable) },
+      { status: 'manual_confirmed', confirmedAt, confirmedBy: actor, note: mergedNote as any },
+    );
+    if (!result.affected) throw new BadRequestException('PAYMENT_TRANSACTION_ALREADY_CONFIRMED');
+    return { ...transaction, status: 'manual_confirmed' as const, confirmedAt, confirmedBy: actor, note: mergedNote ?? undefined };
   }
 
   normalizeConfig(config: VietqrConfig | undefined): VietqrConfig {
@@ -186,16 +208,30 @@ export class VietqrService {
       accountNo: config?.accountNo?.trim(),
       accountName: config?.accountName?.trim(),
       template: config?.template?.trim() || 'compact2',
-      descriptionPrefix: config?.descriptionPrefix?.trim() || 'FOOD',
+      descriptionPrefix: this.normalizePrefix(config?.descriptionPrefix),
       webhookSecret: config?.webhookSecret?.trim(),
     };
   }
 
-  parseWebhook(config: VietqrConfig | undefined, payload: Record<string, any>): ParsedVietqrWebhook {
+  /** Parse payload thành danh sách giao dịch (Casso có thể gửi nhiều giao dịch trong một request). */
+  parseWebhook(config: VietqrConfig | undefined, payload: Record<string, any>): ParsedVietqrWebhook[] {
     const provider = this.normalizeConfig(config).provider ?? 'generic';
     if (provider === 'casso') return this.parseCassoWebhook(payload);
-    if (provider === 'sepay') return this.parseSepayWebhook(payload);
-    return this.parseGenericWebhook(payload);
+    if (provider === 'sepay') return [this.parseSepayWebhook(payload)];
+    return [this.parseGenericWebhook(payload)];
+  }
+
+  /**
+   * Khoá chống trùng cho một giao dịch ngân hàng. Dùng mã giao dịch của provider;
+   * nếu provider không gửi mã thì băm (số tiền + nội dung + thời gian giao dịch), không dùng mã bill.
+   */
+  providerTransactionKey(parsed: ParsedVietqrWebhook) {
+    if (parsed.transactionId) return `${parsed.provider}:${parsed.transactionId}`;
+    const digest = createHash('sha256')
+      .update([parsed.amount ?? '', parsed.content ?? '', parsed.reference ?? '', parsed.transactionDate ?? ''].join('|'))
+      .digest('hex')
+      .slice(0, 32);
+    return `${parsed.provider}:hash:${digest}`;
   }
 
   logWebhook(input: {
@@ -221,67 +257,121 @@ export class VietqrService {
     }));
   }
 
-  verifyWebhookSecret(config: VietqrConfig | undefined, provided?: string) {
+  /** Webhook phải có secret; không cấu hình secret thì từ chối (trước đây là cho qua mọi request). */
+  isWebhookConfigured(config: VietqrConfig | undefined) {
+    return Boolean(this.normalizeConfig(config).webhookSecret);
+  }
+
+  /**
+   * Kiểm secret từ header. Nhận:
+   * - `x-vietqr-secret: <secret>` (generic);
+   * - `Authorization: Apikey <secret>` (SePay) hoặc `Authorization: Bearer <secret>`;
+   * - `secure-token: <secret>` (Casso webhook v1).
+   * So sánh constant-time.
+   */
+  verifyWebhookSecret(config: VietqrConfig | undefined, headers: VietqrWebhookHeaders = {}) {
     const expected = this.normalizeConfig(config).webhookSecret;
-    if (!expected) return true;
-    return Boolean(provided && provided === expected);
+    if (!expected) return false;
+    const candidates = [
+      headers['x-vietqr-secret'],
+      this.stripAuthScheme(headers.authorization),
+      headers['secure-token'],
+    ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+    return candidates.some(candidate => this.safeEqual(candidate.trim(), expected));
   }
 
-  extractReference(config: VietqrConfig | undefined, input: string | undefined) {
-    const text = String(input ?? '').trim();
-    if (!text) return '';
-    const prefix = this.normalizeConfig(config).descriptionPrefix || 'FOOD';
-    const prefixed = new RegExp(`${this.escapeRegExp(prefix)}\\s+([A-Z0-9-]+)`, 'i').exec(text);
-    if (prefixed?.[1]) return prefixed[1].toUpperCase();
-    const diningCode = /\bDS-[A-Z0-9]+\b/i.exec(text);
-    if (diningCode?.[0]) return diningCode[0].toUpperCase();
-    return text.toUpperCase();
+  /**
+   * Tìm mã bill/order trong nội dung chuyển khoản. Chịu được việc ngân hàng bỏ khoảng trắng, dấu `-`
+   * hoặc đổi chữ thường. Không tìm thấy thì trả chuỗi rỗng (không lấy cả nội dung làm mã).
+   */
+  extractReference(config: VietqrConfig | undefined, input: string | undefined, pattern: VietqrReferencePattern) {
+    const compact = String(input ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!compact) return '';
+    const codePrefix = pattern.codePrefix.toUpperCase();
+    const body = pattern.bodyLength ? `[A-Z0-9]{${pattern.bodyLength}}` : '[A-Z0-9]{4,16}';
+    const codeRegex = new RegExp(`${codePrefix}(${body})`);
+    const prefix = this.normalizeConfig(config).descriptionPrefix ?? VIETQR_DEFAULT_PREFIX;
+    const afterPrefixIndex = compact.indexOf(prefix);
+    const searchAreas = afterPrefixIndex >= 0 ? [compact.slice(afterPrefixIndex + prefix.length), compact] : [compact];
+    for (const area of searchAreas) {
+      const match = codeRegex.exec(area);
+      if (match?.[1]) return pattern.storedWithHyphen ? `${codePrefix}-${match[1]}` : `${codePrefix}${match[1]}`;
+    }
+    return '';
   }
 
-  private transferContent(config: VietqrConfig, reference: string, description?: string) {
-    const prefix = config.descriptionPrefix || 'FOOD';
-    return [prefix, reference, description].map(item => String(item ?? '').trim()).filter(Boolean).join(' ');
+  private transferContent(config: VietqrConfig, reference: string) {
+    const prefix = config.descriptionPrefix || VIETQR_DEFAULT_PREFIX;
+    return [prefix, reference.replace(/[^A-Za-z0-9]/g, '').toUpperCase()].filter(Boolean).join(' ');
   }
 
   private parseGenericWebhook(payload: Record<string, any>): ParsedVietqrWebhook {
     return {
       provider: 'generic',
+      direction: 'in',
       amount: this.firstNumber(payload, ['amount', 'transferAmount', 'value']),
       currency: this.firstString(payload, ['currency']) || 'VND',
-      reference: this.firstString(payload, ['reference', 'ref', 'transactionId', 'id']),
+      reference: this.firstString(payload, ['reference', 'ref']),
       content: this.firstString(payload, ['content', 'description', 'addInfo', 'memo']),
-      transactionId: this.firstString(payload, ['transactionId', 'tid', 'id', 'reference']),
+      transactionId: this.firstString(payload, ['transactionId', 'tid', 'id']),
+      transactionDate: this.firstString(payload, ['transactionDate', 'when', 'date']),
       raw: payload,
     };
   }
 
-  private parseCassoWebhook(payload: Record<string, any>): ParsedVietqrWebhook {
-    const data = Array.isArray(payload.data) ? payload.data[0] ?? {} : payload.data ?? payload;
-    return {
-      provider: 'casso',
-      amount: this.firstNumber(data, ['amount', 'creditAmount', 'transferAmount']),
-      currency: this.firstString(data, ['currency']) || 'VND',
-      reference: this.firstString(data, ['tid', 'reference', 'id', 'transactionId']),
-      content: this.firstString(data, ['description', 'content', 'addInfo']),
-      transactionId: this.firstString(data, ['tid', 'id', 'transactionId', 'reference']),
-      raw: payload,
-    };
+  private parseCassoWebhook(payload: Record<string, any>): ParsedVietqrWebhook[] {
+    const rows = Array.isArray(payload?.data) ? payload.data : payload?.data ? [payload.data] : [payload];
+    return rows.map((data: Record<string, any>) => {
+      const rawAmount = Number(data?.amount ?? data?.creditAmount ?? data?.transferAmount);
+      return {
+        provider: 'casso' as const,
+        // Casso trả số âm cho giao dịch tiền ra.
+        direction: Number.isFinite(rawAmount) && rawAmount < 0 ? 'out' as const : 'in' as const,
+        amount: Number.isFinite(rawAmount) && rawAmount > 0 ? rawAmount : undefined,
+        currency: this.firstString(data, ['currency']) || 'VND',
+        reference: this.firstString(data, ['reference']),
+        content: this.firstString(data, ['description', 'content', 'addInfo']),
+        transactionId: this.firstString(data, ['tid', 'id', 'transactionId']),
+        transactionDate: this.firstString(data, ['when', 'transactionDateTime', 'transactionDate']),
+        raw: data ?? {},
+      };
+    });
   }
 
   private parseSepayWebhook(payload: Record<string, any>): ParsedVietqrWebhook {
+    const transferType = this.firstString(payload, ['transferType']).toLowerCase();
     return {
       provider: 'sepay',
-      amount: this.firstNumber(payload, ['transferAmount', 'amount', 'value']),
+      direction: transferType === 'out' ? 'out' : 'in',
+      amount: this.firstNumber(payload, ['transferAmount', 'amount']),
       currency: this.firstString(payload, ['currency']) || 'VND',
-      reference: this.firstString(payload, ['referenceCode', 'reference', 'id', 'transactionId']),
-      content: this.firstString(payload, ['content', 'description', 'transferContent']),
-      transactionId: this.firstString(payload, ['id', 'transactionId', 'referenceCode', 'reference']),
+      reference: this.firstString(payload, ['referenceCode', 'reference']),
+      content: this.firstString(payload, ['content', 'description']),
+      transactionId: this.firstString(payload, ['id', 'transactionId']),
+      transactionDate: this.firstString(payload, ['transactionDate']),
       raw: payload,
     };
   }
 
   private normalizeProvider(value?: string): VietqrProvider {
     return value === 'casso' || value === 'sepay' ? value : 'generic';
+  }
+
+  private normalizePrefix(value?: string) {
+    const compact = String(value ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return compact || VIETQR_DEFAULT_PREFIX;
+  }
+
+  private stripAuthScheme(value?: string) {
+    if (!value) return undefined;
+    const match = /^(Apikey|Bearer)\s+(.+)$/i.exec(value.trim());
+    return match ? match[2] : undefined;
+  }
+
+  private safeEqual(left: string, right: string) {
+    const a = createHash('sha256').update(left).digest();
+    const b = createHash('sha256').update(right).digest();
+    return timingSafeEqual(a, b);
   }
 
   private firstString(payload: Record<string, any>, keys: string[]) {
@@ -299,9 +389,5 @@ export class VietqrService {
       if (Number.isFinite(numberValue) && numberValue > 0) return numberValue;
     }
     return undefined;
-  }
-
-  private escapeRegExp(value: string) {
-    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 }
