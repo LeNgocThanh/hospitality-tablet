@@ -256,7 +256,7 @@ Kiểm tra mọi app có phần nhà hàng theo luồng mới (order `draft`, tr
 | Tablet | Nhãn `draft` của order = "Chờ xác nhận" (5 ngôn ngữ). |
 | Mini-app đặt món | Kiểm nhóm option bắt buộc trước khi gửi, đánh dấu "bắt buộc" trên giỏ; báo lỗi rõ cho `OPTION_*`, `DINING_SESSION_CLOSED`, `PROMOTION_UNAVAILABLE`. |
 
-Chưa làm (đề xuất): staff mobile chưa có màn Bàn và thu tiền.
+Staff mobile: đã có màn Bàn và thu tiền (xem mục dưới).
 
 ### Thu tiền tại bàn trên staff app (2026-12-22)
 
@@ -267,6 +267,10 @@ Chưa làm (đề xuất): staff mobile chưa có màn Bàn và thu tiền.
 - **Đóng bàn** khi đã thu đủ: phục vụ (`status:update`) hoặc thu ngân (`payment:update`) đều làm được.
 - Quyền: xem bill cần `miniapp:food_order:read`; ghi/huỷ khoản thu cần `miniapp:food_order:payment:update` (vai trò Thu ngân có sẵn).
 - API: `GET /v1/staff/me/restaurant/dining-sessions/:id`, `GET …/:id/vietqr`, `POST …/:id/payments`, `POST …/:id/payments/:paymentId/void`, `POST …/:id/close`.
+
+### Màn Bàn trên staff mobile (2026-12-22)
+
+Tab **Bàn** (hiện khi có `miniapp:food_order:read`), cùng API và quy tắc với staff web: danh sách bàn tự làm mới 30 giây, kéo để làm mới; Mở/Xác nhận bàn; **Thu tiền / xem bill** (tiền mặt có tính tiền thối, thẻ, chuyển khoản đã kiểm tra, khác; không vượt số còn phải thu); **VietQR cho khách** vẽ ngay trên máy từ `qrPayload` (dùng lõi thuần JS của thư viện `qrcode`, không thêm module native; dự phòng ảnh `qrImageUrl`), bill tự cập nhật mỗi 5 giây khi tiền về; huỷ khoản thu nhập nhầm với lý do nhập ngay trong màn; **Đóng bàn** khi đã thu đủ.
 
 ### Còn lại
 

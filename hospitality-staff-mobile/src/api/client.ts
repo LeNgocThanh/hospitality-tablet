@@ -167,7 +167,89 @@ export const hotelApi = {
   list: () => api.get<Hotel[]>('/v1/admin/hotels'),
 };
 
+export type RestaurantTableBoardRow = {
+  id: string;
+  tableCode: string;
+  label?: string;
+  area?: string;
+  seats?: number;
+  session: null | {
+    id: string;
+    sessionCode: string;
+    status: string;
+    paymentStatus: string;
+    confirmed: boolean;
+    openedAt: string;
+    lastActivityAt: string;
+    total: string;
+    currency: string;
+    balance: { remaining: number; overpaid: number };
+    draftOrders: number;
+    idleWarnedAt?: string | null;
+  };
+};
+
+export type DiningBillPayment = {
+  id: string;
+  kind: 'payment' | 'refund' | 'adjustment';
+  amount: string;
+  method: string;
+  reference?: string;
+  note?: string;
+  actor?: string;
+  createdAt: string;
+  metadata?: Record<string, any>;
+};
+
+export type DiningBill = {
+  id: string;
+  sessionCode: string;
+  status: string;
+  paymentStatus: string;
+  tableCode?: string;
+  currency: string;
+  subtotal: string;
+  discountTotal: string;
+  serviceChargeTotal: string;
+  vatTotal: string;
+  roundingTotal: string;
+  total: string;
+  paidTotal: string;
+  billingSnapshot?: { serviceChargePercent?: number; vatPercent?: number; pricesIncludeVat?: boolean } | null;
+  balance: { remaining: number; overpaid: number };
+  orders: Array<{ id: string; orderCode: string; status: string; total: string; items: Array<{ id: string; quantity: number; lineTotal?: string; itemSnapshot?: Record<string, any> }> }>;
+  payments: DiningBillPayment[];
+};
+
+export type DiningBillVietqr = {
+  enabled: boolean;
+  paid?: boolean;
+  qrPayload?: string;
+  qrImageUrl?: string;
+  amount?: number;
+  transferContent?: string;
+  bankCode?: string;
+  accountNo?: string;
+  accountName?: string;
+};
+
+export type DiningPaymentMethodInput = 'cash' | 'card' | 'bank_transfer' | 'other';
+
 export const staffApi = {
+  restaurantTables: (params: { hotelSlug?: string }) =>
+    api.get<{ hotelId: string; tables: RestaurantTableBoardRow[] }>('/v1/staff/me/restaurant/tables', { params }),
+  openRestaurantTable: (id: string, data: { hotelSlug?: string }) =>
+    api.post(`/v1/staff/me/restaurant/tables/${id}/open`, data),
+  closeDiningSession: (id: string, data: { hotelSlug?: string; note?: string }) =>
+    api.post(`/v1/staff/me/restaurant/dining-sessions/${id}/close`, data),
+  diningBill: (id: string, params: { hotelSlug?: string }) =>
+    api.get<DiningBill>(`/v1/staff/me/restaurant/dining-sessions/${id}`, { params }),
+  diningBillVietqr: (id: string, params: { hotelSlug?: string }) =>
+    api.get<DiningBillVietqr>(`/v1/staff/me/restaurant/dining-sessions/${id}/vietqr`, { params }),
+  recordDiningPayment: (id: string, data: { hotelSlug?: string; amount: number; method: DiningPaymentMethodInput; reference?: string; note?: string }) =>
+    api.post<{ success: boolean; session: DiningBill }>(`/v1/staff/me/restaurant/dining-sessions/${id}/payments`, data),
+  voidDiningPayment: (id: string, paymentId: string, data: { hotelSlug?: string; reason: string }) =>
+    api.post<{ success: boolean; session: DiningBill }>(`/v1/staff/me/restaurant/dining-sessions/${id}/payments/${paymentId}/void`, data),
   inbox: (params?: { hotelSlug?: string; department?: string; statusGroup?: string; limit?: number }) =>
     api.get<InboxResponse>('/v1/staff/me/inbox', { params }),
   availability: (params?: { hotelSlug?: string; department?: string }) =>

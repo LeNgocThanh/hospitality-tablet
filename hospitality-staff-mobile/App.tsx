@@ -39,9 +39,10 @@ import {
   type StaffAvailability,
 } from './src/api/client';
 import { formatDateTime, itemTypeLabel, slaLabel, statusLabel } from './src/lib/format';
+import { TablesScreen } from './src/screens/TablesScreen';
 
 type Screen = 'active' | 'mine' | 'overdue' | 'ended';
-type MainTab = 'work' | 'notifications' | 'knowledge' | 'attendance';
+type MainTab = 'work' | 'tables' | 'notifications' | 'knowledge' | 'attendance';
 
 export default function App() {
   const [booting, setBooting] = useState(true);
@@ -57,6 +58,13 @@ export default function App() {
   const [attendanceHistory, setAttendanceHistory] = useState<StaffAttendanceRecord[]>([]);
   const [selectedItem, setSelectedItem] = useState<InboxItem | null>(null);
   const [mainTab, setMainTab] = useState<MainTab>('work');
+  const hasPermission = (permission: string) => Boolean(actor?.permissions?.includes(permission) || actor?.permissions?.includes('platform:manage'));
+  const tablePermissions = {
+    canOpen: hasPermission('miniapp:food_order:status:update'),
+    canCollect: hasPermission('miniapp:food_order:payment:update'),
+    canClose: hasPermission('miniapp:food_order:status:update') || hasPermission('miniapp:food_order:payment:update'),
+  };
+  const canSeeTables = hasPermission('miniapp:food_order:read');
   const [screen, setScreen] = useState<Screen>('active');
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -327,6 +335,7 @@ export default function App() {
 
           <View className="mt-4 flex-row gap-2">
             <FilterChip active={mainTab === 'work'} label="Công việc" onPress={() => setMainTab('work')} />
+            {canSeeTables ? <FilterChip active={mainTab === 'tables'} label="Bàn" onPress={() => setMainTab('tables')} /> : null}
             <FilterChip active={mainTab === 'notifications'} label={`Thông báo${unreadCount ? ` (${unreadCount})` : ''}`} onPress={() => setMainTab('notifications')} />
             <FilterChip active={mainTab === 'knowledge'} label="Sổ tay" onPress={() => setMainTab('knowledge')} />
             <FilterChip active={mainTab === 'attendance'} label="Chấm công" onPress={() => setMainTab('attendance')} />
@@ -342,7 +351,9 @@ export default function App() {
           ) : null}
         </View>
 
-        {mainTab === 'notifications' ? (
+        {mainTab === 'tables' && canSeeTables ? (
+          <TablesScreen hotelSlug={hotelSlug} permissions={tablePermissions} />
+        ) : mainTab === 'notifications' ? (
           <NotificationsScreen hotelSlug={hotelSlug} items={notifications} onRefresh={refresh} onMarkRead={loadNotifications} />
         ) : mainTab === 'knowledge' ? (
           <KnowledgeScreen hotelSlug={hotelSlug} />
