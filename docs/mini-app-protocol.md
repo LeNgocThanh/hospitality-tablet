@@ -152,7 +152,7 @@ và fallback:
 X-API-Key: <tablet-api-key>
 ```
 
-Từ 2026-12-18 (nhánh `fix/restaurant-vietqr-batch1`), **tablet không còn truyền `apiKey` lên URL mini-app**, chỉ truyền `miniAppToken`. `X-API-Key` chỉ còn dùng khi mini-app được mở ngoài tablet (QR bàn, online). Không xin được token thì tablet báo lỗi và không mở app.
+Từ 2026-12-18 (nhánh `fix/restaurant-vietqr-batch1`), **tablet không còn truyền `apiKey` lên URL mini-app**, chỉ truyền `miniAppToken`. `X-API-Key` chỉ còn dùng khi mini-app được mở ngoài tablet (online, QR bàn cũ). Từ 2026-12-22, QR bàn mới đổi chữ ký QR lấy mini-app token `apiKeyType = table_qr` qua `POST /v1/restaurant/table-sessions` (xem [food-order-module.md](food-order-module.md)). Không xin được token thì tablet báo lỗi và không mở app.
 
 Quy tắc của mini-app token:
 - Sống 15 phút. Làm mới bằng cách gọi lại `POST /v1/hotel/mini-apps/:appKey/session-token` với header `Authorization: Bearer <token đang có>`; chỉ làm mới được cho đúng `appKey` của token.

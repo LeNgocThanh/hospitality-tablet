@@ -1,7 +1,7 @@
 import {
   Controller, Post, Delete, Get, Put, Patch, Sse, UseGuards,
   Body, Param, UseInterceptors, UploadedFile,
-  HttpCode, HttpStatus, Logger, Request, Query, BadRequestException, ForbiddenException,
+  HttpCode, HttpStatus, Logger, Request, Query, BadRequestException, ForbiddenException, UnauthorizedException,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
@@ -159,6 +159,13 @@ export class VoiceChatController {
     // Gọi bằng chính mini-app token (làm mới token): chỉ được làm mới cho đúng app đã cấp.
     const refreshing = Boolean(req.user?.miniAppKey);
     if (refreshing && req.user.miniAppKey !== appKey) throw new ForbiddenException('MINI_APP_TOKEN_APP_MISMATCH');
+    // Token từ QR bàn: chỉ làm mới khi bàn còn hoạt động và QR chưa bị đổi (qrVersion), để QR cũ hết hiệu lực thật.
+    if (req.user?.keyType === 'table_qr') {
+      const table = await this.restaurant.findTableByCode(req.user.hotelId, req.user.context?.tableCode ?? '');
+      if (!table || (table.qrVersion ?? 1) !== Number(req.user.context?.qrVersion)) {
+        throw new UnauthorizedException('TABLE_QR_EXPIRED');
+      }
+    }
     const scopes: string[] = Array.isArray(req.user?.scopes) ? req.user.scopes : [];
     const requiredGuestScopes = this.miniAppGuestScopes(app.requiredScopes, app.permissions);
     if (!requiredGuestScopes.every(scope => scopes.includes(scope))) {

@@ -313,6 +313,8 @@ export interface RestaurantTable {
   area?: string;
   seats?: number;
   status: 'active' | 'inactive' | 'maintenance';
+  /** Version của QR in trên bàn; đổi QR thì tăng lên và QR cũ hết hiệu lực. */
+  qrVersion?: number;
   metadata?: Record<string, any>;
   createdAt: string;
   updatedAt: string;

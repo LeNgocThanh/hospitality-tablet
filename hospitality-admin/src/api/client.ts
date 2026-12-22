@@ -302,6 +302,11 @@ export const restaurantApi = {
   createTable:    (slug: string, data: any) => api.post(`/v1/admin/hotels/${slug}/restaurant/tables`, data),
   updateTable:    (slug: string, id: string, data: any) => api.put(`/v1/admin/hotels/${slug}/restaurant/tables/${id}`, data),
   deleteTable:    (slug: string, id: string) => api.delete(`/v1/admin/hotels/${slug}/restaurant/tables/${id}`),
+  getTableQrLink: (slug: string, id: string) =>
+    api.get<{ hotelId: string; tableCode: string; v: number; sig: string }>(`/v1/admin/hotels/${slug}/restaurant/tables/${id}/qr-link`),
+  rotateTableQr:  (slug: string, id: string) =>
+    api.post<{ hotelId: string; tableCode: string; v: number; sig: string }>(`/v1/admin/hotels/${slug}/restaurant/tables/${id}/rotate-qr`),
+  openTable:      (slug: string, id: string) => api.post(`/v1/admin/hotels/${slug}/restaurant/tables/${id}/open`),
   listPromotions: (slug: string) => api.get(`/v1/admin/hotels/${slug}/restaurant/promotions`),
   createPromotion:(slug: string, data: any) => api.post(`/v1/admin/hotels/${slug}/restaurant/promotions`, data),
   updatePromotion:(slug: string, id: string, data: any) => api.put(`/v1/admin/hotels/${slug}/restaurant/promotions/${id}`, data),

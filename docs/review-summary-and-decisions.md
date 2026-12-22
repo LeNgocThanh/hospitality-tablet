@@ -193,7 +193,7 @@ Việc cần làm theo quyết định này:
 
 ### 0.8c Thanh toán và order của khách (trước khi bật VietQR hoặc QR bàn)
 
-**Tiến độ 2026-12-18:** đã code trên nhánh `fix/restaurant-vietqr-batch1` (chưa merge), trừ QR bàn không chứa key (làm cùng phiên bàn T2 ở đợt 3). Chi tiết ở mục "Tiến độ" của [plan restaurant](restaurant-vietqr-review-plan.md).
+**Tiến độ:** đã code trên nhánh `fix/restaurant-vietqr-batch1` (chưa merge). QR bàn không chứa key và phiên bàn T2 code ngày 2026-12-22. Chi tiết ở mục "Tiến độ" của [plan restaurant](restaurant-vietqr-review-plan.md).
 
 - Webhook VietQR bắt buộc secret qua header (hoặc xác thực gốc của SePay/Casso), so sánh constant-time, không trả bill trong response (Restaurant A1, A4, A6).
 - Nhận đúng payload Casso/SePay (bỏ whitelist DTO ở route webhook), lọc giao dịch tiền ra (A3, A8).

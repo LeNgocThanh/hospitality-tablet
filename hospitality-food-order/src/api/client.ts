@@ -30,7 +30,37 @@ export function setGuestToken(token?: string | null) {
   guestToken = token || '';
 }
 
-api.interceptors.request.use(config => {
+/**
+ * QR bàn đã ký (Q25/T2): URL có `hotelId`, `tableCode`, `v`, `sig`, không có API key.
+ * Đổi QR lấy token đặt món tại bàn trước khi gửi request đầu tiên.
+ */
+const TABLE_QR_SIG = runtimeParams.get('sig') || '';
+const TABLE_QR_VERSION = Number(runtimeParams.get('v') || 0);
+let tableQrError = '';
+const tableQrBootstrap: Promise<void> = typeof window !== 'undefined' && !miniAppToken && !API_KEY && TABLE_QR_SIG && RUNTIME_HOTEL_ID && DEFAULT_TABLE_CODE
+  ? axios.post<{ token?: string }>(`${BASE}/v1/restaurant/table-sessions`, {
+    hotelId: RUNTIME_HOTEL_ID,
+    tableCode: DEFAULT_TABLE_CODE,
+    v: TABLE_QR_VERSION,
+    sig: TABLE_QR_SIG,
+  })
+    .then(res => {
+      if (!res.data?.token) throw new Error('TABLE_QR_INVALID');
+      miniAppToken = res.data.token;
+      startTokenRefreshTimer();
+    })
+    .catch(error => {
+      tableQrError = error?.response?.data?.message || 'TABLE_QR_INVALID';
+    })
+  : Promise.resolve();
+
+/** Mã lỗi khi QR bàn không hợp lệ/đã đổi (rỗng nếu ổn hoặc không mở bằng QR bàn). */
+export function waitForTableQr() {
+  return tableQrBootstrap.then(() => tableQrError);
+}
+
+api.interceptors.request.use(async config => {
+  await tableQrBootstrap;
   if (miniAppToken) config.headers.set('Authorization', `${MINI_APP_TOKEN_TYPE} ${miniAppToken}`);
   if (guestToken) config.headers.set('X-Guest-Token', guestToken);
   return config;
@@ -56,9 +86,14 @@ export function refreshMiniAppToken(): Promise<boolean> {
   return refreshing;
 }
 
-if (typeof window !== 'undefined' && miniAppToken) {
+let refreshTimerStarted = false;
+function startTokenRefreshTimer() {
+  if (refreshTimerStarted || typeof window === 'undefined') return;
+  refreshTimerStarted = true;
   window.setInterval(() => { refreshMiniAppToken(); }, 10 * 60 * 1000);
 }
+
+if (miniAppToken) startTokenRefreshTimer();
 
 api.interceptors.response.use(undefined, async error => {
   const original = error?.config;

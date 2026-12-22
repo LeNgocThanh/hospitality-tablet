@@ -1,4 +1,5 @@
 import { BadRequestException, Body, Controller, Get, Headers, Param, Post, Request } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
@@ -16,7 +17,9 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-import { DEFAULT_HOTEL_TIMEZONE, GuestActor, MAX_LINE_QUANTITY, MAX_ORDER_LINES, RestaurantService } from '@app/restaurant';
+import { DEFAULT_HOTEL_TIMEZONE, GuestActor, MAX_LINE_QUANTITY, MAX_ORDER_LINES, normalizeTableOrderingMode, RestaurantService } from '@app/restaurant';
+import { Public } from '../auth/auth.guard';
+import { TableQrThrottle } from '../auth/throttle.decorator';
 import { HotelService } from '@app/hotel';
 import { VietqrService } from '@app/vietqr';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -53,6 +56,17 @@ class CreateFoodOrderDto {
   @IsOptional() @ValidateNested() @Type(() => CreateFoodOrderMetadataDto) metadata?: CreateFoodOrderMetadataDto;
 }
 
+class OpenTableQrDto {
+  @IsString() @MaxLength(100) hotelId: string;
+  @IsString() @MaxLength(50) tableCode: string;
+  @Type(() => Number) @IsInt() @Min(1) v: number;
+  @IsString() @MaxLength(64) sig: string;
+}
+
+/** Token mở từ QR bàn sống 15 phút, làm mới bằng chính token (kiểm lại QR còn hiệu lực). */
+const TABLE_QR_TOKEN_TTL_SEC = 15 * 60;
+const TABLE_QR_GUEST_SCOPES = ['miniapp:food_order:create', 'miniapp:food_order:read'];
+
 class CancelFoodOrderDto {
   @IsOptional() @IsString() @MaxLength(500) reason?: string;
 }
@@ -73,7 +87,48 @@ export class RestaurantController {
     private readonly hotels: HotelService,
     private readonly vietqr: VietqrService,
     private readonly notifications: NotificationsService,
+    private readonly jwt: JwtService,
   ) {}
+
+  /**
+   * Khách quét QR bàn (Q25/T2). QR không chứa API key: chỉ `hotelId + tableCode + v + sig`.
+   * Trả mini-app token gắn với đúng bàn đó (`apiKeyType = table_qr`). Token này không xem được bill của
+   * nhóm khách trước: bill chỉ xem qua guest token trả về lúc đặt món.
+   */
+  @Public()
+  @TableQrThrottle()
+  @Post('table-sessions')
+  @ApiOperation({ summary: 'Khách quét QR bàn: đổi QR đã ký lấy token đặt món tại bàn' })
+  async openTableQr(@Body() dto: OpenTableQrDto) {
+    const hotel = await this.hotels.findBySlug(dto.hotelId).catch(() => null);
+    if (!hotel) throw new BadRequestException('TABLE_QR_INVALID');
+    const table = await this.restaurant.resolveTableQr(hotel.slug, dto.tableCode, dto.v, dto.sig);
+    const context = {
+      locationType: 'table',
+      tableCode: table.tableCode,
+      displayLabel: table.label,
+      qrVersion: table.qrVersion ?? 1,
+    };
+    const token = this.jwt.sign({
+      typ: 'mini_app_session',
+      appKey: 'food_order',
+      hotelId: hotel.slug,
+      apiKeyId: `table:${table.id}`,
+      apiKeyLabel: `QR bàn ${table.label || table.tableCode}`,
+      apiKeyType: 'table_qr',
+      scopes: TABLE_QR_GUEST_SCOPES,
+      context,
+    }, { expiresIn: TABLE_QR_TOKEN_TTL_SEC });
+    return {
+      token,
+      tokenType: 'Bearer',
+      expiresInSec: TABLE_QR_TOKEN_TTL_SEC,
+      appKey: 'food_order',
+      hotelId: hotel.slug,
+      context,
+      tableOrderingMode: normalizeTableOrderingMode(hotel.settings?.restaurant?.tableOrderingMode),
+    };
+  }
 
   @Get('menu')
   @ApiOperation({ summary: 'Menu đang áp dụng cho hotel theo API key' })
@@ -205,7 +260,14 @@ export class RestaurantController {
         sourceApiKeyType: req.user?.keyType,
         apiKeyContext: context,
       },
-    }, { timezone, joinDiningSessionId, roomVerified, billing });
+    }, {
+      timezone,
+      joinDiningSessionId,
+      roomVerified,
+      billing,
+      // Order bàn của khách: áp dụng chế độ gọi món tại bàn (Q25/T2).
+      tableOrderingMode: tableCode ? normalizeTableOrderingMode(hotel?.settings?.restaurant?.tableOrderingMode) : undefined,
+    });
     this.notifications.notifyFoodOrderEvent({
       eventType: 'food_order.submitted',
       order,
@@ -226,7 +288,9 @@ export class RestaurantController {
   private guestActor(req: any, guestToken?: string): GuestActor {
     return {
       apiKeyId: req.user?.keyId,
-      locationBound: this.isLocationBound(req.user?.context ?? {}),
+      // Token QR bàn dùng chung cho mọi nhóm khách ngồi bàn đó: không được coi là "gắn vị trí",
+      // nếu không thì nhóm sau xem được bill của nhóm trước.
+      locationBound: req.user?.keyType !== 'table_qr' && this.isLocationBound(req.user?.context ?? {}),
       guestToken,
     };
   }

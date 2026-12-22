@@ -362,6 +362,30 @@ export class RestaurantAdminController {
     return this.restaurant.updateTable(slug, id, dto);
   }
 
+  @Get('tables/:id/qr-link')
+  @ApiOperation({ summary: 'Tham số QR bàn đã ký (không chứa API key)' })
+  getTableQrLink(@Param('slug') slug: string, @Param('id') id: string) {
+    return this.restaurant.getTableQrLink(slug, id);
+  }
+
+  @Post('tables/:id/rotate-qr')
+  @RequirePermissions('miniapp:food_order:manage')
+  @ApiOperation({ summary: 'Đổi QR bàn: mọi QR đã in trước đó hết hiệu lực' })
+  rotateTableQr(@Param('slug') slug: string, @Param('id') id: string) {
+    return this.restaurant.rotateTableQr(slug, id);
+  }
+
+  @Post('tables/:id/open')
+  @RequirePermissions('miniapp:food_order:status:update')
+  @ApiOperation({ summary: 'Staff mở bàn: tạo/xác nhận bill bàn, order của khách vào thẳng bếp' })
+  async openTable(@Param('slug') slug: string, @Param('id') id: string, @Request() req: any) {
+    const hotel = await this.hotels.findBySlug(slug).catch(() => null);
+    return this.restaurant.openTableSession(slug, id, {
+      actor: buildAuditActorLabel(req.user),
+      billing: hotel?.settings?.restaurant?.billing ?? null,
+    });
+  }
+
   @Delete('tables/:id')
   @RequirePermissions('miniapp:food_order:manage')
   @HttpCode(HttpStatus.NO_CONTENT)

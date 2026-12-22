@@ -8,7 +8,7 @@ import { FoodOrder, FoodOrderItem, FoodOrderPaymentMethod, FoodOrderPaymentStatu
 import { FoodPromotionRule } from './entities/food-promotion.entity';
 import { RestaurantTable } from './entities/restaurant-table.entity';
 import { DiningBillingSnapshot, DiningPayment, DiningPaymentKind, DiningPaymentMethod, DiningSession, DiningSessionEvent, DiningSessionStatus } from './entities/dining-session.entity';
-import { createDiningGuestToken, generateRestaurantCode, maskPhone, verifyDiningGuestToken, zonedClock } from './restaurant-utils';
+import { createDiningGuestToken, generateRestaurantCode, maskPhone, signTableQr, verifyDiningGuestToken, verifyTableQr, zonedClock } from './restaurant-utils';
 import { computeBill, normalizeBillingSettings, RestaurantBillingSettings, roundMoney, zonedRange } from './restaurant-billing';
 
 export const MAX_ORDER_LINES = 50;
@@ -31,7 +31,22 @@ export type CreateOrderOptions = {
   roomVerified?: boolean;
   /** `hotel.settings.restaurant.billing`; chụp vào bill khi bill được tạo (Q29). */
   billing?: RestaurantBillingSettings | null;
+  /** Chỉ truyền cho order bàn do khách tự đặt (Q25/T2). */
+  tableOrderingMode?: TableOrderingMode;
 };
+
+/**
+ * Cách khách gọi món tại bàn (Q25), `hotel.settings.restaurant.tableOrderingMode`:
+ * - `confirm_first_order` (mặc định, T2): khách tự mở bill; order đầu tiên của bill chờ staff xác nhận (`draft`),
+ *   các order sau của bill đã xác nhận vào thẳng bếp;
+ * - `staff_open` (T1): staff phải mở bàn trước, chưa mở thì `TABLE_NOT_OPEN`;
+ * - `open` (T3): không cần xác nhận.
+ */
+export type TableOrderingMode = 'staff_open' | 'confirm_first_order' | 'open';
+
+export function normalizeTableOrderingMode(value?: string | null): TableOrderingMode {
+  return value === 'staff_open' || value === 'open' ? value : 'confirm_first_order';
+}
 
 /**
  * Thứ tự trạng thái order. Chỉ được đi tới (có thể bỏ bước), không quay lui.
@@ -606,6 +621,69 @@ export class RestaurantService {
     return this.tableRepo.findOne({ where: { hotelId, tableCode, status: 'active' } });
   }
 
+  /** Tham số in lên QR bàn: không có API key, chỉ hotel + bàn + version + chữ ký. */
+  async getTableQrLink(hotelId: string, tableId: string) {
+    const table = await this.tableRepo.findOne({ where: { id: tableId, hotelId } });
+    if (!table) throw new NotFoundException('TABLE_NOT_FOUND');
+    const version = table.qrVersion ?? 1;
+    return { hotelId, tableCode: table.tableCode, v: version, sig: signTableQr(hotelId, table.tableCode, version) };
+  }
+
+  /** Vô hiệu mọi QR đã in của bàn (tăng version) và trả tham số QR mới. */
+  async rotateTableQr(hotelId: string, tableId: string) {
+    const table = await this.tableRepo.findOne({ where: { id: tableId, hotelId } });
+    if (!table) throw new NotFoundException('TABLE_NOT_FOUND');
+    await this.tableRepo.update({ id: tableId, hotelId }, { qrVersion: (table.qrVersion ?? 1) + 1 });
+    return this.getTableQrLink(hotelId, tableId);
+  }
+
+  /** Kiểm QR bàn khách quét. Sai chữ ký, QR cũ hoặc bàn không hoạt động → `TABLE_QR_INVALID`. */
+  async resolveTableQr(hotelId: string, tableCode: string, version: number, signature?: string) {
+    const table = await this.findTableByCode(hotelId, tableCode);
+    const valid = table
+      && Number(version) === (table.qrVersion ?? 1)
+      && verifyTableQr(hotelId, tableCode, Number(version), signature);
+    if (!valid) throw new BadRequestException('TABLE_QR_INVALID');
+    return table;
+  }
+
+  /**
+   * Staff mở bàn (bắt buộc với `staff_open`, dùng được với mọi chế độ): tạo bill bàn đã xác nhận,
+   * hoặc xác nhận bill đang mở của bàn. Order của khách vào bill này đi thẳng vào bếp.
+   */
+  async openTableSession(hotelId: string, tableId: string, input: { actor?: string; billing?: RestaurantBillingSettings | null } = {}) {
+    const table = await this.tableRepo.findOne({ where: { id: tableId, hotelId, status: 'active' } });
+    if (!table) throw new NotFoundException('TABLE_NOT_FOUND');
+    const sessionId = await this.dataSource.transaction(async manager => {
+      const sessionRepo = manager.getRepository(DiningSession);
+      const existing = await sessionRepo
+        .createQueryBuilder('session')
+        .where('session.hotelId = :hotelId', { hotelId })
+        .andWhere('session.tableCode = :tableCode', { tableCode: table.tableCode })
+        .andWhere('session.status IN (:...statuses)', { statuses: ['open', 'payment_pending'] })
+        .orderBy('session.updatedAt', 'DESC')
+        .getOne();
+      const session = existing ?? await this.createDiningSession(
+        hotelId,
+        { tableCode: table.tableCode, source: 'staff', metadata: { fulfillmentType: 'table' } } as Partial<FoodOrder>,
+        { billing: input.billing },
+        manager,
+      );
+      await this.markTableSessionConfirmed(manager, hotelId, session.id, input.actor);
+      return session.id;
+    });
+    return this.getDiningSession(hotelId, sessionId);
+  }
+
+  private async markTableSessionConfirmed(manager: EntityManager, hotelId: string, diningSessionId: string, actor?: string) {
+    const sessionRepo = manager.getRepository(DiningSession);
+    const session = await sessionRepo.findOne({ where: { id: diningSessionId, hotelId } });
+    if (!session || session.metadata?.tableConfirmedAt) return;
+    session.metadata = { ...(session.metadata ?? {}), tableConfirmedAt: new Date().toISOString(), tableConfirmedBy: actor };
+    await sessionRepo.save(session);
+    await this.addDiningEvent(hotelId, diningSessionId, 'table.confirmed', {}, actor, manager);
+  }
+
   private async findOrCreateDiningSession(hotelId: string, data: Partial<FoodOrder>, options: CreateOrderOptions, manager: EntityManager) {
     const sessionRepo = manager.getRepository(DiningSession);
     const lockOpen = async (id: string) => {
@@ -644,6 +722,8 @@ export class RestaurantService {
     const found = await qb.orderBy('session.updatedAt', 'DESC').getOne();
     const existing = found ? await lockOpen(found.id) : null;
     if (existing) return existing;
+    // T1: bàn phải được staff mở trước.
+    if (data.tableCode && options.tableOrderingMode === 'staff_open') throw new BadRequestException('TABLE_NOT_OPEN');
     return this.createDiningSession(hotelId, data, options, manager);
   }
 
@@ -763,13 +843,17 @@ export class RestaurantService {
     const discountTotal = Math.max(0, Math.min(subtotal, Number(data.discountTotal ?? promotionResult.discountTotal ?? 0)));
     const total = subtotal - discountTotal;
     const rawStatus = (data as any).status;
+    // T2: bill bàn chưa được staff xác nhận thì order chờ xác nhận (`draft`), chưa vào bếp và chưa tính vào bill.
+    const awaitingTableConfirmation = Boolean(
+      data.tableCode && options.tableOrderingMode === 'confirm_first_order' && !diningSession.metadata?.tableConfirmedAt,
+    );
 
     const order = await orderRepo.save(orderRepo.create({
       ...data,
       hotelId,
       diningSessionId: diningSession.id,
       orderCode: generateRestaurantCode('FO'),
-      status: rawStatus === 'paid' ? 'completed' : rawStatus ?? 'submitted',
+      status: awaitingTableConfirmation ? 'draft' : rawStatus === 'paid' ? 'completed' : rawStatus ?? 'submitted',
       paymentStatus: (data as any).paymentStatus ?? (rawStatus === 'paid' ? 'paid' : 'unpaid'),
       subtotal: subtotal.toFixed(2),
       discountTotal: discountTotal.toFixed(2),
@@ -790,6 +874,7 @@ export class RestaurantService {
         },
         diningSessionId: diningSession.id,
         diningSessionCode: diningSession.sessionCode,
+        awaitingTableConfirmation: awaitingTableConfirmation || undefined,
         snapshotVersion: 2,
         fulfillmentType: data.metadata?.fulfillmentType ?? (data.roomNumber ? 'room_delivery' : data.tableCode ? 'table' : 'online'),
         billSummary: {
@@ -1527,12 +1612,14 @@ export class RestaurantService {
       items: (itemsByOrderId.get(order.id) ?? []).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()),
     }));
     if (!query.station || query.station === 'all') return ordersWithItems;
+    // Bếp/bar không thấy order còn chờ staff xác nhận (T2).
+    const confirmedOrders = ordersWithItems.filter(order => order.status !== 'draft');
     const matchingOrderIds = new Set(
       items
         .filter(item => this.stationForSnapshot(item.itemSnapshot) === query.station)
         .map(item => item.orderId),
     );
-    return ordersWithItems.filter(order => matchingOrderIds.has(order.id));
+    return confirmedOrders.filter(order => matchingOrderIds.has(order.id));
   }
 
   async listStaffOrdersInbox(hotelId: string, query: { statusGroup?: 'active' | 'ended' | 'all'; limit?: number } = {}) {
@@ -1686,6 +1773,10 @@ export class RestaurantService {
         actor: input.actor,
       }));
       if (status === 'cancelled') await this.releasePromotionUsage(manager, hotelId, updated);
+      // T2: staff xác nhận order đầu tiên của bill bàn → bill coi như đã xác nhận, order sau vào thẳng bếp.
+      if (fromStatus === 'draft' && status !== 'cancelled' && order.diningSessionId) {
+        await this.markTableSessionConfirmed(manager, hotelId, order.diningSessionId, input.actor);
+      }
       if (order.diningSessionId) {
         await this.addDiningEvent(hotelId, order.diningSessionId, input.eventName, {
           orderId: order.id,

@@ -972,6 +972,19 @@ export default function HotelDetailPage() {
                   <FieldHint text="URL này được backend tạo theo khách sạn và nghiệp vụ. Bắt buộc nhập Webhook secret: chưa có secret thì webhook bị từ chối. SePay: chọn xác thực API Key và dán secret (gửi qua header Authorization: Apikey ...). Generic: gửi header x-vietqr-secret. Không đưa secret lên URL." />
                 </div>
                 <FieldHint text="QR dùng mã bill làm nội dung chuyển khoản. Tiền về luôn được ghi đúng số thực nhận; thiếu, thừa, lệch nhỏ hoặc không tìm thấy bill sẽ hiện trong mục Cần tra soát ở tab Bills và gửi thông báo cho bộ phận nhà hàng. Lệch trong ngưỡng: phần thiếu được ghi điều chỉnh để bill thành đã trả." />
+                <div className="space-y-1.5 rounded-lg border border-emerald-100 bg-white/70 p-3">
+                  <Label>Gọi món tại bàn (QR bàn)</Label>
+                  <select
+                    className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm"
+                    value={settings.restaurant?.tableOrderingMode ?? 'confirm_first_order'}
+                    onChange={e => setSettings(s => ({ ...s, restaurant: { ...(s.restaurant ?? {}), tableOrderingMode: e.target.value } }))}
+                  >
+                    <option value="confirm_first_order">Khách tự mở, staff xác nhận order đầu (khuyến nghị)</option>
+                    <option value="staff_open">Staff phải mở bàn trước</option>
+                    <option value="open">Mở tự do (không xác nhận)</option>
+                  </select>
+                  <FieldHint text="QR bàn không chứa API key. Khách xác nhận: order đầu tiên của mỗi bill bàn chờ staff bấm Xác nhận, các order sau vào thẳng bếp. Staff mở bàn: khách chỉ gọi món được sau khi staff bấm Mở bàn. QR bị lộ thì bấm Đổi QR ở tab Bàn và in lại." />
+                </div>
                 <div className="space-y-3 rounded-lg border border-emerald-100 bg-white/70 p-3">
                   <Label>Phí phục vụ &amp; VAT của bill nhà hàng</Label>
                   <div className="grid grid-cols-2 gap-3">

@@ -83,7 +83,8 @@ App `hospitality-food-order` hỗ trợ:
 
 Food-order đã bám Mini App Protocol chung:
 
-- Nhận context qua query: `apiUrl`, `miniAppToken`, `hotelId`, `sessionId`, `lang`, `roomNumber`, `tableCode`, `source`, `sourceTabletLabel`. `apiKey`/`xApiKey`/`key` chỉ còn dùng khi mở ngoài tablet (QR bàn, online).
+- Nhận context qua query: `apiUrl`, `miniAppToken`, `hotelId`, `sessionId`, `lang`, `roomNumber`, `tableCode`, `source`, `sourceTabletLabel`.
+- QR bàn (T2): `hotelId`, `tableCode`, `v`, `sig`; app gọi `POST /v1/restaurant/table-sessions` lấy token bàn trước request đầu tiên. `apiKey`/`xApiKey`/`key` chỉ còn cho QR cũ và đặt online.
 - Mở từ tablet: tablet **không gắn API key lên URL**, chỉ truyền `miniAppToken`. Không xin được token thì tablet báo lỗi và không mở app.
 - Mini-app token sống 15 phút. App tự làm mới mỗi 10 phút và khi gặp 401 bằng cách gọi lại `POST /v1/hotel/mini-apps/:appKey/session-token` với chính token đang có.
 - Token chỉ mang scope của đúng mini-app; phòng/bàn trong token lấy từ API key, client không gửi `context` được.
@@ -207,6 +208,20 @@ Tính ở cấp bill:
 
 Tỷ lệ được chụp vào `dining_sessions.billingSnapshot` khi bill được tạo: đổi settings chỉ áp dụng cho bill mới. Bill cũ không có snapshot thì không có phí. Từng order vẫn chỉ giữ `subtotal`/`discount` của nó. Tiền VND làm tròn tới đồng.
 
+## Gọi món tại bàn (Q25/T2, đợt 3)
+
+`hotel.settings.restaurant.tableOrderingMode`:
+
+| Giá trị | Cách chạy |
+|---|---|
+| `confirm_first_order` (mặc định) | Khách quét QR tự mở bill. Order đầu tiên của bill ở trạng thái `draft` (Chờ xác nhận), chưa vào bếp và chưa tính vào bill. Staff bấm **Xác nhận order** (`draft → submitted`) thì bill được xác nhận, các order sau vào thẳng bếp. |
+| `staff_open` | Staff bấm **Mở bàn** trước; chưa mở thì `400 TABLE_NOT_OPEN`. |
+| `open` | Không cần xác nhận. |
+
+QR bàn: `?hotelId=…&tableCode=…&v=<qrVersion>&sig=<HMAC>`, không chứa API key. Đổi QR ở admin (tab Bàn) để vô hiệu QR đã in. Token bàn sống 15 phút, làm mới được khi bàn còn `active` và QR chưa đổi.
+
+API admin: `GET tables/:id/qr-link`, `POST tables/:id/rotate-qr`, `POST tables/:id/open`.
+
 ## Báo cáo (C9, đợt 2)
 
 `GET /reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD`:
@@ -304,7 +319,7 @@ Chi tiết và kế hoạch sửa: [restaurant-vietqr-review-plan.md](restaurant
 Đã sửa trong đợt 2: phí phục vụ/VAT/làm tròn; tiền chỉ ghi ở bill, hoàn tiền/huỷ khoản thu có lý do; chuyển trạng thái order có kiểm soát; promotion nguyên tử và hoàn khi huỷ; `createOrder` trong transaction; kiểm option và combo; báo cáo từ dòng thanh toán theo ngày khách sạn; tra soát giao dịch QR.
 
 Còn lại:
-- QR bàn in sẵn vẫn chứa API key dùng chung, và order theo `tableCode` vẫn gộp vào bill đang mở của bàn đó. Sẽ thay bằng phiên bàn T2 (Q25) ở đợt 3.
+- QR bàn mới không chứa API key (T2, 2026-12-22), nhưng QR cũ có key vẫn chạy cho tới khi in lại QR và vô hiệu key đó. Khách quét QR trong lúc bill bàn đang mở thì gộp vào bill đó; chưa có cảnh báo bàn mở quá lâu.
 - Key gắn phòng thấy mọi bill do key đó tạo, kể cả của khách trước. Sẽ tách theo `stayId` (Q21/Q24).
 - "Tính vào phòng" (`room_charge`) chưa tạo công nợ phòng (R1, Q30) – đợt 3.
 - Promotion chưa giới hạn theo khách/lượt lưu trú.

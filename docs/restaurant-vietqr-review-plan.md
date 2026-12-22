@@ -220,15 +220,32 @@ Lưu ý khi triển khai:
 - Trước khi bật phí phục vụ/VAT cho khách sạn, kiểm lại giá menu đã gồm VAT hay chưa.
 - `qrPayload` cần quét thử bằng app ngân hàng thật trước go-live.
 
+### Đợt 3 (phần 1) – phiên bàn T2, đã code 2026-12-22 (cùng nhánh, chưa commit)
+
+| Mục | Đã làm |
+|---|---|
+| B4, B6, Q25 | QR bàn **không chứa API key**: URL food-order có `hotelId`, `tableCode`, `v` (= `restaurant_tables.qrVersion`), `sig` (HMAC, secret `TABLE_QR_SECRET` → `GUEST_TOKEN_SECRET` → `JWT_SECRET`). Admin lấy tham số qua `GET tables/:id/qr-link`; **Đổi QR** (`POST tables/:id/rotate-qr`) tăng version, mọi QR in trước đó hết hiệu lực. |
+| | Endpoint công khai `POST /v1/restaurant/table-sessions` (giới hạn 20 lần/phút/IP): kiểm chữ ký, version, bàn `active` → mini-app token 15 phút `apiKeyType = table_qr`, context `{ tableCode, qrVersion }`. Làm mới token kiểm lại bàn và version (`TABLE_QR_EXPIRED`). Token bàn **không** được coi là "key gắn vị trí": không xem được bill của nhóm khách trước, chỉ xem bill của mình qua guest token. |
+| | `restaurant.tableOrderingMode`: `confirm_first_order` (mặc định, T2), `staff_open` (T1), `open` (T3). T2: order đầu tiên của bill bàn chưa xác nhận vào trạng thái `draft` (chưa vào bếp, chưa tính vào tổng bill), thông báo "Bàn X có khách mới – cần xác nhận". Staff chuyển `draft → submitted` (nút **Xác nhận order**) thì bill được đánh dấu `tableConfirmedAt`, order sau vào thẳng bếp. Bếp/bar không thấy order `draft`. T1: chưa mở bàn thì `TABLE_NOT_OPEN`; **Mở bàn** (`POST tables/:id/open`) tạo/xác nhận bill bàn. |
+| | Food-order: mở bằng QR đã ký thì đổi lấy token trước request đầu; QR sai/đã đổi báo "QR hết hiệu lực"; order chờ xác nhận hiện hướng dẫn. Admin: nút Mở bàn, QR, Đổi QR; settings chọn chế độ. |
+
+Kiểm thử: type-check backend, admin, food-order sạch; jest 233/234 (3 suite lỗi có từ trước); thêm test chữ ký QR, QR version cũ, order `draft`/`submitted`, `TABLE_NOT_OPEN`, xác nhận bill. Chạy gateway với DB dev: QR đúng cấp token; sai chữ ký và sai version trả `TABLE_QR_INVALID`; token đọc được context, menu và làm mới được. Không ghi dữ liệu (chỉ thêm cột `qrVersion`).
+
+Lưu ý khi triển khai:
+- **Phải in lại QR cho mọi bàn**: QR cũ có API key vẫn chạy (luồng cũ) cho tới khi vô hiệu hoặc xoá key đó.
+- Khách cùng bàn quét QR trong lúc bill bàn đang mở thì gộp vào bill đó (gọi món nhóm). Nhóm khách sau chỉ có bill mới khi bill cũ đã đóng.
+
 ### Còn lại cho đợt 3
 
-- Đợt 3: phiên bàn T2 (Q25) và QR bàn không chứa key; công nợ phòng R1 (Q30) sau `stayId`.
+- Cảnh báo phiên bàn mở quá N giờ không có order mới (để staff đóng bàn).
+- Staff app: nút Xác nhận order bàn và Mở bàn (hiện mới có ở admin; staff app đổi trạng thái `draft → submitted` qua API có sẵn).
+- Công nợ phòng R1 (Q30) sau khi có `stayId`.
 
 ## Câu hỏi cho anh/chị
 
 | # | Câu hỏi | Trạng thái |
 |---|---|---|
-| Q25 | QR bàn hoạt động thế nào (phiên bàn)? | **Đã chốt 2026-12-18: T2** – khách tự mở phiên, staff xác nhận order đầu. Làm ở đợt 3. |
+| Q25 | QR bàn hoạt động thế nào (phiên bàn)? | **Đã chốt 2026-12-18: T2** – khách tự mở phiên, staff xác nhận order đầu. **Đã code 2026-12-22** (đợt 3 phần 1). |
 | Q26 | Đặt món giao phòng ngoài tablet có cho tự nhập số phòng? | **Đã chốt:** vẫn cho nhập. Go-live gần như mỗi phòng một tablet; ngoài tablet thì staff đặt hộ bằng máy staff. Kiểm soát chặt khi go-live. |
 | Q27 | Nguồn đối soát khi go-live, ai đăng ký tài khoản provider? | **Đã chốt 2026-12-18: SePay**, theo mục P1 (mỗi khách sạn tự đăng ký). |
 | Q28 | Trả một phần, chuyển thừa, lệch nhỏ? | **Đã chốt:** cho phép, nhưng lưu nguyên nội dung giao dịch và có cảnh báo để tra soát. |

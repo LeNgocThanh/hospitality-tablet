@@ -1011,6 +1011,9 @@ export class NotificationsService {
   }
 
   private foodOrderTitle(eventType: string, order: any) {
+    if (eventType === 'food_order.submitted' && order.status === 'draft') {
+      return `Bàn ${order.tableCode ?? ''} có khách mới – cần xác nhận order ${order.orderCode ?? order.id}`;
+    }
     if (eventType === 'food_order.submitted') return `Order mới: ${order.orderCode ?? order.id}`;
     if (eventType === 'food_order.cancelled') return `Order đã hủy: ${order.orderCode ?? order.id}`;
     if (eventType.startsWith('food_order.payment.')) return `Thanh toán order: ${order.orderCode ?? order.id}`;

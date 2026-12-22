@@ -90,7 +90,7 @@ const PAYMENT_KIND_LABEL: Record<string, string> = { payment: 'Thu', refund: 'Ho
 const PAYMENT_STATUSES: FoodOrderPaymentStatus[] = ['unpaid', 'partially_paid', 'paid', 'refunded', 'voided'];
 const PAYMENT_METHODS: FoodOrderPaymentMethod[] = ['cash', 'bank_transfer', 'card', 'qr', 'room_charge', 'other'];
 const STATUS_LABEL: Record<FoodOrderStatus, string> = {
-  draft: 'Nháp',
+  draft: 'Chờ xác nhận',
   submitted: 'Mới gửi',
   accepted: 'Đã nhận',
   preparing: 'Đang chuẩn bị',
@@ -466,19 +466,47 @@ export default function RestaurantPage() {
       .filter((child): child is FoodItem => Boolean(child && child.enabled && !child.available));
   }
 
-  function buildTableOrderUrl(tableCode: string) {
+  /**
+   * QR bàn (Q25/T2): không chứa API key, chỉ hotel + bàn + version + chữ ký do backend cấp.
+   * Food-order đổi QR này lấy token đặt món tại bàn.
+   */
+  function buildTableOrderUrl(link: { hotelId: string; tableCode: string; v: number; sig: string }) {
     const base = FOOD_ORDER_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : '');
     const url = new URL(base, typeof window !== 'undefined' ? window.location.href : undefined);
-    url.searchParams.set('hotelId', hotelSlug);
-    const orderApiKey = apiKeys.find(key => key.isActive && key.type === 'tablet') ?? apiKeys.find(key => key.isActive);
-    if (orderApiKey?.key) url.searchParams.set('apiKey', orderApiKey.key);
-    url.searchParams.set('tableCode', tableCode);
+    url.searchParams.set('hotelId', link.hotelId);
+    url.searchParams.set('tableCode', link.tableCode);
+    url.searchParams.set('v', String(link.v));
+    url.searchParams.set('sig', link.sig);
     return url.toString();
+  }
+
+  async function rotateTableQr(table: RestaurantTable) {
+    if (!window.confirm(`Đổi QR bàn ${table.tableCode}? Mọi QR đã in của bàn này sẽ hết hiệu lực, cần in lại.`)) return;
+    try {
+      const res = await restaurantApi.rotateTableQr(hotelSlug, table.id);
+      const url = buildTableOrderUrl(res.data);
+      const dataUrl = await QRCode.toDataURL(url, { width: 720, margin: 2, errorCorrectionLevel: 'M' });
+      setQrModal({ table, url, dataUrl });
+      setToast({ msg: 'Đã đổi QR. Hãy in lại QR mới cho bàn.', type: 'success' });
+    } catch (error: any) {
+      setToast({ msg: error.response?.data?.message ?? 'Không đổi được QR', type: 'error' });
+    }
+  }
+
+  async function openTable(table: RestaurantTable) {
+    try {
+      const res = await restaurantApi.openTable(hotelSlug, table.id);
+      await loadRestaurantData({ silent: true });
+      setToast({ msg: `Đã mở bàn ${table.tableCode} (bill ${res.data?.sessionCode ?? ''})`, type: 'success' });
+    } catch (error: any) {
+      setToast({ msg: error.response?.data?.message ?? 'Không mở được bàn', type: 'error' });
+    }
   }
 
   async function openTableQr(table: RestaurantTable) {
     try {
-      const url = buildTableOrderUrl(table.tableCode);
+      const link = await restaurantApi.getTableQrLink(hotelSlug, table.id);
+      const url = buildTableOrderUrl(link.data);
       const dataUrl = await QRCode.toDataURL(url, { width: 720, margin: 2, errorCorrectionLevel: 'M' });
       setQrModal({ table, url, dataUrl });
     } catch {
@@ -2000,9 +2028,11 @@ export default function RestaurantPage() {
                         <Badge variant={table.status === 'active' ? 'success' : 'gray'}>{table.status}</Badge>
                       </div>
                       <p className="mt-2 text-xs text-gray-500">URL gợi ý: <span className="font-mono">/t/{table.tableCode}</span></p>
-                      <p className="mt-1 break-all text-xs text-gray-500">Link QR: <span className="font-mono">{buildTableOrderUrl(table.tableCode)}</span></p>
-                      <div className="mt-3 flex justify-end gap-2">
+                      <p className="mt-1 text-xs text-gray-500">QR đã ký, không chứa API key · version {table.qrVersion ?? 1}</p>
+                      <div className="mt-3 flex flex-wrap justify-end gap-2">
+                        <Button variant="outline" size="sm" onClick={() => openTable(table)}>Mở bàn</Button>
                         <Button variant="outline" size="sm" onClick={() => openTableQr(table)}><QrCode className="w-4 h-4" /> QR</Button>
+                        <Button variant="outline" size="sm" onClick={() => rotateTableQr(table)}>Đổi QR</Button>
                         <Button variant="ghost" size="icon" onClick={() => { setEditingTableId(table.id); setTableForm({ tableCode: table.tableCode, label: table.label, area: table.area ?? '', seats: table.seats ? String(table.seats) : '', status: table.status }); }}><Edit3 className="w-4 h-4" /></Button>
                         <Button variant="ghost" size="icon" onClick={() => deleteRecord('table', table.id)}><Trash2 className="w-4 h-4 text-red-500" /></Button>
                       </div>
@@ -2418,8 +2448,12 @@ export default function RestaurantPage() {
                         <td>{formatDate(order.createdAt)}</td>
                         <td>
                           <Select value={order.status} onChange={e => updateOrderStatus(order, e.target.value as FoodOrderStatus)} disabled={FINAL_ORDER_STATUSES.includes(order.status)} className="w-36">
-                            {ORDER_STATUSES.map(status => <option key={status} value={status}>{STATUS_LABEL[status]}</option>)}
+                            {(order.status === 'draft' ? ['draft' as FoodOrderStatus, ...ORDER_STATUSES] : ORDER_STATUSES).map(status => <option key={status} value={status}>{STATUS_LABEL[status]}</option>)}
                           </Select>
+                          {order.status === 'draft' && (
+                            // T2: order đầu tiên của bill bàn chờ staff xác nhận khách thật đang ngồi bàn.
+                            <Button className="mt-1 w-36" size="sm" onClick={() => updateOrderStatus(order, 'submitted')}>Xác nhận order</Button>
+                          )}
                         </td>
                         {(!isBillOrder || billGroupStart) && (
                           <td rowSpan={isBillOrder ? billGroupSize : undefined} className={isBillOrder ? 'align-middle bg-indigo-50/70' : undefined}>

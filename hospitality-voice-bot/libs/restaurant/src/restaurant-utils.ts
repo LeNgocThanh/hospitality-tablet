@@ -73,6 +73,27 @@ export function verifyDiningGuestToken(token?: string | null): string | null {
   return timingSafeEqual(provided, expected) ? diningSessionId : null;
 }
 
+function tableQrSecret() {
+  const secret = process.env.TABLE_QR_SECRET || process.env.GUEST_TOKEN_SECRET || process.env.JWT_SECRET;
+  if (!secret) throw new Error('TABLE_QR_SECRET_MISSING');
+  return secret;
+}
+
+/**
+ * Chữ ký của QR bàn (Q25/T2). QR chỉ chứa `hotel + tableCode + version + sig`, không chứa API key.
+ * Đổi `qrVersion` của bàn thì mọi QR in trước đó hết hiệu lực.
+ */
+export function signTableQr(hotelId: string, tableCode: string, version: number) {
+  return createHmac('sha256', tableQrSecret()).update(`table-qr:${hotelId}:${tableCode}:${version}`).digest('base64url').slice(0, 32);
+}
+
+export function verifyTableQr(hotelId: string, tableCode: string, version: number, signature?: string | null) {
+  if (!signature || typeof signature !== 'string') return false;
+  const expected = Buffer.from(signTableQr(hotelId, tableCode, version));
+  const provided = Buffer.from(signature);
+  return provided.length === expected.length && timingSafeEqual(provided, expected);
+}
+
 /** Che số điện thoại khi trả về phía khách: `0901234567` → `090****567`. */
 export function maskPhone(phone?: string | null) {
   if (!phone) return phone ?? undefined;

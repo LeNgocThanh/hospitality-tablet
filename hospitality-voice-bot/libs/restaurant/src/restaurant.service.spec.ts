@@ -1,8 +1,8 @@
 import { canTransitionOrderStatus, RestaurantService } from './restaurant.service';
 import { computeBill, normalizeBillingSettings, zonedRange } from './restaurant-billing';
 import { DiningPayment, DiningSession, DiningSessionEvent } from './entities/dining-session.entity';
-import { FoodOrder, FoodOrderStatusLog } from './entities/food-order.entity';
-import { createDiningGuestToken, generateRestaurantCode, maskPhone, verifyDiningGuestToken, zonedClock } from './restaurant-utils';
+import { FoodOrder, FoodOrderItem, FoodOrderStatusLog } from './entities/food-order.entity';
+import { createDiningGuestToken, generateRestaurantCode, maskPhone, signTableQr, verifyDiningGuestToken, verifyTableQr, zonedClock } from './restaurant-utils';
 
 process.env.GUEST_TOKEN_SECRET = 'test-guest-secret';
 
@@ -53,6 +53,7 @@ function dataSourceFor(repos: Record<string, any>) {
     [DiningSessionEvent, repos.diningEvent],
     [FoodOrder, repos.order],
     [FoodOrderStatusLog, repos.statusLog],
+    [FoodOrderItem, repos.orderItem],
   ]);
   const manager = { getRepository: (entity: any) => byEntity.get(entity) };
   return { transaction: jest.fn(async (work: any) => work(manager)) };
@@ -285,5 +286,68 @@ describe('Option món (C4)', () => {
     const { service, repos } = createService({ items: [combo] });
     repos.item.findBy.mockResolvedValueOnce([combo]).mockResolvedValueOnce([{ id: childId, hotelId: 'h', enabled: true, available: false }]);
     await expect(service.createOrder('h', { items: [{ itemId: ITEM_ID, quantity: 1 }] })).rejects.toThrow('ITEMS_UNAVAILABLE');
+  });
+});
+
+describe('QR bàn ký số (Q25/T2)', () => {
+  it('chữ ký đúng thì hợp lệ; sai bàn, sai version hoặc sửa chữ ký thì không', () => {
+    const sig = signTableQr('h', 'T05', 1);
+    expect(verifyTableQr('h', 'T05', 1, sig)).toBe(true);
+    expect(verifyTableQr('h', 'T06', 1, sig)).toBe(false);
+    expect(verifyTableQr('h', 'T05', 2, sig)).toBe(false);
+    expect(verifyTableQr('h', 'T05', 1, `${sig.slice(0, -1)}x`)).toBe(false);
+    expect(verifyTableQr('h', 'T05', 1, undefined)).toBe(false);
+  });
+
+  it('QR của version cũ (đã đổi QR) bị từ chối', async () => {
+    const { service, repos } = createService();
+    repos.table.findOne.mockResolvedValue({ id: 't1', hotelId: 'h', tableCode: 'T05', status: 'active', qrVersion: 2 });
+    await expect(service.resolveTableQr('h', 'T05', 1, signTableQr('h', 'T05', 1))).rejects.toThrow('TABLE_QR_INVALID');
+    await expect(service.resolveTableQr('h', 'T05', 2, signTableQr('h', 'T05', 2))).resolves.toEqual(expect.objectContaining({ id: 't1' }));
+  });
+});
+
+describe('Gọi món tại bàn (Q25/T2)', () => {
+  function tableOrderService(existingSession: any = null) {
+    const { service, repos } = createService({ items: [sellableItem] });
+    const qb: any = {
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      getOne: jest.fn().mockResolvedValue(existingSession),
+    };
+    (repos.diningSession as any).createQueryBuilder = jest.fn(() => qb);
+    repos.diningSession.save = jest.fn(async (v: any) => ({ id: v.id ?? 'ds-new', ...v }));
+    repos.diningSession.findOne = jest.fn().mockResolvedValue(existingSession);
+    repos.order.save = jest.fn(async (v: any) => ({ id: 'o-new', ...v }));
+    repos.order.findOne = jest.fn().mockResolvedValue({ id: 'o-new' });
+    return { service, repos };
+  }
+
+  it('bill bàn chưa xác nhận: order đầu tiên chờ staff xác nhận (draft)', async () => {
+    const { service, repos } = tableOrderService();
+    await service.createOrder('h', { tableCode: 'T05', items: [{ itemId: ITEM_ID, quantity: 1 }] }, { tableOrderingMode: 'confirm_first_order' });
+    expect(repos.order.save).toHaveBeenCalledWith(expect.objectContaining({ status: 'draft' }));
+  });
+
+  it('bill bàn đã xác nhận: order sau vào thẳng bếp (submitted)', async () => {
+    const confirmed = { id: 'ds-1', hotelId: 'h', status: 'open', tableCode: 'T05', currency: 'VND', metadata: { tableConfirmedAt: '2026-12-22T00:00:00Z' } };
+    const { service, repos } = tableOrderService(confirmed);
+    await service.createOrder('h', { tableCode: 'T05', items: [{ itemId: ITEM_ID, quantity: 1 }] }, { tableOrderingMode: 'confirm_first_order' });
+    expect(repos.order.save).toHaveBeenCalledWith(expect.objectContaining({ status: 'submitted', diningSessionId: 'ds-1' }));
+  });
+
+  it('chế độ staff_open: bàn chưa được mở thì không gọi món được', async () => {
+    const { service, repos } = tableOrderService();
+    await expect(service.createOrder('h', { tableCode: 'T05', items: [{ itemId: ITEM_ID, quantity: 1 }] }, { tableOrderingMode: 'staff_open' }))
+      .rejects.toThrow('TABLE_NOT_OPEN');
+    expect(repos.order.save).not.toHaveBeenCalled();
+  });
+
+  it('staff xác nhận order draft: bill bàn được đánh dấu đã xác nhận', async () => {
+    const { service, repos } = createService({ session: { id: 'ds-1', hotelId: 'h', status: 'open', currency: 'VND', metadata: {} } });
+    repos.order.findOne.mockResolvedValue({ id: 'o1', hotelId: 'h', status: 'draft', diningSessionId: 'ds-1', tableCode: 'T05', metadata: {} });
+    await service.updateOrderStatus('h', 'o1', 'submitted', undefined, 'staff');
+    expect(repos.diningSession.save).toHaveBeenCalledWith(expect.objectContaining({ metadata: expect.objectContaining({ tableConfirmedAt: expect.any(String), tableConfirmedBy: 'staff' }) }));
   });
 });

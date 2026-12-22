@@ -21,6 +21,7 @@ import {
   type VietqrPaymentRequest,
   restaurantApi,
   setGuestToken,
+  waitForTableQr,
 } from './api/client';
 
 type CartLine = {
@@ -55,7 +56,7 @@ const TAG_LABELS_EN: Record<string, string> = {
   vegetarian: 'Vegetarian',
 };
 const ORDER_STATUS_LABEL: Record<string, string> = {
-  draft: 'Nháp',
+  draft: 'Chờ nhân viên xác nhận',
   submitted: 'Mới gửi',
   accepted: 'Đã nhận',
   preparing: 'Đang chuẩn bị',
@@ -65,7 +66,7 @@ const ORDER_STATUS_LABEL: Record<string, string> = {
   cancelled: 'Đã huỷ',
 };
 const ORDER_STATUS_LABEL_EN: Record<string, string> = {
-  draft: 'Draft',
+  draft: 'Waiting for staff confirmation',
   submitted: 'Submitted',
   accepted: 'Accepted',
   preparing: 'Preparing',
@@ -182,6 +183,9 @@ const UI_TEXT = {
     submitError: 'Không gửi được order. Vui lòng thử lại.',
     itemsUnavailableToast: 'Một số món đã hết hoặc ngoài giờ phục vụ. Vui lòng tải lại menu và chọn lại.',
     tableNotFoundToast: 'Không tìm thấy bàn này. Vui lòng kiểm tra mã bàn hoặc gọi nhân viên.',
+    tableNotOpenToast: 'Bàn chưa được mở. Vui lòng gọi nhân viên để mở bàn trước khi gọi món.',
+    tableQrInvalidToast: 'Mã QR bàn đã hết hiệu lực. Vui lòng quét lại mã trên bàn hoặc gọi nhân viên.',
+    awaitingConfirmationHint: 'Nhân viên sẽ đến xác nhận order đầu tiên, sau đó món được chuyển vào bếp.',
   },
   en: {
     title: 'Table ordering',
@@ -275,6 +279,9 @@ const UI_TEXT = {
     submitError: 'Could not submit your order. Please try again.',
     itemsUnavailableToast: 'Some items are sold out or not served right now. Please reload the menu and choose again.',
     tableNotFoundToast: 'This table was not found. Please check the table code or ask our staff.',
+    tableNotOpenToast: 'This table is not open yet. Please ask our staff to open it before ordering.',
+    tableQrInvalidToast: 'This table QR code is no longer valid. Please scan the code on the table again or ask our staff.',
+    awaitingConfirmationHint: 'Our staff will confirm your first order, then it goes to the kitchen.',
   },
 } as const;
 
@@ -765,6 +772,9 @@ export default function App() {
     postMiniAppEvent('miniapp.ready', { appKey: APP_KEY }, { refreshActivities: false });
     loadData();
     loadApiKeyContext();
+    waitForTableQr().then(error => {
+      if (error) setToast({ type: 'error', message: text.tableQrInvalidToast });
+    });
   }, []);
 
   useEffect(() => {
@@ -1102,7 +1112,10 @@ export default function App() {
       const code = error?.response?.data?.message;
       const message = code === 'ITEMS_UNAVAILABLE' || code === 'ITEMS_NOT_IN_ACTIVE_MENU'
         ? text.itemsUnavailableToast
-        : code === 'TABLE_NOT_FOUND' ? text.tableNotFoundToast : text.submitError;
+        : code === 'TABLE_NOT_FOUND' ? text.tableNotFoundToast
+          : code === 'TABLE_NOT_OPEN' ? text.tableNotOpenToast
+            : code === 'TABLE_QR_EXPIRED' || code === 'TABLE_QR_INVALID' ? text.tableQrInvalidToast
+              : text.submitError;
       postMiniAppEvent('miniapp.error', {
         code: 'FOOD_ORDER_CREATE_FAILED',
         message,
@@ -1505,6 +1518,9 @@ export default function App() {
                       {trackingLoading ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : text.refresh}
                     </button>
                   </div>
+                  {activeTrackedOrder.status === 'draft' && (
+                    <p className="mt-3 rounded-2xl bg-amber-50 px-3 py-2 text-xs font-medium text-amber-700">{text.awaitingConfirmationHint}</p>
+                  )}
                   <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
                     <div className="rounded-2xl bg-white p-3">
                       <p className="text-slate-400">{text.status}</p>

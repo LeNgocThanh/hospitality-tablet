@@ -27,6 +27,10 @@ export class RestaurantTable {
   @Column({ type: 'varchar', default: 'active' })
   status: RestaurantTableStatus;
 
+  /** Tăng lên để vô hiệu QR in cũ (khi QR bị chụp/lộ). QR bàn chứa version này kèm chữ ký. */
+  @Column({ type: 'int', default: 1 })
+  qrVersion: number;
+
   @Column({ type: 'jsonb', default: '{}' })
   metadata: Record<string, any>;
 

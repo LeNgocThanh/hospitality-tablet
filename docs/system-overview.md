@@ -565,7 +565,8 @@ Bot Quality khác Routing Test Center: `/routing-tests` dùng để soi trigger/
 
 Hạn chế đã biết (review 2026-12-18, chi tiết: [restaurant-vietqr-review-plan.md](restaurant-vietqr-review-plan.md)):
 - Đợt sửa 1 (nhánh `fix/restaurant-vietqr-batch1`, chưa merge) đã vá: webhook VietQR bắt buộc secret qua header và nhận đúng payload SePay/Casso; chống ghi trùng thanh toán; khách không tự chọn phòng/bàn/bill và không xem được bill người khác; tablet không gắn API key lên URL; validate order; menu/promotion theo múi giờ khách sạn.
-- Còn lại: QR bàn in sẵn vẫn chứa key và bill gộp theo bàn (chờ phiên bàn T2); key phòng thấy bill của khách trước (chờ `stayId`); chưa có tra soát lệch tiền, phí phục vụ, VAT; báo cáo doanh thu chỉ tính order `paid`.
+- Đã có (2026-12-22, nhánh `fix/restaurant-vietqr-batch1`): tra soát tiền vào, phí phục vụ/VAT, hoàn tiền, báo cáo từ dòng thanh toán, QR VietQR tự vẽ, QR bàn ký số không chứa key với phiên bàn T2.
+- Còn lại: key phòng thấy bill của khách trước và "tính vào phòng" chưa tạo công nợ (chờ `stayId`); chưa cảnh báo bàn mở quá lâu; QR bàn cũ có key cần in lại.
 
 ### 5.14 Maintenance mini app
 
