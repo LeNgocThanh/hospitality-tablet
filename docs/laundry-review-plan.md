@@ -135,22 +135,77 @@ Còn tồn (ngoài phạm vi đợt 1, ghi lại để không quên):
 - Transport, maintenance, lost-found còn lấy phòng từ client (`dto.roomNumber || context.roomNumber`) và xem/huỷ bằng `sessionId` (giống A2, A5): sửa khi review từng module.
 - Webhook vẫn đánh dấu `paid` cho order đã huỷ nếu tiền về đủ: xử lý cùng luồng hoàn tiền ở đợt 2.
 
-### Đợt 2 – Nghiệp vụ (cần chốt Q31–Q38)
+### Đợt 2 – Nghiệp vụ (theo quyết định Q31–Q39)
 
-- Luật chuyển trạng thái (B2): chỉ đi tiến, huỷ từ trạng thái chưa kết thúc, huỷ order đã thu tiền thì phải hoàn trước. Có transaction và khoá dòng.
-- **Bước kiểm đồ khi nhận (B1):** staff sửa số lượng/loại giặt, ghi tình trạng đồ + ảnh, hệ thống tính lại tiền và báo khách (cần xác nhận lại hay không: Q32).
-- Giờ lấy/trả đồ và giặt nhanh (B3, B4): một mô hình duy nhất theo Q33/Q34.
-- Thông báo (B5): `laundry_order.submitted`, `status.*`, `payment.*`, cảnh báo trễ (B8), dùng `NotificationsService` như restaurant.
-- Thanh toán (C2, C3): theo Q35/Q36. Đề xuất sổ thanh toán (ledger) chung cho các mini-app có tiền, cùng cách ghi với `dining_payments` (thu/hoàn/điều chỉnh, số tiền thật), để sau này đổ thẳng vào folio của PMS.
-- Báo cáo (C5): theo dòng thanh toán và giờ khách sạn.
-- Bỏ trùng lối vào (B7) theo Q37.
+Đợt 2 lớn nên chia 4 phần, làm lần lượt. Mỗi phần commit riêng.
+
+**2a. Quy trình đơn giặt** (chỉ laundry)
+- Luật chuyển trạng thái (B2):
+  - chỉ đi tiến;
+  - huỷ được từ trạng thái chưa kết thúc;
+  - order đã thu tiền thì phải hoàn trước khi huỷ;
+  - đổi trạng thái chạy trong transaction có khoá dòng.
+- Thêm trạng thái `inspected` (đã kiểm đồ) và `awaiting_guest` (chờ khách xác nhận giá mới, Q32).
+- Giặt nhanh (B4, Q33): bỏ mô hình chồng chéo.
+  - `express` thành cờ cấp order, không còn là một loại giặt.
+  - Phụ phí % lấy theo settings, mặc định +50%.
+  - Dữ liệu cũ (`serviceType = 'express'`, `expressPrice`) được chuyển sang mô hình mới.
+- Giờ lấy/trả (B3, Q34):
+  - settings theo khách sạn và loại dịch vụ: khung giờ lấy đồ, giờ chốt nhận, thời gian xử lý thường/nhanh;
+  - khách chọn khung giờ lấy đồ;
+  - backend tính `promisedAt` (hạn trả).
+- Thông báo (B5) và cảnh báo trễ (B8):
+  - sự kiện `laundry_order.submitted`, `status.*`, `payment.*`;
+  - cron cảnh báo khi chưa lấy đồ sau X phút hoặc quá `promisedAt`.
+- Service Registry (B7, Q37): dịch vụ Giặt là mở thẳng mini-app, bỏ form và submission riêng.
+
+**2b. Sổ giao dịch dịch vụ dùng chung và bộ tính phí/thuế** (Q35, Q36; ảnh hưởng cả restaurant)
+- Bảng dùng chung cho mọi dịch vụ có tiền: laundry trước, transport sau, restaurant chuyển dần.
+  - Mỗi dòng có: loại dịch vụ, id đơn, phòng, loại dòng (thu / hoàn / điều chỉnh / ghi vào phòng), số tiền thật, phương thức, mã tham chiếu, người làm.
+  - Cách ghi giống `dining_payments`.
+- Ghi vào phòng (`room_charge`):
+  - ghi một khoản còn mở theo số phòng;
+  - lễ tân có màn "khoản còn mở theo phòng" để thu lúc checkout;
+  - khi có PMS, các khoản này đẩy vào folio (lượt lưu trú vẫn để sau, theo hướng PMS).
+- Trạng thái thanh toán của order tính từ sổ: `unpaid` / `partial` / `paid` / `room_charged` / `refunded`. Không còn chuyển cờ tự do (C2). Chuyển thiếu/thừa qua webhook được ghi đúng số.
+- Bộ tính phí/thuế: tách phần phí phục vụ + VAT của restaurant (Q29) thành module dùng chung, mỗi dịch vụ có cấu hình riêng (C3).
+- Báo cáo (C5) đọc từ sổ, theo ngày thu và giờ khách sạn.
+
+**2c. Kiểm đồ, tình trạng đồ, bồi thường** (B1, Q32, Q38)
+- Màn kiểm đồ cho staff:
+  - sửa số lượng, loại giặt, cân kg;
+  - ghi tình trạng từng món (bẩn, rách, phai màu…) kèm ảnh, dùng lại phần upload ảnh của maintenance/lost-found.
+- Tính lại tiền theo Q32:
+  - Lúc đặt, khách đồng ý một phạm vi tự điều chỉnh (settings: % và/hoặc số tiền; mặc định 10%).
+  - Tiền giảm, hoặc tăng trong phạm vi: tự cập nhật và báo khách.
+  - Vượt phạm vi: order sang `awaiting_guest`, khách xác nhận trên tablet/mini-app.
+  - Khách không phản hồi sau N phút thì báo staff gọi khách.
+- Biên bản sự cố (hư hỏng/thất lạc) gắn với order và từng món, có trạng thái xử lý.
+- Bồi thường ghi vào sổ thành dòng điều chỉnh/hoàn; mức trần bồi thường theo settings (ví dụ bội số giá giặt món đó).
+
+**2d. Tính theo kg và khách ngoài** (Q31, Q39)
+- Giá có đơn vị `per_item` hoặc `per_kg`, mặc định `per_item`.
+- Gói theo kg: khách đặt với số kg ước tính; số kg thật được cân ở bước kiểm đồ (cùng luật Q32).
+- Khách ngoài (Q39), mặc định tắt:
+  - khi bật, không bắt buộc số phòng nhưng bắt buộc số điện thoại;
+  - không được ghi vào phòng, chỉ thu khi trả đồ;
+  - lối vào là QR công khai đã ký (giống QR bàn) cấp token chỉ có scope laundry.
 
 ### Đợt 3 – Giao diện và test
 
-- Mini-app: vi + en, chọn giờ lấy/trả, giặt nhanh, ô phòng khoá khi gắn tablet, QR tự vẽ từ `qrPayload`, báo lỗi rõ.
-- Admin: tra soát chuyển thiếu/thừa, kiểm đồ, báo cáo theo giờ khách sạn.
-- Staff web/mobile: trạng thái chỉ đi tiến, màn kiểm đồ, thu tiền khi trả đồ.
-- Test cho service, controller và webhook.
+- Mini-app:
+  - vi + en;
+  - chọn khung giờ lấy đồ, bật giặt nhanh, đồng ý phạm vi tự điều chỉnh;
+  - xác nhận giá mới (Q32);
+  - ô phòng khoá khi gắn tablet;
+  - QR tự vẽ từ `qrPayload`, báo lỗi rõ.
+- Admin: settings giờ/giặt nhanh/phạm vi điều chỉnh/phí thuế, tra soát chuyển thiếu/thừa, biên bản sự cố, báo cáo từ sổ.
+- Staff web/mobile:
+  - trạng thái chỉ đi tiến;
+  - màn kiểm đồ có ảnh;
+  - thu tiền hoặc ghi vào phòng khi trả đồ;
+  - lễ tân xem khoản còn mở theo phòng.
+- Test cho service, controller và webhook ở mỗi phần.
 
 ## Câu hỏi cho anh/chị
 
@@ -165,3 +220,17 @@ Còn tồn (ngoài phạm vi đợt 1, ghi lại để không quên):
 | Q37 | **Bỏ dịch vụ "Giặt là" trong Service Registry**, chỉ giữ mini-app? | Hai lối vào trùng (B7). | Bỏ form, trigger "giặt là" mở mini-app. |
 | Q38 | **Đồ hư hỏng / thất lạc:** có cần ghi tình trạng và ảnh lúc nhận, và quy trình bồi thường không? | Rủi ro tranh chấp lớn nhất của giặt là. | Có ghi tình trạng + ảnh ở bước kiểm đồ; bồi thường xử lý tay, ghi vào ledger dạng điều chỉnh. |
 | Q39 | Khách **không lưu trú** (khách ngoài, khách nhà hàng) có dùng giặt là không? | Ảnh hưởng A1/A2 và cách thanh toán. | Không, chỉ khách đang ở phòng. |
+
+### Quyết định Q31–Q39 (2026-12-22)
+
+| # | Quyết định | Cách hiểu khi làm |
+|---|---|---|
+| Q31 | Hỗ trợ cả theo món và theo kg, mặc định theo món. | Giá có đơn vị `per_item`/`per_kg`. Số kg thật cân ở bước kiểm đồ. Làm ở 2d. |
+| Q32 | Trong phạm vi khách đã đồng ý thì tự cập nhật; vượt phạm vi thì khách xác nhận lại. | Phạm vi = % và/hoặc số tiền trong settings (mặc định 10%), khách tick đồng ý lúc đặt. Tiền giảm luôn tự cập nhật. Vượt phạm vi → `awaiting_guest`. |
+| Q33 | Giặt nhanh: phụ phí, mặc định +50%, trả trong 4–6 giờ, cấu hình được. | Cờ `express` cấp order. Bỏ `serviceType = 'express'` và `expressPrice` từng giá (chuyển dữ liệu cũ). Thời gian trả nhanh trong settings (mặc định 4 giờ, tối đa 6). |
+| Q34 | Có giờ chốt và khung giờ, theo khách sạn và loại dịch vụ. | Settings: khung giờ lấy đồ, giờ chốt, thời gian xử lý thường/nhanh theo loại giặt. Backend tính hạn trả. |
+| Q35 | Sổ giao dịch dịch vụ dùng chung; thu khi trả đồ hoặc lúc checkout. | Chưa có PMS: "ghi vào phòng" là khoản còn mở theo số phòng, lễ tân thu lúc checkout. Có PMS thì đẩy vào folio theo lượt lưu trú. |
+| Q36 | Dùng chung bộ tính phí/thuế, cấu hình riêng từng dịch vụ. | Tách logic phí phục vụ/VAT của restaurant thành module chung. |
+| Q37 | Giữ Giặt là trong Service Registry, mở thẳng mini-app. | Một quy trình duy nhất là order laundry; không tạo service submission cho giặt là nữa. |
+| Q38 | Có ghi tình trạng, ảnh, biên bản sự cố và quy trình bồi thường. | Làm ở 2c; bồi thường là dòng điều chỉnh/hoàn trong sổ, có trần trong settings. |
+| Q39 | Hỗ trợ khách ngoài, bật/tắt theo khách sạn, mặc định tắt. | Khi bật: bắt buộc số điện thoại, không ghi vào phòng, vào qua QR công khai đã ký. |

@@ -289,19 +289,19 @@ Khi đã có câu trả lời, ghi kết quả vào cột "Quyết định" và 
 
 ### 5.6 Câu hỏi từ review laundry
 
-Chi tiết và đề xuất ở [laundry-review-plan.md](laundry-review-plan.md#câu-hỏi-cho-anhchị).
+Chi tiết và đề xuất ở [laundry-review-plan.md](laundry-review-plan.md#câu-hỏi-cho-anhchị). Đã chốt ngày 2026-12-22; cách hiểu chi tiết từng quyết định ở [laundry-review-plan.md](laundry-review-plan.md#quyết-định-q31q39-2026-12-22).
 
 | # | Câu hỏi | Quyết định |
 |---|---|---|
-| Q31 | Tính tiền theo từng món hay có cả theo kg? | Chờ chốt |
-| Q32 | Staff kiểm đồ thấy khác khai báo thì khách có phải xác nhận lại giá không? | Chờ chốt |
-| Q33 | Giặt nhanh tính thế nào (phụ phí %, giá riêng, dịch vụ riêng), trả trong bao lâu? | Chờ chốt |
-| Q34 | Có khung giờ lấy/trả và giờ chốt nhận đồ không? | Chờ chốt |
-| Q35 | Trước khi có PMS thu tiền lúc nào? Có làm sổ thanh toán chung (ledger) cho các mini-app để đổ vào folio PMS không? | Chờ chốt |
-| Q36 | Laundry có phí phục vụ/VAT không, chung hay riêng cấu hình với nhà hàng? | Chờ chốt |
-| Q37 | Bỏ dịch vụ "Giặt là" trong Service Registry, chỉ giữ mini-app? | Chờ chốt |
-| Q38 | Có ghi tình trạng/ảnh đồ lúc nhận và quy trình bồi thường hư hỏng/thất lạc không? | Chờ chốt |
-| Q39 | Khách không lưu trú có dùng giặt là không? | Chờ chốt |
+| Q31 | Tính tiền theo từng món hay có cả theo kg? | Hỗ trợ cả hai cách: theo món và theo kg. Mặc định theo món. |
+| Q32 | Staff kiểm đồ thấy khác khai báo thì khách có phải xác nhận lại giá không? | Chênh lệch nằm trong phạm vi khách đã đồng ý lúc đặt thì hệ thống tự cập nhật và báo khách. Vượt phạm vi thì khách phải xác nhận lại. |
+| Q33 | Giặt nhanh tính thế nào (phụ phí %, giá riêng, dịch vụ riêng), trả trong bao lâu? | Giặt nhanh tính phụ phí trên giá thường, mặc định +50%, trả trong 4–6 giờ. Cấu hình được. |
+| Q34 | Có khung giờ lấy/trả và giờ chốt nhận đồ không? | Có giờ chốt nhận đồ và khung giờ, cấu hình theo khách sạn và theo loại dịch vụ. |
+| Q35 | Trước khi có PMS thu tiền lúc nào? Có làm sổ thanh toán chung (ledger) cho các mini-app để đổ vào folio PMS không? | Làm sổ giao dịch dịch vụ dùng chung. Thu tiền khi trả đồ hoặc ghi vào phòng để thu lúc checkout (đẩy vào folio khi có PMS). |
+| Q36 | Laundry có phí phục vụ/VAT không, chung hay riêng cấu hình với nhà hàng? | Dùng chung bộ tính phí/thuế, cấu hình riêng cho từng dịch vụ. |
+| Q37 | Bỏ dịch vụ "Giặt là" trong Service Registry, chỉ giữ mini-app? | Giữ Giặt là trong Service Registry nhưng mở thẳng mini-app. Chỉ một quy trình nghiệp vụ. |
+| Q38 | Có ghi tình trạng/ảnh đồ lúc nhận và quy trình bồi thường hư hỏng/thất lạc không? | Có: ghi tình trạng đồ, ảnh, biên bản sự cố và quy trình bồi thường. |
+| Q39 | Khách không lưu trú có dùng giặt là không? | Hệ thống hỗ trợ khách ngoài, bật/tắt theo khách sạn, mặc định tắt. |
 
 ### 5.7 Để sau (không chặn việc sửa)
 
