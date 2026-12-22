@@ -235,22 +235,43 @@ Lưu ý khi triển khai:
 - **Phải in lại QR cho mọi bàn**: QR cũ có API key vẫn chạy (luồng cũ) cho tới khi vô hiệu hoặc xoá key đó.
 - Khách cùng bàn quét QR trong lúc bill bàn đang mở thì gộp vào bill đó (gọi món nhóm). Nhóm khách sau chỉ có bill mới khi bill cũ đã đóng.
 
-### Còn lại cho đợt 3
+### Đợt 3 (phần 2) – đã code 2026-12-22
 
-- Cảnh báo phiên bàn mở quá N giờ không có order mới (để staff đóng bàn).
-- Staff app: nút Xác nhận order bàn và Mở bàn (hiện mới có ở admin; staff app đổi trạng thái `draft → submitted` qua API có sẵn).
-- Công nợ phòng R1 (Q30) sau khi có `stayId`.
+- **Cảnh báo bàn mở quá lâu**: cron 5 phút (`RestaurantIdleTableService`) tìm bill bàn `open`/`payment_pending` không có hoạt động (order, thanh toán: mốc `updatedAt` của bill) quá `settings.restaurant.tableIdleWarnHours` giờ (trống = 3, `0` = tắt, kẹp 1–48). Gửi thông báo `dining_table.idle` cho bộ phận `restaurant` (ưu tiên cao nếu còn tiền phải thu), một lần cho mỗi mốc hoạt động (`metadata.idleWarnedActivityAt`; có hoạt động mới rồi lại im thì báo lại). Không tự đóng bill. Gửi lỗi thì không đánh dấu, lần quét sau thử lại.
+- **Staff app**: màn **Bàn** (bàn trống/đang phục vụ/chờ xác nhận, tiền còn phải thu, số order chờ xác nhận, hoạt động cuối) với nút **Mở bàn** / **Xác nhận bàn**; trong Hộp việc, order `draft` có khung cảnh báo và nút **Xác nhận order** (`draft → submitted`).
+- API staff: `GET /v1/staff/me/restaurant/tables` (quyền `miniapp:food_order:read`), `POST /v1/staff/me/restaurant/tables/:id/open` (quyền `miniapp:food_order:status:update`).
+- Admin: ô "Cảnh báo bàn mở quá lâu (giờ)" trong settings khách sạn.
+- Staff mobile chưa có màn Bàn; nút nhận việc của mobile đưa order `draft` sang `preparing`, cũng tính là xác nhận bàn.
+
+### Rà soát đồng bộ toàn bộ app (2026-12-22)
+
+Kiểm tra mọi app có phần nhà hàng theo luồng mới (order `draft`, trạng thái chỉ đi tiến, tiền ghi ở bill, option bắt buộc):
+
+| App | Đã sửa |
+|---|---|
+| Backend | Catalog mặc định: `draft` = "Chờ xác nhận" (đổi nhãn cũ "Nháp" nếu khách sạn chưa tự sửa), huỷ được `draft`, SLA `draft` 3 phút. Huỷ bill đã thu tiền bị chặn (`DINING_SESSION_HAS_PAYMENTS`, phải hoàn tiền trước). Đóng bill thì huỷ order `draft` còn lại; huỷ bill thì huỷ mọi order chưa kết thúc. API staff đóng bàn `POST /v1/staff/me/restaurant/dining-sessions/:id/close`. |
+| Admin | Chọn trạng thái order chỉ hiện bước tiến + huỷ, lỗi hiện đúng mã backend. Staff inbox, guest inbox (SLA "Cần xác nhận order bàn"), supervisor hiểu `draft`. Notification rule có thêm `dining_payment.*`, `dining_table.idle`, `food_order.status.submitted/cancelled`. Form món giữ và sửa được cờ **Bắt buộc** của nhóm option (trước đây lưu món là mất cờ này). |
+| Staff web | Trạng thái order chỉ đi tiến; màn Bàn có thêm **Đóng bàn** khi bill đã thu đủ. Sửa 4 lỗi type có sẵn từ trước (import thiếu). |
+| Staff mobile | Nhãn `draft` và các trạng thái nhà hàng; khung cảnh báo + nút **Xác nhận order** cho order `draft`. |
+| Tablet | Nhãn `draft` của order = "Chờ xác nhận" (5 ngôn ngữ). |
+| Mini-app đặt món | Kiểm nhóm option bắt buộc trước khi gửi, đánh dấu "bắt buộc" trên giỏ; báo lỗi rõ cho `OPTION_*`, `DINING_SESSION_CLOSED`, `PROMOTION_UNAVAILABLE`. |
+
+Chưa làm (đề xuất): staff app chưa ghi được tiền vào bill (thu tiền mặt/thẻ tại bàn), hiện chỉ admin làm được; staff mobile chưa có màn Bàn.
+
+### Còn lại
+
+- Công nợ phòng R1 (Q30): **hoãn**, sẽ thiết kế cùng module PMS đầy đủ (lượt lưu trú, check-in/check-out, folio), không vá riêng trong restaurant.
 
 ## Câu hỏi cho anh/chị
 
 | # | Câu hỏi | Trạng thái |
 |---|---|---|
-| Q25 | QR bàn hoạt động thế nào (phiên bàn)? | **Đã chốt 2026-12-18: T2** – khách tự mở phiên, staff xác nhận order đầu. **Đã code 2026-12-22** (đợt 3 phần 1). |
+| Q25 | QR bàn hoạt động thế nào (phiên bàn)? | **Đã chốt 2026-12-18: T2** – khách tự mở phiên, staff xác nhận order đầu. **Đã code 2026-12-22** (đợt 3 phần 1 và 2: QR ký số, staff app, cảnh báo bàn mở lâu). |
 | Q26 | Đặt món giao phòng ngoài tablet có cho tự nhập số phòng? | **Đã chốt:** vẫn cho nhập. Go-live gần như mỗi phòng một tablet; ngoài tablet thì staff đặt hộ bằng máy staff. Kiểm soát chặt khi go-live. |
 | Q27 | Nguồn đối soát khi go-live, ai đăng ký tài khoản provider? | **Đã chốt 2026-12-18: SePay**, theo mục P1 (mỗi khách sạn tự đăng ký). |
 | Q28 | Trả một phần, chuyển thừa, lệch nhỏ? | **Đã chốt:** cho phép, nhưng lưu nguyên nội dung giao dịch và có cảnh báo để tra soát. |
 | Q29 | Phí phục vụ, VAT, hóa đơn điện tử? | **Đã chốt:** có phí phục vụ và VAT, nhập trong settings. Hóa đơn điện tử để sau. |
-| Q30 | "Tính vào phòng" và folio trước khi có PMS? | **Đã chốt 2026-12-18: R1** – công nợ phòng theo `stayId`, lễ tân thu khi trả phòng. Làm ở đợt 3, sau `stayId`. |
+| Q30 | "Tính vào phòng" và folio trước khi có PMS? | **Đã chốt 2026-12-18: R1** – công nợ phòng theo `stayId`, lễ tân thu khi trả phòng. **Hoãn 2026-12-22**: làm cùng module PMS đầy đủ (lượt lưu trú, folio). |
 
 ## Thiết kế chờ chốt (thảo luận 2026-12-18)
 

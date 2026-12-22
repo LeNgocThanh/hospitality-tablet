@@ -26,7 +26,11 @@ export function itemTypeLabel(type: string) {
 
 export function statusLabel(status: string) {
   const labels: Record<string, string> = {
+    draft: 'Chờ xác nhận',
     submitted: 'Mới gửi',
+    accepted: 'Đã nhận',
+    ready: 'Sẵn sàng',
+    served: 'Đã phục vụ',
     acknowledged: 'Đã nhận',
     processing: 'Đang xử lý',
     preparing: 'Đang chuẩn bị',

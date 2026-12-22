@@ -222,6 +222,17 @@ QR bàn: `?hotelId=…&tableCode=…&v=<qrVersion>&sig=<HMAC>`, không chứa AP
 
 API admin: `GET tables/:id/qr-link`, `POST tables/:id/rotate-qr`, `POST tables/:id/open`.
 
+Staff app (màn **Bàn** và Hộp việc):
+- `GET /v1/staff/me/restaurant/tables?hotelSlug=` – bảng bàn: bill đang mở, đã xác nhận chưa, tiền còn phải thu, số order `draft`, hoạt động cuối.
+- `POST /v1/staff/me/restaurant/tables/:id/open` – Mở bàn / Xác nhận bàn.
+- Order `draft` trong Hộp việc có nút **Xác nhận order** (`PATCH /v1/staff/me/food-orders/:id/status` với `submitted`).
+
+Đóng bàn: `POST /v1/staff/me/restaurant/dining-sessions/:id/close` (bill phải đã thu đủ). Đóng bill thì order `draft` còn lại bị huỷ; huỷ bill thì mọi order chưa kết thúc bị huỷ, và bill đã thu tiền không huỷ được (`DINING_SESSION_HAS_PAYMENTS`, hoàn tiền trước).
+
+Option món: nhóm có `required: true` (admin tick **Bắt buộc**) phải được chọn, mini-app kiểm trước khi gửi, backend trả `OPTION_REQUIRED` nếu thiếu.
+
+Cảnh báo bàn mở quá lâu: `hotel.settings.restaurant.tableIdleWarnHours` (trống = 3 giờ, `0` = tắt, 1–48). Cron 5 phút gửi thông báo `dining_table.idle` cho bộ phận nhà hàng khi bill bàn còn mở mà không có order/thanh toán mới quá số giờ này; mỗi mốc hoạt động báo một lần, không tự đóng bill.
+
 ## Báo cáo (C9, đợt 2)
 
 `GET /reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD`:

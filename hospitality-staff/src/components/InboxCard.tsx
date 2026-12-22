@@ -22,7 +22,7 @@ import {
   MAINTENANCE_STATUS_LABEL,
   MAINTENANCE_SEVERITY_LABEL
 } from '../lib/constants';
-import { formatDateTime, formatMoney, slaTone, slaLabel } from '../lib/utils';
+import { formatDateTime, formatMoney, slaTone, slaLabel, availabilityLabel } from '../lib/utils';
 
 // Types & interfaces
 export type StatusCatalogMap = Record<string, StatusCatalogItem>;
@@ -80,8 +80,19 @@ interface InboxCardProps {
   onReleaseLostFound: () => void;
   onAddMaintenanceWorkLog: () => void;
   onTakeWork: () => void;
+  /** Xác nhận order `draft` (bàn chưa mở) để chuyển vào bếp. */
+  onConfirmFoodOrder?: () => void;
   onHandover: (target: 'next_shift' | 'general_pool') => void;
   onToggleExpanded: () => void;
+}
+
+/** Giống backend: order chỉ đi tiến, huỷ được từ mọi trạng thái chưa kết thúc; `draft` là order đầu của bàn chưa mở. */
+function foodOrderStatusOptions(current: string): string[] {
+  const sequence = ['draft', ...ORDER_STATUSES.filter(status => status !== 'cancelled')];
+  if (['completed', 'cancelled'].includes(current)) return [current];
+  const index = sequence.indexOf(current);
+  if (index < 0) return ORDER_STATUSES;
+  return [current, ...sequence.slice(index + 1), 'cancelled'];
 }
 
 export function InboxCard({
@@ -127,13 +138,14 @@ export function InboxCard({
   onReleaseLostFound,
   onAddMaintenanceWorkLog,
   onTakeWork,
+  onConfirmFoodOrder,
   onHandover,
   onToggleExpanded,
 }: InboxCardProps) {
   const miniApp = miniAppForType(item.type, miniApps);
   const statuses =
     item.type === 'food_order'
-      ? ORDER_STATUSES
+      ? foodOrderStatusOptions(item.status)
       : item.type === 'laundry_order'
         ? LAUNDRY_STATUSES
         : item.type === 'transport_request'
@@ -685,6 +697,23 @@ export function InboxCard({
         {/* Right action control panel */}
         {isExpanded && (
         <div className="w-full shrink-0 space-y-4 lg:w-96">
+          {item.type === 'food_order' && item.status === 'draft' && (
+            <div className="space-y-2 rounded-2xl border border-amber-200 bg-amber-50/70 p-4">
+              <p className="text-xs font-bold text-amber-900">
+                Bàn chưa được mở: khách vừa quét QR và gọi món. Kiểm tra khách đang ngồi tại bàn rồi xác nhận để order vào bếp; nếu không đúng thì chọn huỷ.
+              </p>
+              {onConfirmFoodOrder && (
+                <Button
+                  onClick={onConfirmFoodOrder}
+                  loading={updating}
+                  className="w-full cursor-pointer rounded-xl bg-amber-600 text-xs font-extrabold text-white hover:bg-amber-700"
+                >
+                  Xác nhận order
+                </Button>
+              )}
+            </div>
+          )}
+
           {/* Status mapping and update trigger */}
           <div className="rounded-2xl bg-slate-50/50 p-4 border border-slate-100">
             <p className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-2">
@@ -1162,9 +1191,16 @@ function miniAppTone(
   return 'blue';
 }
 
-function servicePlaybook(item: InboxItem) {
+type ServicePlaybook = {
+  summary?: string;
+  completionNoteTemplate?: string;
+  checklist?: Array<{ key?: string; label?: string }>;
+  warnings?: string[];
+};
+
+function servicePlaybook(item: InboxItem): ServicePlaybook | null {
   if (item.type !== 'service_submission') return null;
-  const playbook = item.raw?.service?.metadata?.playbook;
+  const playbook = item.raw?.service?.metadata?.playbook as ServicePlaybook | undefined;
   if (!playbook || typeof playbook !== 'object') return null;
   if (
     !playbook.summary &&

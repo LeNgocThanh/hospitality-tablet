@@ -351,3 +351,62 @@ describe('Gọi món tại bàn (Q25/T2)', () => {
     expect(repos.diningSession.save).toHaveBeenCalledWith(expect.objectContaining({ metadata: expect.objectContaining({ tableConfirmedAt: expect.any(String), tableConfirmedBy: 'staff' }) }));
   });
 });
+
+describe('Bảng bàn và cảnh báo bàn mở lâu', () => {
+  it('bảng bàn gắn bill đang mở, trạng thái xác nhận và số order chờ xác nhận', async () => {
+    const { service, repos } = createService();
+    repos.table.find = jest.fn().mockResolvedValue([
+      { id: 't1', tableCode: 'T01', label: 'Bàn 1', status: 'active' },
+      { id: 't2', tableCode: 'T02', label: 'Bàn 2', status: 'active' },
+    ]);
+    repos.diningSession.find = jest.fn().mockResolvedValue([
+      { id: 'ds1', tableCode: 'T01', sessionCode: 'B1', status: 'open', total: '300000', paidTotal: '100000', currency: 'VND', metadata: {}, updatedAt: new Date() },
+    ]);
+    repos.order.find = jest.fn().mockResolvedValue([
+      { id: 'o1', diningSessionId: 'ds1', status: 'draft' },
+      { id: 'o2', diningSessionId: 'ds1', status: 'draft' },
+    ]);
+    const board = await service.listTableBoard('h');
+    expect(board[0].session).toEqual(expect.objectContaining({ id: 'ds1', confirmed: false, draftOrders: 2, balance: expect.objectContaining({ remaining: 200000 }) }));
+    expect(board[1].session).toBeNull();
+  });
+
+  it('đánh dấu đã cảnh báo giữ nguyên updatedAt; bill đã cảnh báo cho cùng mốc hoạt động thì bị bỏ qua', async () => {
+    const { service, repos } = createService();
+    const activity = new Date('2026-12-22T08:00:00Z');
+    const warned = { id: 'ds1', hotelId: 'h', tableCode: 'T01', updatedAt: activity, metadata: { idleWarnedActivityAt: activity.toISOString() } };
+    const fresh = { id: 'ds2', hotelId: 'h', tableCode: 'T02', updatedAt: activity, metadata: {} };
+    const qb: any = {
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      take: jest.fn().mockReturnThis(),
+      getMany: jest.fn().mockResolvedValue([warned, fresh]),
+    };
+    (repos.diningSession as any).createQueryBuilder = jest.fn(() => qb);
+    const idle = await service.listIdleTableSessions(new Date('2026-12-22T11:00:00Z'));
+    expect(idle.map(session => session.id)).toEqual(['ds2']);
+
+    await service.markTableSessionIdleWarned(fresh as any);
+    expect(repos.diningSession.update).toHaveBeenCalledWith(
+      { id: 'ds2', hotelId: 'h' },
+      expect.objectContaining({ updatedAt: activity, metadata: expect.objectContaining({ idleWarnedActivityAt: activity.toISOString() }) }),
+    );
+  });
+});
+
+describe('Đóng / huỷ bill', () => {
+  it('không huỷ được bill đã thu tiền', async () => {
+    const { service } = createService({ session: { id: 'ds1', hotelId: 'h', status: 'open', paymentStatus: 'partially_paid', paidTotal: '100000' } });
+    await expect(service.updateDiningSessionStatus('h', 'ds1', 'cancelled')).rejects.toThrow('DINING_SESSION_HAS_PAYMENTS');
+  });
+
+  it('đóng bill đã trả đủ thì huỷ order chờ xác nhận còn lại', async () => {
+    const { service, repos } = createService({ session: { id: 'ds1', hotelId: 'h', status: 'paid', paymentStatus: 'paid', paidTotal: '200000', metadata: {} } });
+    repos.order.find = jest.fn().mockResolvedValue([{ id: 'o-draft', status: 'draft' }]);
+    const spy = jest.spyOn(service, 'updateOrderStatus').mockResolvedValue({} as any);
+    await service.updateDiningSessionStatus('h', 'ds1', 'completed', 'staff');
+    expect(spy).toHaveBeenCalledWith('h', 'o-draft', 'cancelled', expect.any(String), 'staff');
+    expect(repos.diningSession.save).toHaveBeenCalledWith(expect.objectContaining({ status: 'completed' }));
+  });
+});

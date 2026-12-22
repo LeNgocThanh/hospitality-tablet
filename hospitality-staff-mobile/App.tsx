@@ -911,6 +911,21 @@ function InboxCard({
     }
   }
 
+  /** Order `draft` (bàn chưa mở): staff xác nhận khách đang ngồi bàn thì order vào bếp. */
+  async function confirmFoodOrder() {
+    setUpdating(true);
+    try {
+      await staffApi.updateStatus(item, { hotelSlug, status: 'submitted', note: 'Xác nhận order tại bàn từ mobile app' });
+      await onRefresh();
+    } catch (error) {
+      Alert.alert('Không xác nhận được order', api.errorMessage(error));
+    } finally {
+      setUpdating(false);
+    }
+  }
+
+  const awaitingTableConfirmation = item.type === 'food_order' && item.status === 'draft';
+
   return (
     <View className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm">
       <View className="flex-row items-start justify-between gap-3">
@@ -951,7 +966,18 @@ function InboxCard({
         <Text className="text-sm font-black text-violet-700">Mở màn chi tiết</Text>
       </TouchableOpacity>
 
-      {!mine && item.statusGroup !== 'ended' ? (
+      {awaitingTableConfirmation ? (
+        <View className="mt-4 rounded-2xl border border-amber-200 bg-amber-50 p-3">
+          <Text className="text-sm font-bold leading-5 text-amber-900">
+            Bàn chưa được mở: khách vừa quét QR và gọi món. Kiểm tra khách đang ngồi tại bàn rồi xác nhận; nếu không đúng thì mở chi tiết và chọn huỷ.
+          </Text>
+          <TouchableOpacity disabled={updating} className="mt-3 items-center rounded-2xl bg-amber-600 px-4 py-3" onPress={confirmFoodOrder}>
+            <Text className="font-black text-white">{updating ? 'Đang xác nhận...' : 'Xác nhận order'}</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
+      {!mine && item.statusGroup !== 'ended' && !awaitingTableConfirmation ? (
         <TouchableOpacity disabled={updating} className="mt-4 items-center rounded-2xl bg-slate-950 px-4 py-3" onPress={takeWork}>
           <Text className="font-black text-white">{updating ? 'Đang nhận...' : 'Nhận việc'}</Text>
         </TouchableOpacity>
@@ -1179,7 +1205,8 @@ function MediaGrid({ items, title }: { items: Array<Record<string, any>>; title:
 function nextStatusOptions(item: InboxItem) {
   const maps: Record<string, string[]> = {
     service_submission: ['submitted', 'processing', 'completed', 'cancelled'],
-    food_order: ['submitted', 'preparing', 'ready', 'served', 'completed', 'cancelled'],
+    // `draft`: order đầu của bàn chưa mở (T2), chỉ hiện khi order đang ở trạng thái này.
+    food_order: [...(item.status === 'draft' ? ['draft'] : []), 'submitted', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'],
     laundry_order: ['submitted', 'processing', 'ready', 'delivered', 'completed', 'cancelled'],
     transport_request: [
       'submitted',

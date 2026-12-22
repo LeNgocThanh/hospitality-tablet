@@ -342,6 +342,52 @@ export class NotificationsService {
     })));
   }
 
+  /** Cảnh báo bàn mở quá lâu không có order/thanh toán mới. Chỉ nhắc, không tự đóng bill. */
+  async notifyDiningTableIdle(input: { session: { id: string; hotelId: string; sessionCode?: string; tableCode?: string; total?: string | number; paidTotal?: string | number; currency?: string; updatedAt?: Date | string }; idleHours: number; remaining?: number }) {
+    const session = input.session;
+    if (!session?.hotelId || !session.id) return [];
+    const eventType = 'dining_table.idle';
+    const context = {
+      eventType,
+      sourceType: 'dining_session',
+      sourceId: session.id,
+      status: 'idle',
+      departmentKeys: ['restaurant'],
+    };
+    const rules = await this.matchingRules(session.hotelId, context);
+    const currency = session.currency ?? 'VND';
+    const remaining = Number(input.remaining ?? 0);
+    const title = `Bàn ${session.tableCode ?? '?'} mở quá ${input.idleHours} giờ không có hoạt động`;
+    const body = [
+      session.sessionCode ? `Bill ${session.sessionCode}` : null,
+      remaining > 0
+        ? `Còn phải thu ${remaining.toLocaleString('vi-VN')} ${currency}`
+        : 'Đã thu đủ: kiểm tra và đóng bàn',
+    ].filter(Boolean).join(' · ');
+    const deliveries = rules.length
+      ? rules.flatMap(rule => this.uniqueTargets(this.ruleTargets(rule, ['restaurant'])).map(target => ({ rule, target })))
+      : [{ rule: null, target: { departmentKey: 'restaurant' } }];
+    return Promise.all(deliveries.map(({ rule, target }) => this.create({
+      hotelId: session.hotelId,
+      ...target,
+      eventType,
+      title: this.renderTemplate(rule?.template?.title, title, context),
+      body: this.renderTemplate(rule?.template?.body, body, context),
+      priority: remaining > 0 ? 'high' : 'normal',
+      sourceType: 'dining_session',
+      sourceId: session.id,
+      actionUrl: '/restaurant',
+      payload: {
+        diningSessionId: session.id,
+        sessionCode: session.sessionCode,
+        tableCode: session.tableCode,
+        idleHours: input.idleHours,
+        lastActivityAt: session.updatedAt,
+        remaining,
+      },
+    })));
+  }
+
   async notifyMaintenanceTicketEvent(input: NotifyMaintenanceInput) {
     const hotelId = input.ticket?.hotelId;
     if (!hotelId || !input.ticket?.id) return [];

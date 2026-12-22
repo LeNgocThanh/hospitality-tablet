@@ -270,7 +270,10 @@ export class HotelService {
       if (!item.domain || !item.value) continue;
       const exists = await this.statusCatalogRepo.findOne({ where: { domain: item.domain, value: item.value } });
       if (!exists) await this.statusCatalogRepo.save(this.statusCatalogRepo.create(item));
-      else if (item.domain === 'maintenance_ticket') {
+      else if (item.domain === 'food_order' && item.value === 'draft' && (exists.label as any)?.vi === 'Nháp') {
+        // Nhãn cũ "Nháp" đổi theo nghĩa mới (T2), giữ nguyên nếu khách sạn đã tự đổi nhãn.
+        await this.statusCatalogRepo.update(exists.id, { label: item.label });
+      } else if (item.domain === 'maintenance_ticket') {
         await this.statusCatalogRepo.update(exists.id, {
           label: item.label ?? exists.label,
           group: item.group ?? exists.group,
@@ -321,6 +324,11 @@ export class HotelService {
         ? foodOrderApp.triggerKeywords
         : ['đặt món', 'gọi món', 'đặt đồ ăn', 'order food', 'food order'];
       foodOrderApp.routingPriority = foodOrderApp.routingPriority ?? 1;
+      // T2: order `draft` (bàn chưa mở) huỷ được và có SLA xác nhận như order mới.
+      const cancelable = Array.isArray(foodOrderApp.cancelableStatuses) ? foodOrderApp.cancelableStatuses : ['submitted'];
+      foodOrderApp.cancelableStatuses = cancelable.includes('draft') ? cancelable : ['draft', ...cancelable];
+      const foodSla = (foodOrderApp.sla ?? {}) as Record<string, any>;
+      if (!foodSla.draft) foodOrderApp.sla = { ...foodSla, draft: { responseDueMin: Number(foodSla.submitted?.responseDueMin ?? 3) } };
       await this.miniAppCatalogRepo.save(foodOrderApp);
     }
     const laundryApp = await this.miniAppCatalogRepo.findOne({ where: { appKey: 'laundry' } });
@@ -1669,7 +1677,8 @@ export class HotelService {
       { domain: 'service_submission', value: 'completed', label: { vi: 'Hoàn tất', en: 'Completed' }, group: 'ended', terminal: true, priority: 90 },
       { domain: 'service_submission', value: 'cancelled', label: { vi: 'Đã hủy', en: 'Cancelled' }, group: 'ended', terminal: true, priority: 95 },
       { domain: 'service_submission', value: 'failed', label: { vi: 'Lỗi', en: 'Failed' }, group: 'error', terminal: false, priority: 99 },
-      { domain: 'food_order', value: 'draft', label: { vi: 'Nháp', en: 'Draft' }, group: 'active', terminal: false, priority: 0 },
+      // `draft` của food_order = order đầu của bàn chưa mở, chờ staff xác nhận (T2).
+      { domain: 'food_order', value: 'draft', label: { vi: 'Chờ xác nhận', en: 'Awaiting confirmation' }, group: 'active', terminal: false, priority: 0 },
       { domain: 'food_order', value: 'submitted', label: { vi: 'Mới gửi', en: 'Submitted' }, group: 'active', terminal: false, priority: 10 },
       { domain: 'food_order', value: 'accepted', label: { vi: 'Đã nhận', en: 'Accepted' }, group: 'active', terminal: false, priority: 20 },
       { domain: 'food_order', value: 'preparing', label: { vi: 'Đang chuẩn bị', en: 'Preparing' }, group: 'active', terminal: false, priority: 30 },
@@ -1753,9 +1762,10 @@ export class HotelService {
         assignmentMode: 'pool',
         defaultAssigneePolicy: { mode: 'department_pool', departmentKeys: ['restaurant'] },
         terminalStatuses: ['completed', 'cancelled'],
-        cancelableStatuses: ['submitted'],
+        cancelableStatuses: ['draft', 'submitted'],
         paymentStatuses: ['unpaid', 'partially_paid', 'paid', 'refunded', 'voided'],
         sla: {
+          draft: { responseDueMin: 3 },
           submitted: { responseDueMin: 3 },
           accepted: { nextStepDueMin: 5 },
           preparing: { nextStepDueMin: 20 },

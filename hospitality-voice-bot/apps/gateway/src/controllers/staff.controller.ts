@@ -723,6 +723,49 @@ export class StaffController {
     return { success: true, order };
   }
 
+  @Get('me/restaurant/tables')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermissions('miniapp:food_order:read')
+  @ApiOperation({ summary: 'Logged-in staff table board: bàn, bill đang mở, order chờ xác nhận' })
+  async listMyRestaurantTables(@Query('hotelSlug') hotelSlug: string | undefined, @Request() req: any) {
+    const hotelId = this.resolveUserHotel(req.user, hotelSlug);
+    return { hotelId, tables: await this.restaurant.listTableBoard(hotelId) };
+  }
+
+  @Post('me/restaurant/tables/:id/open')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermissions('miniapp:food_order:status:update')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Logged-in staff mở bàn: tạo/xác nhận bill bàn để order của khách vào thẳng bếp' })
+  async openMyRestaurantTable(
+    @Param('id') id: string,
+    @Body() body: { hotelSlug?: string },
+    @Request() req: any,
+  ) {
+    const hotelId = this.resolveUserHotel(req.user, body?.hotelSlug);
+    const hotel = await this.hotels.findBySlug(hotelId).catch(() => null);
+    const session = await this.restaurant.openTableSession(hotelId, id, {
+      actor: buildAuditActorLabel(req.user),
+      billing: hotel?.settings?.restaurant?.billing ?? null,
+    });
+    return { success: true, session };
+  }
+
+  @Post('me/restaurant/dining-sessions/:id/close')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermissions('miniapp:food_order:status:update')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Logged-in staff đóng bàn: hoàn tất bill đã thu đủ (order chờ xác nhận còn lại bị huỷ)' })
+  async closeMyDiningSession(
+    @Param('id') id: string,
+    @Body() body: { hotelSlug?: string; note?: string },
+    @Request() req: any,
+  ) {
+    const hotelId = this.resolveUserHotel(req.user, body?.hotelSlug);
+    const session = await this.restaurant.updateDiningSessionStatus(hotelId, id, 'completed', buildAuditActorLabel(req.user), body?.note);
+    return { success: true, session };
+  }
+
   @Patch('me/food-orders/:id/payment-status')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermissions('miniapp:food_order:payment:update')

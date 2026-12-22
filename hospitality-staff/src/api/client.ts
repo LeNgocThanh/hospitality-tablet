@@ -331,6 +331,28 @@ export const hotelApi = {
   list: () => api.get<Hotel[]>('/v1/admin/hotels'),
 };
 
+export interface RestaurantTableBoardRow {
+  id: string;
+  tableCode: string;
+  label?: string;
+  area?: string;
+  seats?: number;
+  session: null | {
+    id: string;
+    sessionCode: string;
+    status: string;
+    paymentStatus: string;
+    confirmed: boolean;
+    openedAt: string;
+    lastActivityAt: string;
+    total: string;
+    currency: string;
+    balance: { remaining: number; overpaid: number };
+    draftOrders: number;
+    idleWarnedAt?: string | null;
+  };
+}
+
 export const staffApi = {
   inbox: (params?: { hotelSlug?: string; department?: string; statusGroup?: string; limit?: number }) =>
     api.get<InboxResponse>('/v1/staff/me/inbox', { params }),
@@ -381,6 +403,12 @@ export const staffApi = {
     api.post(`/v1/staff/me/conversations/${sessionId}/messages`, data),
   updateFoodOrderStatus: (id: string, data: { hotelSlug?: string; status: string; note?: string }) =>
     api.patch(`/v1/staff/me/food-orders/${id}/status`, data),
+  restaurantTables: (params: { hotelSlug?: string }) =>
+    api.get<{ hotelId: string; tables: RestaurantTableBoardRow[] }>('/v1/staff/me/restaurant/tables', { params }),
+  openRestaurantTable: (id: string, data: { hotelSlug?: string }) =>
+    api.post(`/v1/staff/me/restaurant/tables/${id}/open`, data),
+  closeDiningSession: (id: string, data: { hotelSlug?: string; note?: string }) =>
+    api.post(`/v1/staff/me/restaurant/dining-sessions/${id}/close`, data),
   updateLaundryOrderStatus: (id: string, data: { hotelSlug?: string; status: string; note?: string }) =>
     api.patch(`/v1/staff/me/laundry-orders/${id}/status`, data),
   updateTransportRequestStatus: (id: string, data: { hotelSlug?: string; status: string; note?: string }) =>

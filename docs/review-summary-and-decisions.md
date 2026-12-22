@@ -193,7 +193,7 @@ Việc cần làm theo quyết định này:
 
 ### 0.8c Thanh toán và order của khách (trước khi bật VietQR hoặc QR bàn)
 
-**Tiến độ:** đã code trên nhánh `fix/restaurant-vietqr-batch1` (chưa merge). QR bàn không chứa key và phiên bàn T2 code ngày 2026-12-22. Chi tiết ở mục "Tiến độ" của [plan restaurant](restaurant-vietqr-review-plan.md).
+**Tiến độ:** đã code trên nhánh `fix/restaurant-vietqr-batch1` (chưa merge). QR bàn không chứa key, phiên bàn T2, màn Bàn trên staff app và cảnh báo bàn mở lâu code ngày 2026-12-22. Đã rà soát đồng bộ admin, staff web/mobile, tablet, mini-app theo luồng mới. Công nợ phòng R1 hoãn, làm cùng module PMS đầy đủ. Chi tiết ở mục "Tiến độ" của [plan restaurant](restaurant-vietqr-review-plan.md).
 
 - Webhook VietQR bắt buộc secret qua header (hoặc xác thực gốc của SePay/Casso), so sánh constant-time, không trả bill trong response (Restaurant A1, A4, A6).
 - Nhận đúng payload Casso/SePay (bỏ whitelist DTO ở route webhook), lọc giao dịch tiền ra (A3, A8).
@@ -204,7 +204,7 @@ Việc cần làm theo quyết định này:
 - Validate `items`, từ chối order rỗng, chỉ nhận món thuộc menu đang mở (C1–C3).
 - Chung cho mọi mini-app có thanh toán: laundry dùng cùng webhook nên cũng được vá theo.
 
-**Đợt 2 (2026-12-18, cùng nhánh, chưa commit):** tra soát tiền vào theo Q28 (ghi đúng số nhận, thiếu/thừa/lệch nhỏ/không khớp, danh sách cần tra soát, thông báo), phí phục vụ và VAT theo Q29, tiền chỉ ghi ở bill kèm hoàn tiền có lý do, chuyển trạng thái order có kiểm soát, promotion nguyên tử, `createOrder` trong transaction, báo cáo từ dòng thanh toán theo ngày khách sạn, payload VietQR tự sinh và app khách tự vẽ QR, kiểm option. Còn lại: phiên bàn T2 và công nợ phòng R1 (đợt 3).
+**Đợt 2 (2026-12-18, cùng nhánh, đã commit):** tra soát tiền vào theo Q28 (ghi đúng số nhận, thiếu/thừa/lệch nhỏ/không khớp, danh sách cần tra soát, thông báo), phí phục vụ và VAT theo Q29, tiền chỉ ghi ở bill kèm hoàn tiền có lý do, chuyển trạng thái order có kiểm soát, promotion nguyên tử, `createOrder` trong transaction, báo cáo từ dòng thanh toán theo ngày khách sạn, payload VietQR tự sinh và app khách tự vẽ QR, kiểm option. Đợt 3 (2026-12-22): phiên bàn T2, staff app Mở bàn/Xác nhận order, cảnh báo bàn mở lâu. Còn lại: công nợ phòng R1, hoãn tới module PMS.
 
 ### 0.9 Lưới an toàn trước khi sửa tiếp
 

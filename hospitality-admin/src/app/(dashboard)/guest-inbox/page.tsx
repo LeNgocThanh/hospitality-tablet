@@ -122,7 +122,11 @@ function foodOrderSla(order: FoodOrder, catalog?: MiniAppCatalog | null): FoodOr
   let dueMin = 0;
   let label = '';
 
-  if (order.status === 'submitted') {
+  if (order.status === 'draft') {
+    // Order đầu của bàn chưa mở (T2): dùng SLA `draft`, không có thì dùng SLA nhận order.
+    dueMin = Number(rule.responseDueMin ?? catalog?.sla?.submitted?.responseDueMin ?? 0);
+    label = 'Cần xác nhận order bàn';
+  } else if (order.status === 'submitted') {
     dueMin = Number(rule.responseDueMin ?? 0);
     label = 'Cần nhận order';
   } else if (['accepted', 'preparing', 'ready'].includes(order.status)) {

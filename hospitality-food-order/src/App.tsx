@@ -186,6 +186,11 @@ const UI_TEXT = {
     tableNotOpenToast: 'Bàn chưa được mở. Vui lòng gọi nhân viên để mở bàn trước khi gọi món.',
     tableQrInvalidToast: 'Mã QR bàn đã hết hiệu lực. Vui lòng quét lại mã trên bàn hoặc gọi nhân viên.',
     awaitingConfirmationHint: 'Nhân viên sẽ đến xác nhận order đầu tiên, sau đó món được chuyển vào bếp.',
+    optionRequiredToast: 'Vui lòng chọn',
+    optionInvalidToast: 'Lựa chọn của món không còn hợp lệ. Vui lòng tải lại menu và chọn lại.',
+    billClosedToast: 'Bill trước đã đóng. Vui lòng gửi lại order để mở bill mới.',
+    promotionUnavailableToast: 'Khuyến mãi vừa hết lượt hoặc hết hạn. Vui lòng gửi lại order.',
+    requiredMark: 'bắt buộc',
   },
   en: {
     title: 'Table ordering',
@@ -282,6 +287,11 @@ const UI_TEXT = {
     tableNotOpenToast: 'This table is not open yet. Please ask our staff to open it before ordering.',
     tableQrInvalidToast: 'This table QR code is no longer valid. Please scan the code on the table again or ask our staff.',
     awaitingConfirmationHint: 'Our staff will confirm your first order, then it goes to the kitchen.',
+    optionRequiredToast: 'Please choose',
+    optionInvalidToast: 'An item option is no longer valid. Please reload the menu and choose again.',
+    billClosedToast: 'Your previous bill was closed. Please send the order again to open a new bill.',
+    promotionUnavailableToast: 'The promotion has just run out or expired. Please send the order again.',
+    requiredMark: 'required',
   },
 } as const;
 
@@ -595,6 +605,16 @@ function modifierGroups(item: FoodItem): ModifierGroup[] {
     : [];
   const groups = Array.isArray(options.groups) ? options.groups : [];
   return [...sizes, ...toppings, ...groups].filter(group => group?.key);
+}
+
+/** Nhóm option bắt buộc chưa chọn của một dòng giỏ (backend trả `OPTION_REQUIRED` nếu gửi thiếu). */
+function missingRequiredGroup(item: FoodItem, selected: Record<string, any>) {
+  return modifierGroups(item).find(group => {
+    if (!group.required) return false;
+    const raw = selected[group.key];
+    const values = Array.isArray(raw) ? raw : raw !== undefined && raw !== null && raw !== '' ? [raw] : [];
+    return values.length === 0;
+  });
 }
 
 function defaultOptionsForItem(item: FoodItem) {
@@ -1071,6 +1091,12 @@ export default function App() {
     if (!tableCode.trim() && fulfillmentType === 'room' && !roomNumber.trim()) {
       return setToast({ type: 'error', message: text.roomRequiredToast });
     }
+    for (const line of cart) {
+      const group = missingRequiredGroup(line.item, line.options);
+      if (group) {
+        return setToast({ type: 'error', message: `${text.optionRequiredToast} ${pickText(group.label, lang) || group.key}: ${pickText(line.item.name, lang)}` });
+      }
+    }
     setSubmitting(true);
     try {
       const res = await restaurantApi.createOrder({
@@ -1115,7 +1141,11 @@ export default function App() {
         : code === 'TABLE_NOT_FOUND' ? text.tableNotFoundToast
           : code === 'TABLE_NOT_OPEN' ? text.tableNotOpenToast
             : code === 'TABLE_QR_EXPIRED' || code === 'TABLE_QR_INVALID' ? text.tableQrInvalidToast
-              : text.submitError;
+              : code === 'OPTION_REQUIRED' ? `${text.optionRequiredToast} ${error?.response?.data?.group ?? ''}`.trim()
+                : code === 'OPTION_SINGLE_ONLY' || code === 'OPTION_INVALID' || code === 'INVALID_OPTION_PRICE' ? text.optionInvalidToast
+                  : code === 'DINING_SESSION_CLOSED' ? text.billClosedToast
+                    : code === 'PROMOTION_UNAVAILABLE' ? text.promotionUnavailableToast
+                      : text.submitError;
       postMiniAppEvent('miniapp.error', {
         code: 'FOOD_ORDER_CREATE_FAILED',
         message,
@@ -1415,7 +1445,10 @@ export default function App() {
                     <div className="mt-3 space-y-2 rounded-xl bg-slate-50 p-3">
                       {modifierGroups(line.item).map(group => (
                         <div key={group.key} className="space-y-1.5">
-                          <p className="text-xs font-semibold text-slate-600">{pickText(group.label, lang) || group.key}</p>
+                          <p className="text-xs font-semibold text-slate-600">
+                            {pickText(group.label, lang) || group.key}
+                            {group.required && <span className="ml-1 text-rose-600">* {text.requiredMark}</span>}
+                          </p>
                           <div className="flex flex-wrap gap-1.5">
                             {(group.options ?? []).map(option => {
                               const raw = line.options[group.key];

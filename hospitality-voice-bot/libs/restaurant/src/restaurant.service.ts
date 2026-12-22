@@ -684,6 +684,86 @@ export class RestaurantService {
     await this.addDiningEvent(hotelId, diningSessionId, 'table.confirmed', {}, actor, manager);
   }
 
+  /**
+   * Bảng bàn cho staff: mỗi bàn đang hoạt động kèm bill đang mở (nếu có), số order chờ xác nhận
+   * và thời điểm hoạt động cuối (đổi khi có order/thanh toán mới).
+   */
+  async listTableBoard(hotelId: string) {
+    const tables = await this.tableRepo.find({ where: { hotelId, status: 'active' }, order: { area: 'ASC', tableCode: 'ASC' } });
+    const sessions = tables.length
+      ? await this.diningSessionRepo.find({
+          where: { hotelId, tableCode: In(tables.map(table => table.tableCode)), status: In(['open', 'payment_pending']) },
+          order: { updatedAt: 'DESC' },
+        })
+      : [];
+    const sessionByTable = new Map<string, DiningSession>();
+    for (const session of sessions) {
+      if (session.tableCode && !sessionByTable.has(session.tableCode)) sessionByTable.set(session.tableCode, session);
+    }
+    const draftCounts = new Map<string, number>();
+    const sessionIds = Array.from(sessionByTable.values()).map(session => session.id);
+    if (sessionIds.length) {
+      const drafts = await this.orderRepo.find({ where: { hotelId, diningSessionId: In(sessionIds), status: 'draft' } });
+      for (const order of drafts) {
+        if (order.diningSessionId) draftCounts.set(order.diningSessionId, (draftCounts.get(order.diningSessionId) ?? 0) + 1);
+      }
+    }
+    return tables.map(table => {
+      const session = sessionByTable.get(table.tableCode);
+      return {
+        id: table.id,
+        tableCode: table.tableCode,
+        label: table.label,
+        area: table.area,
+        seats: table.seats,
+        session: session
+          ? {
+              id: session.id,
+              sessionCode: session.sessionCode,
+              status: session.status,
+              paymentStatus: session.paymentStatus,
+              confirmed: Boolean(session.metadata?.tableConfirmedAt),
+              openedAt: session.createdAt,
+              lastActivityAt: session.updatedAt,
+              total: session.total,
+              currency: session.currency,
+              balance: this.sessionBalance(session),
+              draftOrders: draftCounts.get(session.id) ?? 0,
+              idleWarnedAt: session.metadata?.idleWarnedAt ?? null,
+            }
+          : null,
+      };
+    });
+  }
+
+  /**
+   * Bill bàn đang mở mà không có hoạt động (order/thanh toán) từ trước `before` và chưa được cảnh báo
+   * cho lần hoạt động cuối này. Dùng cho cron cảnh báo bàn mở quá lâu; không tự đóng bill.
+   */
+  listIdleTableSessions(before: Date, limit = 200) {
+    return this.diningSessionRepo
+      .createQueryBuilder('session')
+      .where('session.status IN (:...statuses)', { statuses: ['open', 'payment_pending'] })
+      .andWhere('session.tableCode IS NOT NULL')
+      .andWhere('session.updatedAt < :before', { before })
+      .orderBy('session.updatedAt', 'ASC')
+      .take(limit)
+      .getMany()
+      .then(sessions => sessions.filter(session => session.metadata?.idleWarnedActivityAt !== new Date(session.updatedAt).toISOString()));
+  }
+
+  /** Đánh dấu đã cảnh báo, giữ nguyên `updatedAt` để mốc "hoạt động cuối" không bị đổi bởi chính cảnh báo. */
+  async markTableSessionIdleWarned(session: DiningSession) {
+    const activityAt = new Date(session.updatedAt);
+    await this.diningSessionRepo.update(
+      { id: session.id, hotelId: session.hotelId },
+      {
+        metadata: { ...(session.metadata ?? {}), idleWarnedAt: new Date().toISOString(), idleWarnedActivityAt: activityAt.toISOString() } as any,
+        updatedAt: activityAt,
+      },
+    );
+  }
+
   private async findOrCreateDiningSession(hotelId: string, data: Partial<FoodOrder>, options: CreateOrderOptions, manager: EntityManager) {
     const sessionRepo = manager.getRepository(DiningSession);
     const lockOpen = async (id: string) => {
@@ -1538,7 +1618,21 @@ export class RestaurantService {
     const session = await this.diningSessionRepo.findOne({ where: { id, hotelId } });
     if (!session) throw new NotFoundException('DINING_SESSION_NOT_FOUND');
     if (status === 'completed' && session.paymentStatus !== 'paid') throw new BadRequestException('DINING_SESSION_PAYMENT_REQUIRED');
+    // Huỷ bill đã thu tiền thì khoản thu mất dấu: phải hoàn tiền (refund) trước.
+    if (status === 'cancelled' && Number(session.paidTotal ?? 0) > 0) throw new BadRequestException('DINING_SESSION_HAS_PAYMENTS');
+    if (['completed', 'cancelled'].includes(status) && !['completed', 'cancelled'].includes(session.status)) {
+      // Đóng bill: order chờ xác nhận (draft) không còn ý nghĩa; huỷ bill thì huỷ luôn order chưa kết thúc.
+      const closingStatuses: FoodOrderStatus[] = status === 'cancelled'
+        ? ['draft', 'submitted', 'accepted', 'preparing', 'ready', 'served']
+        : ['draft'];
+      const openOrders = await this.orderRepo.find({ where: { hotelId, diningSessionId: id, status: In(closingStatuses) } });
+      for (const order of openOrders) {
+        await this.updateOrderStatus(hotelId, order.id, 'cancelled', status === 'cancelled' ? 'Huỷ theo bill' : 'Tự huỷ khi đóng bill (order chưa được xác nhận)', actor);
+      }
+    }
     const fromStatus = session.status;
+    const fresh = await this.diningSessionRepo.findOne({ where: { id, hotelId } });
+    if (fresh) Object.assign(session, fresh);
     session.status = status;
     const saved = await this.diningSessionRepo.save(session);
     await this.addDiningEvent(hotelId, id, 'session.status_changed', { fromStatus, toStatus: status, note }, actor);

@@ -45,6 +45,8 @@ type ModifierGroupForm = {
   labelVi: string;
   labelEn: string;
   type: 'single' | 'multi';
+  /** Khách bắt buộc chọn (backend trả `OPTION_REQUIRED` nếu thiếu và không có giá trị mặc định). */
+  required: boolean;
   options: ModifierOptionForm[];
 };
 type OrderItemRow = NonNullable<FoodOrder['items']>[number];
@@ -70,6 +72,13 @@ type ItemForm = {
 
 const ORDER_STATUSES: FoodOrderStatus[] = ['submitted', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'];
 const FINAL_ORDER_STATUSES: FoodOrderStatus[] = ['completed', 'cancelled'];
+/** Giống `canTransitionOrderStatus` ở backend: chỉ đi tiến, huỷ được từ mọi trạng thái chưa kết thúc. */
+const ORDER_STATUS_SEQUENCE: FoodOrderStatus[] = ['draft', 'submitted', 'accepted', 'preparing', 'ready', 'served', 'completed'];
+function orderStatusOptions(current: FoodOrderStatus): FoodOrderStatus[] {
+  if (FINAL_ORDER_STATUSES.includes(current)) return [current];
+  const index = ORDER_STATUS_SEQUENCE.indexOf(current);
+  return [current, ...ORDER_STATUS_SEQUENCE.slice(index + 1), 'cancelled'];
+}
 const TRANSACTION_STATUS_LABEL: Record<string, string> = {
   pending: 'Chờ tiền về',
   matched: 'Đủ tiền',
@@ -138,7 +147,7 @@ const DINING_SESSION_LABEL: Record<DiningSessionStatus, string> = {
 
 const emptyCategoryForm = { key: '', nameVi: '', nameEn: '', priority: 0, enabled: true };
 const emptyModifierOption = (): ModifierOptionForm => ({ value: '', labelVi: '', labelEn: '', priceDelta: '', default: false });
-const emptyModifierGroup = (): ModifierGroupForm => ({ key: '', labelVi: '', labelEn: '', type: 'single', options: [] });
+const emptyModifierGroup = (): ModifierGroupForm => ({ key: '', labelVi: '', labelEn: '', type: 'single', required: false, options: [] });
 const emptyItemForm: ItemForm = { sku: '', type: 'item', nameVi: '', nameEn: '', categoryId: '', price: '', media: [], tags: '', station: '', sizes: [], toppings: [], optionGroups: [], optionsJson: '', comboItems: [], recommendItemIds: [], enabled: true, available: true };
 const emptyMenuForm = { key: '', nameVi: '', nameEn: '', serviceWindow: '', days: [] as string[], windowFrom: '', windowTo: '', isDefault: false, enabled: true };
 const emptyTableForm = { tableCode: '', label: '', area: '', seats: '', status: 'active' };
@@ -248,6 +257,7 @@ function optionsToItemForm(options: Record<string, any> | undefined) {
         labelVi: pickText(group?.label, 'vi'),
         labelEn: pickText(group?.label, 'en'),
         type: (group?.type === 'multi' ? 'multi' : 'single') as ModifierGroupForm['type'],
+        required: !!group?.required,
         options: Array.isArray(group?.options) ? group.options.map(optionToForm) : [],
       }))
       : [],
@@ -275,6 +285,7 @@ function formOptionsToPayload(form: ItemForm) {
       key: group.key.trim() || group.labelEn.trim().toLowerCase().replace(/\s+/g, '_') || group.labelVi.trim().toLowerCase().replace(/\s+/g, '_'),
       label: { vi: group.labelVi.trim(), en: group.labelEn.trim() },
       type: group.type,
+      ...(group.required ? { required: true } : {}),
       options: build(group.options),
     }))
     .filter(group => group.key && group.options.length);
@@ -1213,8 +1224,8 @@ export default function RestaurantPage() {
       await restaurantApi.updateOrderStatus(hotelSlug, order.id, status, note.trim() || undefined);
       await loadRestaurantData();
       setToast({ msg: 'Đã cập nhật trạng thái order', type: 'success' });
-    } catch {
-      setToast({ msg: 'Lỗi cập nhật order', type: 'error' });
+    } catch (error: any) {
+      setToast({ msg: error.response?.data?.message ?? 'Lỗi cập nhật order', type: 'error' });
     }
   }
 
@@ -1635,7 +1646,7 @@ export default function RestaurantPage() {
                   <div className="space-y-3">
                     {itemForm.optionGroups.map((group, groupIndex) => (
                       <div key={groupIndex} className="space-y-3 rounded-xl border border-gray-200 bg-gray-50 p-3">
-                        <div className="grid grid-cols-1 gap-2 md:grid-cols-[140px_1fr_1fr_130px_auto] md:items-center">
+                        <div className="grid grid-cols-1 gap-2 md:grid-cols-[140px_1fr_1fr_130px_auto_auto] md:items-center">
                           <Input placeholder="Key: crust" value={group.key} onChange={e => setItemForm(form => ({ ...form, optionGroups: form.optionGroups.map((row, rowIndex) => rowIndex === groupIndex ? { ...row, key: e.target.value } : row) }))} />
                           <Input placeholder="Label VI" value={group.labelVi} onChange={e => setItemForm(form => ({ ...form, optionGroups: form.optionGroups.map((row, rowIndex) => rowIndex === groupIndex ? { ...row, labelVi: e.target.value } : row) }))} />
                           <Input placeholder="Label EN" value={group.labelEn} onChange={e => setItemForm(form => ({ ...form, optionGroups: form.optionGroups.map((row, rowIndex) => rowIndex === groupIndex ? { ...row, labelEn: e.target.value } : row) }))} />
@@ -1643,6 +1654,10 @@ export default function RestaurantPage() {
                             <option value="single">Chọn 1</option>
                             <option value="multi">Chọn nhiều</option>
                           </Select>
+                          <label className="flex items-center gap-1.5 whitespace-nowrap text-xs text-gray-600" title="Khách phải chọn ít nhất một giá trị (hoặc có giá trị mặc định)">
+                            <input type="checkbox" checked={group.required} onChange={e => setItemForm(form => ({ ...form, optionGroups: form.optionGroups.map((row, rowIndex) => rowIndex === groupIndex ? { ...row, required: e.target.checked } : row) }))} />
+                            Bắt buộc
+                          </label>
                           <Button type="button" variant="ghost" size="icon" onClick={() => setItemForm(form => ({ ...form, optionGroups: form.optionGroups.filter((_, rowIndex) => rowIndex !== groupIndex) }))}>
                             <Trash2 className="w-4 h-4 text-red-500" />
                           </Button>
@@ -2448,7 +2463,7 @@ export default function RestaurantPage() {
                         <td>{formatDate(order.createdAt)}</td>
                         <td>
                           <Select value={order.status} onChange={e => updateOrderStatus(order, e.target.value as FoodOrderStatus)} disabled={FINAL_ORDER_STATUSES.includes(order.status)} className="w-36">
-                            {(order.status === 'draft' ? ['draft' as FoodOrderStatus, ...ORDER_STATUSES] : ORDER_STATUSES).map(status => <option key={status} value={status}>{STATUS_LABEL[status]}</option>)}
+                            {orderStatusOptions(order.status).map(status => <option key={status} value={status}>{STATUS_LABEL[status]}</option>)}
                           </Select>
                           {order.status === 'draft' && (
                             // T2: order đầu tiên của bill bàn chờ staff xác nhận khách thật đang ngồi bàn.

@@ -984,6 +984,24 @@ export default function HotelDetailPage() {
                     <option value="open">Mở tự do (không xác nhận)</option>
                   </select>
                   <FieldHint text="QR bàn không chứa API key. Khách xác nhận: order đầu tiên của mỗi bill bàn chờ staff bấm Xác nhận, các order sau vào thẳng bếp. Staff mở bàn: khách chỉ gọi món được sau khi staff bấm Mở bàn. QR bị lộ thì bấm Đổi QR ở tab Bàn và in lại." />
+                  <div className="space-y-1.5 pt-2">
+                    <Label>Cảnh báo bàn mở quá lâu (giờ)</Label>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={48}
+                      placeholder="Mặc định 3"
+                      value={settings.restaurant?.tableIdleWarnHours ?? ''}
+                      onChange={e => setSettings(s => ({
+                        ...s,
+                        restaurant: {
+                          ...(s.restaurant ?? {}),
+                          tableIdleWarnHours: e.target.value === '' ? undefined : Number(e.target.value),
+                        },
+                      }))}
+                    />
+                    <FieldHint text="Bill bàn còn mở mà quá số giờ này không có order hay thanh toán mới thì báo bộ phận nhà hàng một lần. Không tự đóng bàn. Để trống = 3 giờ, 0 = tắt." />
+                  </div>
                 </div>
                 <div className="space-y-3 rounded-lg border border-emerald-100 bg-white/70 p-3">
                   <Label>Phí phục vụ &amp; VAT của bill nhà hàng</Label>

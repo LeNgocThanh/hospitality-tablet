@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ShieldCheck, BookOpen, MessageCircle, RefreshCw, Send, UserCog, UserRound } from 'lucide-react';
+import { ShieldCheck, BookOpen, MessageCircle, RefreshCw, Send, UserCog, UserRound, Armchair } from 'lucide-react';
 import {
   authApi,
   hotelApi,
@@ -15,6 +15,8 @@ import {
   type InternalRagQueryResponse,
   type LostFoundStorageLocation,
   type MiniAppCatalog,
+  type RestaurantTableBoardRow,
+  type StatusCatalogItem,
   type StaffAvailability,
   type StaffAvailabilityStatus,
   type TransportPartner,
@@ -34,12 +36,13 @@ import { OffworkApprovalCard } from './components/OffworkApprovalCard';
 import { InboxCard, type StatusCatalogMap, type TransportDispatchDraft } from './components/InboxCard';
 import { MediaPreviewModal } from './components/MediaPreviewModal';
 import { QuickReportPanel } from './components/QuickReportPanel';
+import { TableBoardCard } from './components/TableBoardCard';
 
 // Constants & Shared Utils
 import { TEXT } from './lib/constants';
 
 type WorkView = 'all' | 'mine' | 'unassigned' | 'warning' | 'overdue';
-type StaffScreen = 'work' | 'wiki' | 'chat';
+type StaffScreen = 'work' | 'wiki' | 'chat' | 'tables';
 type ConversationListMode = 'handoff' | 'all';
 type ConversationBotMode = 'ai_full' | 'human_full' | 'hybrid_forms_auto' | 'ai_suggest_human_approve' | 'inherit';
 
@@ -71,6 +74,9 @@ function App() {
   const [conversationLoading, setConversationLoading] = useState(false);
   const [loading, setLoading] = useState(false);
   const [updatingId, setUpdatingId] = useState('');
+  const [tableBoard, setTableBoard] = useState<RestaurantTableBoardRow[]>([]);
+  const [tableBoardLoading, setTableBoardLoading] = useState(false);
+  const [openingTableId, setOpeningTableId] = useState('');
   const [assigningId, setAssigningId] = useState('');
   const [focusedSourceId, setFocusedSourceId] = useState('');
   const [noteDraft, setNoteDraft] = useState<Record<string, string>>({});
@@ -117,6 +123,8 @@ function App() {
   const canReadInternalKnowledge = Boolean(actor?.permissions?.includes('internal_knowledge:read') || actor?.permissions?.includes('platform:manage'));
   const canApproveOffwork = Boolean(actor?.permissions?.includes('staff_handover:approve') || actor?.permissions?.includes('platform:manage'));
   const canAssistConversation = Boolean(actor?.permissions?.includes('conversation:assist') || actor?.permissions?.includes('platform:manage'));
+  const canSeeTables = Boolean(actor?.permissions?.includes('miniapp:food_order:read') || actor?.permissions?.includes('platform:manage'));
+  const canOpenTables = Boolean(actor?.permissions?.includes('miniapp:food_order:status:update') || actor?.permissions?.includes('platform:manage'));
 
   useEffect(() => {
     if (!token) return;
@@ -151,7 +159,15 @@ function App() {
 
   useEffect(() => {
     if (screen === 'chat' && !canAssistConversation) setScreen('work');
-  }, [screen, canAssistConversation]);
+    if (screen === 'tables' && !canSeeTables) setScreen('work');
+  }, [screen, canAssistConversation, canSeeTables]);
+
+  useEffect(() => {
+    if (!hotelSlug || screen !== 'tables' || !canSeeTables) return;
+    loadTableBoard();
+    const timer = window.setInterval(() => loadTableBoard(), 30000);
+    return () => window.clearInterval(timer);
+  }, [hotelSlug, screen, canSeeTables]);
 
   useEffect(() => {
     if (!hotelSlug || screen !== 'chat') return;
@@ -550,6 +566,64 @@ function App() {
   async function requestBrowserNotification() {
     if (typeof window === 'undefined' || !('Notification' in window)) return;
     await window.Notification.requestPermission();
+  }
+
+  async function loadTableBoard() {
+    if (!hotelSlug) return;
+    setTableBoardLoading(true);
+    try {
+      const { data } = await staffApi.restaurantTables({ hotelSlug });
+      setTableBoard(data.tables ?? []);
+    } catch (err: any) {
+      setError(err.response?.data?.message ?? err.message ?? 'Không tải được danh sách bàn.');
+    } finally {
+      setTableBoardLoading(false);
+    }
+  }
+
+  async function openTable(table: RestaurantTableBoardRow) {
+    setOpeningTableId(table.id);
+    setError('');
+    try {
+      await staffApi.openRestaurantTable(table.id, { hotelSlug });
+      setNotice(`Đã mở ${table.label || table.tableCode}. Order của khách sẽ vào thẳng bếp.`);
+      await loadTableBoard();
+    } catch (err: any) {
+      setError(err.response?.data?.message ?? err.message ?? 'Không mở được bàn.');
+    } finally {
+      setOpeningTableId('');
+    }
+  }
+
+  async function closeTable(table: RestaurantTableBoardRow) {
+    if (!table.session) return;
+    if (!window.confirm(`Đóng ${table.label || table.tableCode}? Bill ${table.session.sessionCode} sẽ hoàn tất, order chưa xác nhận còn lại bị huỷ.`)) return;
+    setOpeningTableId(table.id);
+    setError('');
+    try {
+      await staffApi.closeDiningSession(table.session.id, { hotelSlug });
+      setNotice(`Đã đóng ${table.label || table.tableCode}.`);
+      await loadTableBoard();
+    } catch (err: any) {
+      setError(err.response?.data?.message ?? err.message ?? 'Không đóng được bàn.');
+    } finally {
+      setOpeningTableId('');
+    }
+  }
+
+  /** Order đầu tiên của bàn chưa mở ở trạng thái `draft`: staff xác nhận khách đang ngồi thật thì chuyển vào bếp. */
+  async function confirmFoodOrder(item: InboxItem) {
+    setUpdatingId(item.id);
+    setError('');
+    try {
+      await staffApi.updateFoodOrderStatus(item.sourceId, { hotelSlug, status: 'submitted', note: `Xác nhận order tại bàn: ${actorName(actor)}` });
+      setNotice('Đã xác nhận order, bàn được mở và order chuyển vào bếp.');
+      await loadInbox(false);
+    } catch (err: any) {
+      setError(err.response?.data?.message ?? err.message ?? TEXT.updateError);
+    } finally {
+      setUpdatingId('');
+    }
   }
 
   async function updateStatus(item: InboxItem) {
@@ -1015,6 +1089,14 @@ function App() {
                 <BookOpen className="h-4 w-4" /> {TEXT.staffWiki}
               </Button>
             )}
+            {canSeeTables ? (
+              <Button
+                className={screen === 'tables' ? 'flex-1 cursor-pointer sm:flex-none' : 'flex-1 cursor-pointer bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50 sm:flex-none'}
+                onClick={() => setScreen('tables')}
+              >
+                <Armchair className="h-4 w-4" /> Bàn
+              </Button>
+            ) : null}
             {canAssistConversation ? (
               <Button
                 className={screen === 'chat' ? 'flex-1 cursor-pointer sm:flex-none' : 'flex-1 cursor-pointer bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50 sm:flex-none'}
@@ -1054,6 +1136,16 @@ function App() {
           ) : (
             <Card className="p-10 text-center text-slate-550 font-bold bg-white/70">{TEXT.internalError}</Card>
           )
+        ) : screen === 'tables' ? (
+          <TableBoardCard
+            tables={tableBoard}
+            loading={tableBoardLoading}
+            openingId={openingTableId}
+            canOpen={canOpenTables}
+            onRefresh={loadTableBoard}
+            onOpen={openTable}
+            onClose={closeTable}
+          />
         ) : screen === 'chat' ? (
           <GuestChatPanel
             sessions={handoffSessions}
@@ -1204,6 +1296,7 @@ function App() {
                     onReleaseLostFound={() => releaseLostFoundCase(item)}
                     onAddMaintenanceWorkLog={() => addMaintenanceWorkLog(item)}
                     onTakeWork={() => takeWork(item)}
+                    onConfirmFoodOrder={() => confirmFoodOrder(item)}
                     onHandover={target => handoverWork(item, target)}
                     onToggleExpanded={() => setExpandedWorkIds(prev => ({ ...prev, [item.id]: !prev[item.id] }))}
                     focused={focusedSourceId === item.sourceId}

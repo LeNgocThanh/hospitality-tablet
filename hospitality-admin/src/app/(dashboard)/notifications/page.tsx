@@ -39,8 +39,14 @@ const eventOptions = [
   'food_order.status.ready',
   'food_order.status.served',
   'food_order.status.completed',
+  'food_order.status.submitted',
+  'food_order.status.cancelled',
   'food_order.payment.paid',
   'food_order.payment.unpaid',
+  'dining_payment.received',
+  'dining_payment.needs_review',
+  'dining_payment.refunded',
+  'dining_table.idle',
 ];
 
 const emptyRuleForm = {

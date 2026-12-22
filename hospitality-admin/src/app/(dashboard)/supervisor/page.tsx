@@ -125,6 +125,7 @@ function workTaskKindLabel(kind: string | undefined, miniApps: MiniAppCatalog[])
 
 function workTaskStatusLabel(status?: string) {
   const labels: Record<string, string> = {
+    draft: 'Chờ xác nhận',
     submitted: 'Mới gửi',
     acknowledged: 'Đã nhận',
     accepted: 'Đã nhận',

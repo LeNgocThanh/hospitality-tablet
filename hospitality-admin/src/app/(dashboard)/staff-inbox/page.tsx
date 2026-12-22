@@ -197,7 +197,8 @@ export default function StaffInboxPage() {
           {loading ? <div className="flex justify-center py-10"><Spinner /></div> : items.length === 0 ? <Empty message="Không có việc phù hợp" /> : (
             <div className="space-y-3">
               {items.map(item => {
-                const statuses = item.type === 'food_order' ? ORDER_STATUSES : SERVICE_STATUSES;
+                // `draft`: order đầu của bàn chưa mở (T2); chọn `submitted` để xác nhận.
+                const statuses = item.type === 'food_order' ? (item.status === 'draft' ? ['draft', ...ORDER_STATUSES] : ORDER_STATUSES) : SERVICE_STATUSES;
                 const terminal = ['completed', 'cancelled'].includes(item.status);
                 const itemDepartments = Array.from(new Set<string>((Array.isArray(item.departments) && item.departments.length ? item.departments : [item.department].filter(Boolean)).map(String)));
                 return (
@@ -213,7 +214,7 @@ export default function StaffInboxPage() {
                             </Badge>
                           ))}
                           <Badge variant={statusVariant(item.statusGroup, item.sla?.state) as any}>
-                            {item.sla?.state === 'overdue' ? 'Quá hạn' : item.sla?.state === 'warning' ? 'Sắp tới hạn' : item.status}
+                            {item.sla?.state === 'overdue' ? 'Quá hạn' : item.sla?.state === 'warning' ? 'Sắp tới hạn' : item.type === 'food_order' && item.status === 'draft' ? 'Chờ xác nhận bàn' : item.status}
                           </Badge>
                         </div>
                         <p className="mt-1 text-sm text-gray-600">{item.summary || '—'}</p>

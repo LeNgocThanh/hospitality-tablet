@@ -1128,7 +1128,8 @@ export default function App() {
       return getSubmissionStatusMeta(activity.status as ServiceSubmission['status']);
     }
     const labels: Record<string, Record<UiLang, string>> = {
-      draft: { vi: 'Nháp', en: 'Draft', zh: '草稿', ja: '下書き', ko: '초안' },
+      // food_order `draft`: order đầu của bàn chưa mở, chờ staff xác nhận.
+      draft: { vi: 'Chờ xác nhận', en: 'Awaiting confirmation', zh: '待确认', ja: '確認待ち', ko: '확인 대기' },
       submitted: { vi: 'Mới gửi', en: 'Submitted', zh: '已提交', ja: '送信済み', ko: '접수됨' },
       accepted: { vi: 'Đã nhận', en: 'Accepted', zh: '已接单', ja: '受付済み', ko: '접수됨' },
       preparing: { vi: 'Đang chuẩn bị', en: 'Preparing', zh: '准备中', ja: '準備中', ko: '준비 중' },
