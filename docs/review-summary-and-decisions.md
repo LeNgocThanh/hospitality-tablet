@@ -24,10 +24,11 @@ Cột "Rất cao/Cao" là số vấn đề ở mức Rất cao hoặc Cao, đế
 | Notifications và human-in-the-loop | [notifications-hitl-review-plan.md](notifications-hitl-review-plan.md) | 11 | API key tablet nghe được hội thoại cả khách sạn. Draft AI gửi tới tablet. Không có SLA hay người phụ trách cho handoff. Duyệt draft không nguyên tử. |
 | RBAC, identity, auth | [rbac-identity-auth-review-plan.md](rbac-identity-auth-review-plan.md) | 10 | **Quyền gộp phẳng qua mọi khách sạn.** IDOR ở api-key và webhook. Hotel admin sửa được catalog toàn platform. API key lưu plaintext. Secret mặc định. |
 | Hotel và service registry | [hotel-service-registry-review-plan.md](hotel-service-registry-review-plan.md) | 14 | **Tablet tự khớp trigger ở client: "Phòng có wifi không?" mở form báo hỏng** (trigger `hỏng` khớp "không"). Tablet thấy service đang tắt kèm SOP nội bộ. Payload không được validate. Khách sau thấy yêu cầu của khách trước. Giờ phục vụ lệch 7 tiếng (UTC). Seed catalog chạy trên mỗi tin nhắn và ghi đè chỉnh sửa của admin. Lưu settings mất `routingPriorities`/`signage`. |
+| Laundry | [laundry-review-plan.md](laundry-review-plan.md) | 9 | **Route mini-app khách không kiểm scope: token QR bàn nhà hàng (công khai) tạo được order giặt là.** Khách đổi được số phòng dù tablet gắn phòng, chọn được giá của món khác. Xác nhận tay giao dịch chuyển thiếu vẫn đánh dấu "đã trả đủ". Không có bước kiểm đồ, giờ lấy/trả, thông báo cho staff. |
 | Restaurant/food-order và VietQR | [restaurant-vietqr-review-plan.md](restaurant-vietqr-review-plan.md) | 20 | **Webhook VietQR không bắt buộc secret: ai cũng đánh dấu được bill "đã thanh toán".** Payload Casso/SePay thật bị ValidationPipe xóa nên tự đối soát không chạy. Khách tự chọn phòng/bàn/bill để ghi order và xem, hủy bill bàn khác bằng `tableCode` trên query. API key nằm trên URL mini-app. Order rỗng hoặc `quantity` NaN. Menu và promotion theo giờ UTC. |
 
 **Chưa review** (đợt sau):
-- mini-app: laundry, transport, maintenance, lost-found;
+- mini-app: transport, maintenance, lost-found;
 - signage; expense approvals;
 - operations reports và Admin Insight Bot;
 - staff availability và attendance;
@@ -63,7 +64,8 @@ Các lỗi dưới đây lặp lại ở nhiều nơi, nên sửa **một lần 
 6. **Cache, cron, lock chỉ nằm trong 1 process:** cache scenario, cron escalation, session in-memory. Chạy nhiều instance sẽ lệch hoặc chạy trùng.
 7. **Múi giờ:** giờ phục vụ, SLA và báo cáo theo ngày đang tính theo UTC của server, không theo `settings.timezone` của khách sạn (hotel-service-registry C1, session-analytics `byDay`).
 8. **Seed và cấu hình chạy trong đường đọc:** `ensureDefaultCatalogs` chạy trên mỗi tin nhắn. DTO settings làm mất key một cách im lặng (hotel-service-registry D1, D2).
-9. **Thiếu test:** test orchestrator không compile. Chưa có bảng test định tuyến vi/en. Chưa có test phân quyền theo khách sạn.
+9. **Route mini-app khách không kiểm scope** (laundry A1): `ApiKeyGuard` chỉ kiểm key/token hợp lệ, không kiểm `miniapp:<app>:create/read`. Token của app này (ví dụ QR bàn nhà hàng) gọi được API của app khác (laundry, transport, maintenance, lost-found). Cần decorator scope chung cho mọi route khách và test quét route.
+10. **Thiếu test:** test orchestrator không compile. Chưa có bảng test định tuyến vi/en. Chưa có test phân quyền theo khách sạn.
 
 ## 3. Giai đoạn 0 – Bảo mật chung (làm trước mọi thứ khác)
 
@@ -284,7 +286,23 @@ Khi đã có câu trả lời, ghi kết quả vào cột "Quyết định" và 
 | Q29 | Bill có cần **phí phục vụ** và **VAT** không? Giá menu đã gồm VAT chưa? Có cần hóa đơn điện tử giai đoạn đầu? | Cấu trúc bill và báo cáo doanh thu. | Restaurant C12 | **Đã chốt 2026-12-18:** có phí phục vụ và VAT, nhập trong settings của khách sạn. Hóa đơn điện tử để sau. |
 | Q30 | Có hình thức **"tính vào phòng"** để trả khi checkout không? Trước khi có PMS, ai cộng vào folio? | Gắn bill phòng với `stayId` và checkout (Q24). | Restaurant B6 | **Đã chốt 2026-12-18: R1** – thanh toán `room_charge` tạo công nợ phòng theo `stayId`, lễ tân thu khi trả phòng, sau đẩy sang PMS. |
 
-### 5.6 Để sau (không chặn việc sửa)
+### 5.6 Câu hỏi từ review laundry
+
+Chi tiết và đề xuất ở [laundry-review-plan.md](laundry-review-plan.md#câu-hỏi-cho-anhchị).
+
+| # | Câu hỏi | Quyết định |
+|---|---|---|
+| Q31 | Tính tiền theo từng món hay có cả theo kg? | Chờ chốt |
+| Q32 | Staff kiểm đồ thấy khác khai báo thì khách có phải xác nhận lại giá không? | Chờ chốt |
+| Q33 | Giặt nhanh tính thế nào (phụ phí %, giá riêng, dịch vụ riêng), trả trong bao lâu? | Chờ chốt |
+| Q34 | Có khung giờ lấy/trả và giờ chốt nhận đồ không? | Chờ chốt |
+| Q35 | Trước khi có PMS thu tiền lúc nào? Có làm sổ thanh toán chung (ledger) cho các mini-app để đổ vào folio PMS không? | Chờ chốt |
+| Q36 | Laundry có phí phục vụ/VAT không, chung hay riêng cấu hình với nhà hàng? | Chờ chốt |
+| Q37 | Bỏ dịch vụ "Giặt là" trong Service Registry, chỉ giữ mini-app? | Chờ chốt |
+| Q38 | Có ghi tình trạng/ảnh đồ lúc nhận và quy trình bồi thường hư hỏng/thất lạc không? | Chờ chốt |
+| Q39 | Khách không lưu trú có dùng giặt là không? | Chờ chốt |
+
+### 5.7 Để sau (không chặn việc sửa)
 
 | # | Câu hỏi | Plan |
 |---|---|---|

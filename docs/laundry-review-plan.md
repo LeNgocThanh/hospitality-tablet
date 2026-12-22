@@ -1,0 +1,138 @@
+# Laundry (giặt là) – Kết quả review code và kế hoạch sửa
+
+Trạng thái: **mới review, chưa code** (2026-12-22). Chờ chốt câu hỏi Q31–Q39 rồi mới sửa.
+
+Phạm vi:
+- Backend:
+  - `libs/laundry/src/laundry.service.ts` (383 dòng) và 6 entity: `laundry_categories`, `laundry_items`, `laundry_prices`, `laundry_orders`, `laundry_order_lines`, `laundry_status_logs`.
+  - `apps/gateway/src/controllers/laundry.controller.ts` (API khách), `admin/laundry-admin.controller.ts` (API admin).
+  - Phần laundry trong `vietqr-payment-webhook.service.ts`, `staff.controller.ts`, `staff-quick-report.controller.ts`, catalog mặc định trong `libs/hotel/src/hotel.service.ts`.
+- Frontend: mini-app `hospitality-laundry` (Vite, ~820 dòng), trang admin `/laundry` (685 dòng), phần laundry trong staff web/mobile.
+
+> Tổng hợp mọi plan và câu hỏi: [review-summary-and-decisions.md](review-summary-and-decisions.md). Doc chức năng: [laundry-mini-app.md](laundry-mini-app.md).
+
+Ký hiệu: ✅ = đã kiểm chứng bằng đọc code hoặc chạy thử.
+
+Bối cảnh đã chốt:
+- Q1: chưa có dữ liệu thật, được đổi schema và reset DB dev.
+- Q26: đặt dịch vụ từ ngoài tablet vẫn cho nhập số phòng, kiểm soát chặt khi go-live.
+- Q27/Q28: VietQR qua SePay; trả thiếu/thừa được ghi lại và đưa vào tra soát.
+- Công nợ phòng (R1) và lượt lưu trú hoãn tới module **PMS đầy đủ**.
+
+## Tóm tắt nhanh
+
+Module đơn giản hơn restaurant: catalog đồ → bảng giá theo loại giặt → order → trạng thái → thanh toán một lần. Webhook VietQR đã dùng chung bản đã vá ở đợt restaurant (bắt buộc secret, ghi đúng số nhận, tra soát).
+
+Vấn đề chính:
+- **Ranh giới tin cậy ở API khách:**
+  - route khách không kiểm scope, nên token QR bàn nhà hàng (ai quét cũng có) tạo được order giặt là;
+  - khách tự đổi số phòng dù tablet đã gắn phòng;
+  - khách chọn được giá của món khác.
+- **Thiếu nghiệp vụ cốt lõi của giặt là khách sạn:**
+  - staff không kiểm đếm lại đồ khi nhận;
+  - không có giờ lấy và giờ trả đồ;
+  - "giặt nhanh" được mô hình hoá hai cách chồng nhau;
+  - đổi trạng thái tự do;
+  - **không có thông báo nào cho staff**.
+- **Thanh toán quá đơn giản:**
+  - chỉ một cờ `paymentStatus`, không ghi số tiền;
+  - admin xác nhận tay giao dịch chuyển thiếu vẫn đánh dấu order **đã trả đủ**.
+
+## A. Ranh giới tin cậy (API khách)
+
+| # | Vấn đề | Vị trí | Mức |
+|---|---|---|---|
+| A1 | ✅ **Route khách không kiểm scope.** `ApiKeyGuard` chỉ kiểm API key hoặc mini-app token hợp lệ; không route `/v1/laundry/*` nào kiểm `miniapp:laundry:create`/`read`. Token QR bàn nhà hàng (`table_qr`, scope chỉ `food_order`) cũng gọi được `POST /v1/laundry/orders`. Token này công khai (ai quét QR trên bàn cũng có), và order sẽ mang số phòng do người gọi tự nhập. Đây là lỗi **xuyên module**: transport, maintenance, lost-found cũng dùng cùng guard. Liên quan RBAC D3. | `auth/auth.guard.ts`, mọi controller mini-app khách | **Cao** |
+| A2 | ✅ **Khách đổi được số phòng dù tablet đã gắn phòng:** `roomNumber: dto.roomNumber \|\| context.roomNumber`, tức là giá trị client gửi lên thắng. Restaurant đã sửa ở đợt 1: key gắn vị trí thì lấy phòng từ key. | `laundry.controller.ts` `createOrder` | Cao |
+| A3 | ✅ **Chọn được giá của món khác:** khi client gửi `priceId`, backend chỉ kiểm giá thuộc khách sạn và đang bật, không kiểm `price.itemId === line.itemId`. Ví dụ gửi item "Áo vest" kèm `priceId` của "Khăn tay". | `laundry.service.ts` `createOrder` (dòng 129–139) | Cao |
+| A4 | ✅ **Số lượng không được kiểm:**<br>• `quantity: "abc"` → `Math.max(1, NaN)` = `NaN`, tổng order thành `NaN` (Postgres `numeric` chấp nhận NaN);<br>• `1.5` → lỗi 500 vì cột `int`;<br>• không giới hạn số lượng và số dòng;<br>• DTO không validate từng dòng (mảng `lines` để trống kiểu). | `createOrder`, `CreateLaundryOrderDto` | Trung bình |
+| A5 | ✅ **Xem/huỷ order bằng `sessionId` do client gửi:** `getGuestOrder` cho xem nếu `metadata.sessionId` trùng `sessionId` trên query, mà giá trị này do chính client đặt lúc tạo order. Ai biết id order và sessionId là xem/huỷ được. Restaurant đã chuyển sang guest token ký số. | `getGuestOrder`, `cancelGuestOrder` | Trung bình |
+| A6 | ✅ **Mã order đoán được, có thể trùng:** `LD-${Date.now().toString(36)}`, không có unique index. Webhook VietQR khớp tiền theo mã này. | `createOrder`, entity | Trung bình |
+| A7 | ✅ **VietQR vẫn sinh cho order đã huỷ hoặc đã hoàn tiền:** chỉ chặn khi `paymentStatus === 'paid'`. Khách chuyển tiền cho order đã huỷ thì tiền về mà không có gì để gắn. | `laundry.controller.ts` `getOrderVietqr` | Trung bình |
+| A8 | Mini-app vẫn đọc `apiKey` từ URL (`?apiKey=`), dù tablet đã chuyển sang `miniAppToken`. Mở link có key là lộ key. | `hospitality-laundry/src/api/client.ts` | Trung bình |
+
+## B. Nghiệp vụ đơn giặt
+
+| # | Vấn đề | Mức |
+|---|---|---|
+| B1 | **Không có bước kiểm đồ khi nhận.** Thực tế staff lấy túi đồ, đếm lại, thấy khác khai báo (thiếu/thừa món, đồ cần giặt khô thay vì giặt nước, vết bẩn/hỏng sẵn). Hiện không có API sửa dòng order hay tính lại tiền, không ghi nhận tình trạng đồ hoặc ảnh lúc nhận. | Cao |
+| B2 | ✅ **Đổi trạng thái tự do:** admin/staff chuyển được từ `completed` về `submitted`, huỷ order đã trả tiền mà không hoàn, không có transaction hay khoá dòng (hai người đổi cùng lúc). Restaurant đã có luật "chỉ đi tiến, huỷ từ trạng thái chưa kết thúc". | Cao |
+| B3 | **Không có giờ lấy và giờ trả đồ:** entity có `pickupTime`/`deliveryTime` (chuỗi tự do) nhưng mini-app không cho chọn, không có hạn trả theo dịch vụ (thường/nhanh), không có giờ chốt nhận trong ngày. | Cao |
+| B4 | **"Giặt nhanh" mô hình hoá hai cách chồng nhau:**<br>• `serviceType = 'express'` là một loại giặt riêng;<br>• đồng thời mỗi giá có `expressAvailable` + `expressPrice`.<br>Mini-app chỉ dùng cách thứ nhất, admin nhập được cả hai, backend tính giá theo cách thứ hai khi `serviceType = 'express'`. | Trung bình |
+| B5 | ✅ **Không có thông báo nào:** tạo order, đổi trạng thái, nhận tiền đều không gửi notification. Catalog khai báo sự kiện `laundry_order.submitted`, `status_changed` nhưng code không phát. Staff chỉ thấy khi mở Hộp việc. | Cao |
+| B6 | ✅ `createOrder` không chạy trong transaction: lưu order xong mà lưu dòng lỗi thì còn order rỗng. Tiền tệ lấy theo dòng đầu tiên, không kiểm các dòng cùng tiền tệ. | Trung bình |
+| B7 | **Hai lối vào trùng nhau:** Service Registry có dịch vụ `laundry_service` (form tên/phòng/giờ) bên cạnh mini-app laundry; bot có thể mở cái này hoặc cái kia, staff nhận hai loại việc khác nhau cho cùng một nhu cầu. | Trung bình |
+| B8 | Không có SLA hay cảnh báo trễ (chưa nhận đồ sau X phút, quá hạn trả). | Trung bình |
+
+## C. Thanh toán
+
+| # | Vấn đề | Mức |
+|---|---|---|
+| C1 | ✅ **Xác nhận tay giao dịch thiếu tiền vẫn đánh dấu "đã trả đủ":** từ đợt 2, `confirmTransactionManually` nhận cả giao dịch `partial`/`overpaid`, nhưng route laundry `payment-transactions/:id/confirm` luôn gọi `updatePaymentStatus(..., 'paid')`. | **Cao** |
+| C2 | **Chỉ có cờ trạng thái, không có số tiền:**<br>• không ghi đã thu bao nhiêu, không thu từng phần;<br>• `refunded` không ghi số hoàn;<br>• admin/staff chuyển `unpaid ↔ paid` tự do, không lý do;<br>• đánh dấu `paid` không cần mã giao dịch;<br>• webhook chuyển thiếu thì order vẫn `unpaid`, không thể hiện "đã nhận một phần". | Cao |
+| C3 | Không có phí phục vụ / VAT (restaurant đã có theo Q29). | Trung bình |
+| C4 | "Ghi nợ phòng" (`room_charge`) có trong danh sách phương thức nhưng chỉ là nhãn, không đi đâu. Giặt là khách sạn phần lớn tính vào phòng → phụ thuộc module PMS. | Trung bình (chờ PMS) |
+| C5 | ✅ Báo cáo:<br>• doanh thu = tổng order có `paymentStatus = paid` theo **ngày tạo order**, không theo ngày thu;<br>• lọc ngày theo giờ server, không theo giờ khách sạn;<br>• `unpaidAmount` tính cả order `refunded`/`voided`. | Trung bình |
+
+## D. Frontend
+
+| # | Vấn đề | Mức |
+|---|---|---|
+| D1 | Mini-app chỉ có tiếng Việt cứng trong code (nút, toast, nhãn trạng thái). Theo thứ tự ưu tiên cần vi + en trước. | Trung bình |
+| D2 | QR thanh toán chỉ dùng ảnh `qrImageUrl` của img.vietqr.io; food-order đã tự vẽ từ `qrPayload` (không phụ thuộc dịch vụ ngoài). | Thấp |
+| D3 | Ô số phòng sửa được ngay cả trên tablet đã gắn phòng (đi cùng A2). Không có ô giờ lấy/trả đồ (đi cùng B3). Lỗi gửi order chỉ báo chung chung. | Trung bình |
+| D4 | Admin: lọc ngày theo giờ trình duyệt, chuyển trạng thái/thanh toán bằng `window.prompt`, không có màn tra soát chuyển thiếu/thừa như restaurant. | Trung bình |
+| D5 | Staff web/mobile: danh sách trạng thái laundry cho chọn lùi bước (giống lỗi restaurant đã sửa); không có bước kiểm đồ, không thu tiền được. | Trung bình |
+
+## E. Test
+
+Không có test nào cho `LaundryService`; webhook laundry chỉ có mock trong spec webhook.
+
+## Kế hoạch sửa đề xuất
+
+### Đợt 1 – Bảo mật và tiền (không cần chốt thêm)
+
+1. **Kiểm scope cho route mini-app khách (A1), làm chung cho mọi mini-app:**
+   - decorator `@GuestScope('miniapp:laundry:create')` cùng guard đọc `req.user.scopes`;
+   - token `table_qr` chỉ dùng được cho food-order;
+   - thêm test quét mọi route khách phải có scope.
+2. **Số phòng (A2):** key/token gắn phòng thì luôn lấy phòng từ key, bỏ qua `roomNumber` client gửi.
+3. **Giá (A3):** `priceId` phải thuộc đúng `itemId`.
+4. **Đầu vào (A4):** số lượng nguyên 1–99, tối đa 50 dòng, validate từng dòng bằng DTO lồng nhau.
+5. **Truy cập order khách (A5):** dùng guest token ký số như restaurant, thay cho `sessionId` client gửi.
+6. **Mã order (A6):** cùng bộ sinh mã ngẫu nhiên với restaurant, thêm unique index.
+7. **VietQR (A7):** chặn order đã huỷ, hoàn tiền hoặc huỷ thanh toán.
+8. **Xác nhận tay (C1):** chỉ đánh dấu đã trả khi đủ tiền; thiếu/thừa đi qua luồng tra soát.
+9. **Mini-app (A8):** bỏ đọc `apiKey` trên URL.
+10. **Transaction (B6):** `createOrder` chạy trong transaction, kiểm cùng tiền tệ.
+
+### Đợt 2 – Nghiệp vụ (cần chốt Q31–Q38)
+
+- Luật chuyển trạng thái (B2): chỉ đi tiến, huỷ từ trạng thái chưa kết thúc, huỷ order đã thu tiền thì phải hoàn trước. Có transaction và khoá dòng.
+- **Bước kiểm đồ khi nhận (B1):** staff sửa số lượng/loại giặt, ghi tình trạng đồ + ảnh, hệ thống tính lại tiền và báo khách (cần xác nhận lại hay không: Q32).
+- Giờ lấy/trả đồ và giặt nhanh (B3, B4): một mô hình duy nhất theo Q33/Q34.
+- Thông báo (B5): `laundry_order.submitted`, `status.*`, `payment.*`, cảnh báo trễ (B8), dùng `NotificationsService` như restaurant.
+- Thanh toán (C2, C3): theo Q35/Q36. Đề xuất sổ thanh toán (ledger) chung cho các mini-app có tiền, cùng cách ghi với `dining_payments` (thu/hoàn/điều chỉnh, số tiền thật), để sau này đổ thẳng vào folio của PMS.
+- Báo cáo (C5): theo dòng thanh toán và giờ khách sạn.
+- Bỏ trùng lối vào (B7) theo Q37.
+
+### Đợt 3 – Giao diện và test
+
+- Mini-app: vi + en, chọn giờ lấy/trả, giặt nhanh, ô phòng khoá khi gắn tablet, QR tự vẽ từ `qrPayload`, báo lỗi rõ.
+- Admin: tra soát chuyển thiếu/thừa, kiểm đồ, báo cáo theo giờ khách sạn.
+- Staff web/mobile: trạng thái chỉ đi tiến, màn kiểm đồ, thu tiền khi trả đồ.
+- Test cho service, controller và webhook.
+
+## Câu hỏi cho anh/chị
+
+| # | Câu hỏi | Vì sao cần | Đề xuất |
+|---|---|---|---|
+| Q31 | Tính tiền theo **từng món** (hiện tại) hay có cả **theo kg** (phổ biến ở khách sạn nhỏ/khách lưu trú dài)? | Quyết định mô hình giá và màn kiểm đồ. | Theo món là chính; thêm "gói theo kg" nếu khách sạn cần. |
+| Q32 | Khi staff kiểm đồ thấy khác khai báo (thiếu/thừa món, đổi sang giặt khô), **khách có phải xác nhận lại giá** không? | Tránh tranh chấp khi trả đồ. | Chênh ≤ ngưỡng (ví dụ 10%) thì tự cập nhật và báo khách; vượt ngưỡng thì chờ khách xác nhận trên tablet. |
+| Q33 | **Giặt nhanh** tính thế nào: phụ phí % trên giá thường, giá riêng từng món, hay một loại dịch vụ riêng? Trả trong bao lâu? | Hiện đang có hai cách chồng nhau (B4). | Phụ phí % cấu hình theo khách sạn (ví dụ +50%), cam kết trả trong N giờ. |
+| Q34 | **Giờ lấy/trả đồ:** có khung giờ cố định và giờ chốt không (ví dụ gửi trước 9h trả trong ngày)? | Để tính hạn trả và SLA. | Có giờ chốt và thời gian xử lý chuẩn/nhanh trong settings; khách chọn giờ lấy đồ. |
+| Q35 | **Thanh toán trước khi có PMS:** thu khi trả đồ (tiền mặt/thẻ/QR) hay ghi sổ chờ checkout? Có làm **sổ thanh toán chung** (ledger) cho laundry, transport… để sau đổ vào folio PMS không? | Giặt là phần lớn tính vào phòng; PMS chưa có. | Làm ledger chung ngay (như `dining_payments`); tạm thời thu khi trả đồ, "ghi nợ phòng" để PMS. |
+| Q36 | Laundry có **phí phục vụ / VAT** không? Dùng chung cấu hình với nhà hàng hay riêng? | C3. | Cấu hình riêng theo từng module, cùng cách tính với Q29. |
+| Q37 | **Bỏ dịch vụ "Giặt là" trong Service Registry**, chỉ giữ mini-app? | Hai lối vào trùng (B7). | Bỏ form, trigger "giặt là" mở mini-app. |
+| Q38 | **Đồ hư hỏng / thất lạc:** có cần ghi tình trạng và ảnh lúc nhận, và quy trình bồi thường không? | Rủi ro tranh chấp lớn nhất của giặt là. | Có ghi tình trạng + ảnh ở bước kiểm đồ; bồi thường xử lý tay, ghi vào ledger dạng điều chỉnh. |
+| Q39 | Khách **không lưu trú** (khách ngoài, khách nhà hàng) có dùng giặt là không? | Ảnh hưởng A1/A2 và cách thanh toán. | Không, chỉ khách đang ở phòng. |
