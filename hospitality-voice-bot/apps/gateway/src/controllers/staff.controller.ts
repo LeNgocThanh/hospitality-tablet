@@ -10,7 +10,7 @@ import { RestaurantService } from '@app/restaurant';
 import { VietqrService } from '@app/vietqr';
 import { diningSessionVietqr } from './dining-session-vietqr';
 import { FoodOrderPaymentMethod, FoodOrderPaymentStatus, FoodOrderStatus } from '@app/restaurant/entities/food-order.entity';
-import { LaundryOrderStatus, LaundryService } from '@app/laundry';
+import { LAUNDRY_ORDER_STATUSES, LaundryOrderStatus, LaundryService } from '@app/laundry';
 import { TransportRequestStatus, TransportService } from '@app/transport';
 import { MaintenanceService, MaintenanceTicketStatus, MaintenanceWorkStage } from '@app/maintenance';
 import { LostFoundCaseStatus, LostFoundService } from '@app/lost-found';
@@ -890,12 +890,15 @@ export class StaffController {
     @Request() req: any,
   ) {
     const hotelId = this.resolveUserHotel(req.user, body.hotelSlug);
-    if (!['submitted', 'accepted', 'processing', 'ready', 'delivered', 'completed', 'cancelled'].includes(body.status)) {
-      throw new BadRequestException('Invalid laundry order status');
-    }
+    if (!LAUNDRY_ORDER_STATUSES.includes(body.status)) throw new BadRequestException('Invalid laundry order status');
     const actor = buildAuditActor(req.user);
-    const order = await this.laundry.updateOrderStatus(hotelId, id, body.status, body.note, buildAuditActorLabel(req.user), body.status === 'accepted' ? this.assigneeMetadata(actor) : undefined);
-    return { success: true, order };
+    const result = await this.laundry.transitionOrderStatus(hotelId, id, body.status, {
+      note: body.note,
+      actor: buildAuditActorLabel(req.user),
+      metadataPatch: body.status === 'accepted' ? this.assigneeMetadata(actor) : undefined,
+    });
+    this.notifyLaundryStatus(result, actor);
+    return { success: true, order: result.order };
   }
 
   @Patch('me/transport-requests/:id/status')
@@ -1269,17 +1272,13 @@ export class StaffController {
     @Request() req: any,
   ) {
     this.assertScope(req.user, 'miniapp:laundry:status:update');
-    if (!['submitted', 'accepted', 'processing', 'ready', 'delivered', 'completed', 'cancelled'].includes(body.status)) {
-      throw new BadRequestException('Invalid laundry order status');
-    }
-    const order = await this.laundry.updateOrderStatus(
-      req.user.hotelId,
-      id,
-      body.status,
-      body.note,
-      `${req.user.keyLabel ?? 'Staff device'} (${req.user.department ?? req.user.keyType ?? 'staff'})`,
-    );
-    return { success: true, order };
+    if (!LAUNDRY_ORDER_STATUSES.includes(body.status)) throw new BadRequestException('Invalid laundry order status');
+    const result = await this.laundry.transitionOrderStatus(req.user.hotelId, id, body.status, {
+      note: body.note,
+      actor: `${req.user.keyLabel ?? 'Staff device'} (${req.user.department ?? req.user.keyType ?? 'staff'})`,
+    });
+    this.notifyLaundryStatus(result, { source: 'staff_device', apiKeyId: req.user?.keyId, label: req.user?.keyLabel });
+    return { success: true, order: result.order };
   }
 
   @Patch('maintenance-tickets/:id/status')
@@ -1753,6 +1752,18 @@ export class StaffController {
       minutesLeft,
       kind: item.status === 'reported' ? 'response' : 'follow_up',
     };
+  }
+
+  /** Thông báo đổi trạng thái giặt là (B5); không gửi khi trạng thái không đổi. */
+  private notifyLaundryStatus(result: { changed: boolean; previousStatus: string; order: any }, actor: any) {
+    if (!result.changed) return;
+    this.notifications.notifyLaundryOrderEvent({
+      eventType: result.order.status === 'cancelled' ? 'laundry_order.cancelled' : 'laundry_order.status_changed',
+      order: result.order,
+      status: result.order.status,
+      previousStatus: result.previousStatus,
+      actor,
+    }).catch(() => {});
   }
 
   private assigneeMetadata(actor: Record<string, any>) {

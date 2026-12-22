@@ -1,5 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
-import { canGuestAccessLaundryOrder, LaundryService, normalizeLaundryQuantity } from './laundry.service';
+import { canGuestAccessLaundryOrder, canTransitionLaundryStatus, LaundryService, normalizeLaundryQuantity } from './laundry.service';
+import { DEFAULT_LAUNDRY_SETTINGS } from './laundry-schedule';
 import {
   createLaundryGuestToken,
   generateLaundryOrderCode,
@@ -150,5 +151,103 @@ describe('laundry-utils', () => {
     expect(legacyLaundryOrderCode('LDMXSGDG70')).toBe('LD-MXSGDG70');
     expect(legacyLaundryOrderCode('LD-MXSGDG70')).toBeNull();
     expect(generateLaundryOrderCode()).toMatch(/^LD[0-9A-Z]{8}$/);
+  });
+});
+
+describe('Giặt nhanh và hạn trả khi tạo order (đợt 2a)', () => {
+  it('giặt nhanh cộng phụ phí 50% và hạn trả = cuối khung lấy + 4 giờ', async () => {
+    const { service, saved } = setup();
+    const now = new Date('2026-12-22T03:30:00Z'); // 10:30 giờ VN
+    const slot = { start: '2026-12-22T06:00:00.000Z', end: '2026-12-22T08:00:00.000Z', label: '2026-12-22 13:00-15:00' };
+    await service.createOrder('hotel-a', { lines: [{ itemId: ITEM_ID, quantity: 2 }] }, { express: true, pickupSlot: slot, now });
+    expect(saved.order[0]).toMatchObject({
+      express: true,
+      subtotal: '100000.00',
+      expressSurcharge: '50000.00',
+      total: '150000.00',
+      pickupTime: '2026-12-22 13:00-15:00',
+    });
+    expect(saved.order[0].promisedAt.toISOString()).toBe('2026-12-22T12:00:00.000Z'); // 19:00 giờ VN
+  });
+
+  it('không chọn khung giờ: hạn lấy đồ = lúc đặt + 30 phút', async () => {
+    const { service, saved } = setup();
+    const now = new Date('2026-12-22T01:00:00Z');
+    await service.createOrder('hotel-a', { lines: [{ itemId: ITEM_ID }] }, { now });
+    expect(saved.order[0].pickupWindowEnd.toISOString()).toBe('2026-12-22T01:30:00.000Z');
+    expect(saved.order[0].express).toBe(false);
+    expect(saved.order[0].total).toBe('50000.00');
+  });
+
+  it('khách sạn tắt giặt nhanh thì chặn', async () => {
+    const { service } = setup();
+    const settings = { ...DEFAULT_LAUNDRY_SETTINGS, express: { ...DEFAULT_LAUNDRY_SETTINGS.express, enabled: false } };
+    await expect(service.createOrder('hotel-a', { lines: [{ itemId: ITEM_ID }] }, { express: true, settings }))
+      .rejects.toThrow('LAUNDRY_EXPRESS_UNAVAILABLE');
+  });
+
+  it('giá giặt nhanh kiểu cũ (serviceType = express) không đặt được nữa', async () => {
+    const { service } = setup({
+      prices: [{ id: 'p-express', itemId: ITEM_ID, serviceType: 'express', price: '90000', currency: 'VND', enabled: true }],
+    });
+    await expect(service.createOrder('hotel-a', { lines: [{ itemId: ITEM_ID, priceId: 'p-express' }] }))
+      .rejects.toThrow('LAUNDRY_SERVICE_TYPE_INVALID');
+  });
+});
+
+describe('Luật chuyển trạng thái (B2)', () => {
+  it('chỉ đi tiến, được nhảy bước, huỷ khi chưa kết thúc', () => {
+    expect(canTransitionLaundryStatus('submitted', 'accepted')).toBe(true);
+    expect(canTransitionLaundryStatus('accepted', 'processing')).toBe(true);
+    expect(canTransitionLaundryStatus('processing', 'accepted')).toBe(false);
+    expect(canTransitionLaundryStatus('ready', 'cancelled')).toBe(true);
+    expect(canTransitionLaundryStatus('completed', 'cancelled')).toBe(false);
+    expect(canTransitionLaundryStatus('cancelled', 'submitted')).toBe(false);
+  });
+
+  function transitionSetup(order: Record<string, any>) {
+    const stored: Record<string, any> = { id: 'order-1', hotelId: 'hotel-a', metadata: {}, ...order };
+    const logs: any[] = [];
+    const lockedFind = jest.fn(async (_query: any) => stored);
+    const manager = {
+      transaction: jest.fn(async (fn: any) => fn({
+        getRepository: (entity: any) => entity === LaundryOrder
+          ? { findOne: lockedFind, save: jest.fn(async (v: any) => Object.assign(stored, v)) }
+          : { create: (v: any) => v, save: jest.fn(async (v: any) => logs.push(v)) },
+      })),
+    };
+    const orderRepo = { manager, findOne: jest.fn(async () => stored) };
+    const repo = { find: jest.fn(async () => []) };
+    const service = new LaundryService({} as any, {} as any, {} as any, orderRepo as any, repo as any, repo as any);
+    return { service, stored, logs, lockedFind };
+  }
+
+  it('đổi trạng thái trong transaction có khoá dòng và ghi log', async () => {
+    const { service, stored, logs, lockedFind } = transitionSetup({ status: 'accepted' });
+    const result = await service.transitionOrderStatus('hotel-a', 'order-1', 'inspected', { note: 'đủ 5 món', actor: 'staff' });
+    expect(lockedFind.mock.calls[0][0]).toMatchObject({ lock: { mode: 'pessimistic_write' } });
+    expect(result).toMatchObject({ changed: true, previousStatus: 'accepted' });
+    expect(stored.status).toBe('inspected');
+    expect(logs[0]).toMatchObject({ fromStatus: 'accepted', toStatus: 'inspected' });
+  });
+
+  it('chặn lùi bước và huỷ order đã thu tiền', async () => {
+    const back = transitionSetup({ status: 'processing' });
+    await expect(back.service.transitionOrderStatus('hotel-a', 'order-1', 'accepted')).rejects.toThrow('LAUNDRY_STATUS_TRANSITION_INVALID');
+    const paid = transitionSetup({ status: 'accepted', paymentStatus: 'paid' });
+    await expect(paid.service.transitionOrderStatus('hotel-a', 'order-1', 'cancelled')).rejects.toThrow('LAUNDRY_ORDER_HAS_PAYMENT');
+  });
+
+  it('giữ nguyên trạng thái: không đổi nhưng vẫn lưu ghi chú', async () => {
+    const { service, logs } = transitionSetup({ status: 'processing' });
+    const result = await service.transitionOrderStatus('hotel-a', 'order-1', 'processing', { note: 'thiếu 1 áo' });
+    expect(result.changed).toBe(false);
+    expect(logs[0]).toMatchObject({ fromStatus: 'processing', toStatus: 'processing', note: 'thiếu 1 áo' });
+  });
+
+  it('khách chỉ huỷ được khi order còn mới gửi (kiểm lại trong khoá)', async () => {
+    const { service } = transitionSetup({ status: 'accepted' });
+    await expect(service.transitionOrderStatus('hotel-a', 'order-1', 'cancelled', { onlyFrom: ['submitted'] }))
+      .rejects.toThrow('LAUNDRY_ORDER_CANNOT_CANCEL');
   });
 });

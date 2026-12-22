@@ -1055,6 +1055,140 @@ export default function HotelDetailPage() {
                 </div>
               </div>
 
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 space-y-4">
+                <div>
+                  <p className="text-sm font-medium text-gray-900">Giặt là: giặt nhanh và giờ lấy/trả đồ</p>
+                  <p className="text-xs text-gray-500">Để trống ô nào thì dùng giá trị mặc định ghi trong ô.</p>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="col-span-2 flex items-center gap-2 text-sm text-gray-700">
+                    <input
+                      type="checkbox"
+                      checked={settings.laundry?.express?.enabled ?? true}
+                      onChange={e => setSettings(s => ({
+                        ...s,
+                        laundry: { ...(s.laundry ?? {}), express: { ...(s.laundry?.express ?? {}), enabled: e.target.checked } },
+                      }))}
+                    />
+                    Nhận giặt nhanh
+                  </label>
+                  {([
+                    ['surchargePercent', 'Phụ phí giặt nhanh (%)', 'Mặc định 50'],
+                    ['turnaroundHours', 'Giặt nhanh trả sau (giờ)', 'Mặc định 4'],
+                  ] as const).map(([key, label, placeholder]) => (
+                    <div key={key} className="space-y-1.5">
+                      <Label>{label}</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        placeholder={placeholder}
+                        value={settings.laundry?.express?.[key] ?? ''}
+                        onChange={e => setSettings(s => ({
+                          ...s,
+                          laundry: {
+                            ...(s.laundry ?? {}),
+                            express: { ...(s.laundry?.express ?? {}), [key]: e.target.value === '' ? undefined : Number(e.target.value) },
+                          },
+                        }))}
+                      />
+                    </div>
+                  ))}
+                  {([
+                    ['cutoffTime', 'Giờ chốt nhận đồ trả trong ngày', 'Mặc định 10:00'],
+                    ['returnTime', 'Giờ trả đồ giặt thường', 'Mặc định 18:00'],
+                  ] as const).map(([key, label, placeholder]) => (
+                    <div key={key} className="space-y-1.5">
+                      <Label>{label}</Label>
+                      <Input
+                        type="time"
+                        placeholder={placeholder}
+                        value={settings.laundry?.schedule?.[key] ?? ''}
+                        onChange={e => setSettings(s => ({
+                          ...s,
+                          laundry: {
+                            ...(s.laundry ?? {}),
+                            schedule: { ...(s.laundry?.schedule ?? {}), [key]: e.target.value || undefined },
+                          },
+                        }))}
+                      />
+                    </div>
+                  ))}
+                  <div className="col-span-2 space-y-1.5">
+                    <Label>Khung giờ lấy đồ</Label>
+                    {/* Sửa tự do, tách khung giờ khi rời ô (gõ dấu phẩy không bị mất). */}
+                    <Input
+                      key={(settings.laundry?.schedule?.pickupSlots ?? []).join(',')}
+                      placeholder="Mặc định 07:00-09:00, 09:00-11:00, 13:00-15:00, 17:00-19:00"
+                      defaultValue={(settings.laundry?.schedule?.pickupSlots ?? []).join(', ')}
+                      onBlur={e => setSettings(s => ({
+                        ...s,
+                        laundry: {
+                          ...(s.laundry ?? {}),
+                          schedule: {
+                            ...(s.laundry?.schedule ?? {}),
+                            pickupSlots: e.target.value.trim()
+                              ? e.target.value.split(',').map(slot => slot.trim()).filter(Boolean)
+                              : undefined,
+                          },
+                        },
+                      }))}
+                    />
+                  </div>
+                  {([
+                    ['slotDays', 'Khách chọn trước tối đa (ngày)', 'Mặc định 2'],
+                    ['pickupDueMinutes', 'Không chọn giờ: lấy đồ trong (phút)', 'Mặc định 30'],
+                  ] as const).map(([key, label, placeholder]) => (
+                    <div key={key} className="space-y-1.5">
+                      <Label>{label}</Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        placeholder={placeholder}
+                        value={settings.laundry?.schedule?.[key] ?? ''}
+                        onChange={e => setSettings(s => ({
+                          ...s,
+                          laundry: {
+                            ...(s.laundry ?? {}),
+                            schedule: { ...(s.laundry?.schedule ?? {}), [key]: e.target.value === '' ? undefined : Number(e.target.value) },
+                          },
+                        }))}
+                      />
+                    </div>
+                  ))}
+                  <div className="space-y-1.5">
+                    <Label>Giặt khô cộng thêm (ngày)</Label>
+                    <Input
+                      type="number"
+                      min={0}
+                      placeholder="Mặc định 1"
+                      value={settings.laundry?.schedule?.extraDaysByService?.dry_clean ?? ''}
+                      onChange={e => setSettings(s => ({
+                        ...s,
+                        laundry: {
+                          ...(s.laundry ?? {}),
+                          schedule: {
+                            ...(s.laundry?.schedule ?? {}),
+                            extraDaysByService: {
+                              ...(s.laundry?.schedule?.extraDaysByService ?? {}),
+                              dry_clean: e.target.value === '' ? undefined : Number(e.target.value),
+                            },
+                          },
+                        },
+                      }))}
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 self-end text-sm text-gray-700">
+                    <input
+                      type="checkbox"
+                      checked={settings.laundry?.slaAlerts ?? true}
+                      onChange={e => setSettings(s => ({ ...s, laundry: { ...(s.laundry ?? {}), slaAlerts: e.target.checked } }))}
+                    />
+                    Báo trễ lấy đồ / quá hạn trả
+                  </label>
+                </div>
+                <FieldHint text="Giặt thường: đồ lấy trước giờ chốt được trả trong ngày vào giờ trả, sau giờ chốt trả ngày hôm sau; giặt khô cộng thêm số ngày ở trên. Giặt nhanh: trả sau số giờ cấu hình kể từ cuối khung lấy đồ. Phụ phí và hạn trả được chụp vào order lúc khách đặt." />
+              </div>
+
               <div className="rounded-xl border border-cyan-200 bg-cyan-50/60 p-4 space-y-4">
                 <div className="flex items-center justify-between gap-4">
                   <div>

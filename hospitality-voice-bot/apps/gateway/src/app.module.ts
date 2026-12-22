@@ -92,6 +92,7 @@ import { LaundryController } from './controllers/laundry.controller';
 import { VietqrWebhookController } from './controllers/vietqr-webhook.controller';
 import { VietqrPaymentWebhookService } from './controllers/vietqr-payment-webhook.service';
 import { RestaurantIdleTableService } from './controllers/restaurant-idle-table.service';
+import { LaundrySlaService } from './controllers/laundry-sla.service';
 import { SignageController } from './controllers/signage.controller';
 import { SignageAdminController } from './admin/signage-admin.controller';
 import { ConversationRealtimeGateway } from './controllers/conversation-realtime.gateway';
@@ -161,6 +162,7 @@ import { BotQualityService } from './bot-quality/bot-quality.service';
     ServiceNotificationService,
     VietqrPaymentWebhookService,
     RestaurantIdleTableService,
+    LaundrySlaService,
     ConversationRealtimeGateway,
     RoutingTestService,
     StaffAvailabilityService,

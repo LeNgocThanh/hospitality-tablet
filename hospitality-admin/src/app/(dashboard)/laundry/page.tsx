@@ -8,7 +8,7 @@ import { BarChart3, CreditCard, Plus, RefreshCw, Save, Trash2, WashingMachine } 
 type Tab = 'catalog' | 'orders' | 'bills' | 'reports';
 type LaundryCategory = { id: string; key: string; name: LocalizedText; priority?: number; enabled?: boolean };
 type LaundryItem = { id: string; sku: string; categoryId?: string; name: LocalizedText; enabled?: boolean; available?: boolean };
-type LaundryPrice = { id: string; itemId: string; serviceType: string; price: string; currency: string; enabled?: boolean; expressAvailable?: boolean; expressPrice?: string };
+type LaundryPrice = { id: string; itemId: string; serviceType: string; price: string; currency: string; enabled?: boolean };
 type LaundryOrder = {
   id: string;
   orderCode: string;
@@ -22,6 +22,9 @@ type LaundryOrder = {
   pickupTime?: string;
   deliveryTime?: string;
   note?: string;
+  express?: boolean;
+  expressSurcharge?: string;
+  promisedAt?: string;
   total: string;
   currency: string;
   createdAt: string;
@@ -53,18 +56,30 @@ const SERVICE_TYPES = [
   { value: 'dry_clean', label: 'Giặt khô' },
   { value: 'iron', label: 'Là/Ủi' },
   { value: 'wash_iron', label: 'Giặt + là' },
-  { value: 'express', label: 'Nhanh' },
 ];
+
+/** Giá cũ kiểu "Nhanh" chỉ còn để hiển thị: giặt nhanh giờ là phụ phí % cấp order (cài đặt khách sạn). */
+const LEGACY_SERVICE_LABEL: Record<string, string> = { express: 'Nhanh (kiểu cũ, đã tắt)' };
 
 const ORDER_STATUSES = [
   { value: 'submitted', label: 'Mới gửi' },
-  { value: 'accepted', label: 'Đã nhận' },
-  { value: 'processing', label: 'Đang xử lý' },
-  { value: 'ready', label: 'Sẵn sàng giao' },
-  { value: 'delivered', label: 'Đã giao' },
-  { value: 'completed', label: 'Hoàn thành' },
+  { value: 'accepted', label: 'Đã nhận yêu cầu' },
+  { value: 'inspected', label: 'Đã lấy & kiểm đồ' },
+  { value: 'processing', label: 'Đang giặt' },
+  { value: 'ready', label: 'Giặt xong' },
+  { value: 'delivered', label: 'Đã trả đồ' },
+  { value: 'completed', label: 'Hoàn tất' },
   { value: 'cancelled', label: 'Đã hủy' },
 ];
+
+/** Trạng thái chỉ đi tiến (được nhảy bước); huỷ khi chưa kết thúc. Khớp luật backend. */
+function orderStatusOptions(current: string) {
+  if (['completed', 'cancelled'].includes(current)) return ORDER_STATUSES.filter(status => status.value === current);
+  const sequence = ORDER_STATUSES.filter(status => status.value !== 'cancelled');
+  const index = sequence.findIndex(status => status.value === current);
+  const next = index < 0 ? sequence : sequence.slice(index);
+  return [...next, ORDER_STATUSES.find(status => status.value === 'cancelled')!];
+}
 
 const PAYMENT_STATUSES = [
   { value: 'unpaid', label: 'Chưa thanh toán' },
@@ -134,7 +149,7 @@ export default function LaundryPage() {
   const [reportFilter, setReportFilter] = useState({ from: '', to: '' });
   const [categoryForm, setCategoryForm] = useState({ key: '', nameVi: '', nameEn: '' });
   const [itemForm, setItemForm] = useState({ sku: '', categoryId: '', nameVi: '', nameEn: '' });
-  const [priceForm, setPriceForm] = useState({ itemId: '', serviceType: 'wash', price: '', expressAvailable: false, expressPrice: '' });
+  const [priceForm, setPriceForm] = useState({ itemId: '', serviceType: 'wash', price: '' });
 
   const categoryById = useMemo(() => new Map(categories.map(item => [item.id, item])), [categories]);
   const itemById = useMemo(() => new Map(items.map(item => [item.id, item])), [items]);
@@ -236,10 +251,8 @@ export default function LaundryPage() {
         serviceType: priceForm.serviceType,
         price: priceForm.price,
         currency: 'VND',
-        expressAvailable: priceForm.expressAvailable,
-        expressPrice: priceForm.expressPrice || undefined,
       });
-      setPriceForm({ itemId: '', serviceType: 'wash', price: '', expressAvailable: false, expressPrice: '' });
+      setPriceForm({ itemId: '', serviceType: 'wash', price: '' });
       await loadData();
       setToast({ msg: 'Đã lưu giá giặt là', type: 'success' });
     } catch {
@@ -258,8 +271,18 @@ export default function LaundryPage() {
   }
 
   async function updateOrderStatus(order: LaundryOrder, status: string) {
+    if (status === order.status) return;
     const note = prompt('Ghi chú trạng thái nếu có') ?? undefined;
-    await laundryApi.updateOrderStatus(hotelSlug, order.id, status, note);
+    try {
+      await laundryApi.updateOrderStatus(hotelSlug, order.id, status, note);
+    } catch (err: any) {
+      const code = err?.response?.data?.message;
+      const messages: Record<string, string> = {
+        LAUNDRY_STATUS_TRANSITION_INVALID: 'Trạng thái chỉ được đi tiến.',
+        LAUNDRY_ORDER_HAS_PAYMENT: 'Order đã thu tiền: hoàn tiền trước khi huỷ.',
+      };
+      setToast({ msg: messages[code] ?? (typeof code === 'string' ? code : 'Không đổi được trạng thái'), type: 'error' });
+    }
     await loadData();
   }
 
@@ -384,11 +407,11 @@ function CatalogTab(props: {
   itemById: Map<string, LaundryItem>;
   categoryForm: { key: string; nameVi: string; nameEn: string };
   itemForm: { sku: string; categoryId: string; nameVi: string; nameEn: string };
-  priceForm: { itemId: string; serviceType: string; price: string; expressAvailable: boolean; expressPrice: string };
+  priceForm: { itemId: string; serviceType: string; price: string };
   saving: boolean;
   onCategoryForm: (form: { key: string; nameVi: string; nameEn: string }) => void;
   onItemForm: (form: { sku: string; categoryId: string; nameVi: string; nameEn: string }) => void;
-  onPriceForm: (form: { itemId: string; serviceType: string; price: string; expressAvailable: boolean; expressPrice: string }) => void;
+  onPriceForm: (form: { itemId: string; serviceType: string; price: string }) => void;
   onCreateCategory: () => void;
   onCreateItem: () => void;
   onCreatePrice: () => void;
@@ -445,7 +468,10 @@ function CatalogTab(props: {
       </Card>
 
       <Card className="xl:col-span-2">
-        <CardHeader><CardTitle>Bảng giá theo loại giặt</CardTitle></CardHeader>
+        <CardHeader>
+          <CardTitle>Bảng giá theo loại giặt</CardTitle>
+          <p className="text-xs text-gray-500">Giặt nhanh không nhập giá riêng: là phụ phí % trên giá thường, cấu hình ở Cài đặt khách sạn → Giặt là.</p>
+        </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid gap-2 md:grid-cols-4">
             <Select value={priceForm.itemId} onChange={e => onPriceForm({ ...priceForm, itemId: e.target.value })}>
@@ -463,7 +489,7 @@ function CatalogTab(props: {
             headers={['Loại đồ', 'Dịch vụ', 'Giá', '']}
             rows={prices.map(price => [
               pickText(itemById.get(price.itemId)?.name),
-              SERVICE_TYPES.find(type => type.value === price.serviceType)?.label ?? price.serviceType,
+              SERVICE_TYPES.find(type => type.value === price.serviceType)?.label ?? LEGACY_SERVICE_LABEL[price.serviceType] ?? price.serviceType,
               money(price.price, price.currency),
               <Button key={price.id} variant="ghost" size="icon" onClick={() => onRemove('price', price.id)}><Trash2 className="h-4 w-4 text-red-500" /></Button>,
             ])}
@@ -498,15 +524,25 @@ function OrdersTab({ orders, filter, onFilter, onReload, onStatus }: {
           empty="Chưa có order giặt là"
           headers={['Order', 'Khách/phòng', 'Thời gian', 'Tổng', 'Thanh toán', 'Trạng thái']}
           rows={orders.map(order => [
-            <div key="code"><p className="font-semibold">{order.orderCode}</p><p className="text-xs text-gray-500">{order.id}</p></div>,
+            <div key="code">
+              <p className="font-semibold">{order.orderCode}</p>
+              {order.express ? <Badge variant="warning">Giặt nhanh</Badge> : null}
+            </div>,
             <div key="guest">{order.guestName || 'Khách'}{order.roomNumber ? <p className="text-xs text-gray-500">Phòng {order.roomNumber}</p> : null}</div>,
-            dateTime(order.createdAt),
-            money(order.total, order.currency),
+            <div key="time" className="text-sm">
+              <p>{dateTime(order.createdAt)}</p>
+              {order.pickupTime ? <p className="text-xs text-gray-500">Lấy: {order.pickupTime}</p> : null}
+              {order.promisedAt ? <p className="text-xs text-gray-500">Hạn trả: {dateTime(order.promisedAt)}</p> : null}
+            </div>,
+            <div key="total">
+              {money(order.total, order.currency)}
+              {order.express && Number(order.expressSurcharge ?? 0) > 0 ? <p className="text-xs text-gray-500">gồm phụ phí {money(order.expressSurcharge ?? 0, order.currency)}</p> : null}
+            </div>,
             <Badge key="payment" variant={order.paymentStatus === 'paid' ? 'success' : 'gray'}>{paymentLabel(order.paymentStatus)}</Badge>,
             <div key="status" className="flex items-center gap-2">
               <Badge variant="info">{statusLabel(order.status)}</Badge>
               <Select value={order.status} onChange={e => onStatus(order, e.target.value)} className="w-40">
-                {ORDER_STATUSES.map(status => <option key={status.value} value={status.value}>{status.label}</option>)}
+                {orderStatusOptions(order.status).map(status => <option key={status.value} value={status.value}>{status.label}</option>)}
               </Select>
             </div>,
           ])}

@@ -1,12 +1,13 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, Request, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { IsBoolean, IsIn, IsOptional, IsString } from 'class-validator';
-import { LaundryOrderStatus, LaundryPaymentMethod, LaundryPaymentStatus, LaundryService, LaundryServiceType } from '@app/laundry';
+import { LAUNDRY_ORDER_STATUSES, LAUNDRY_ORDERABLE_SERVICE_TYPES, LaundryOrderStatus, LaundryPaymentMethod, LaundryPaymentStatus, LaundryService, LaundryServiceType } from '@app/laundry';
 import { VietqrService } from '@app/vietqr';
 import { PaymentTransactionStatus } from '@app/vietqr/entities/payment-transaction.entity';
 import { JwtAuthGuard } from '../auth/auth.guard';
 import { PermissionGuard, RequirePermissions } from '../identity/permission.guard';
-import { buildAuditActorLabel } from './audit-actor';
+import { buildAuditActor, buildAuditActorLabel } from './audit-actor';
+import { NotificationsService } from '../notifications/notifications.service';
 
 class LaundryCategoryDto {
   @IsString() key: string;
@@ -31,19 +32,18 @@ class LaundryItemDto {
 class LaundryPriceDto {
   @IsString() itemId: string;
   @IsString()
-  @IsIn(['wash', 'dry_clean', 'iron', 'wash_iron', 'express'])
+  // Giặt nhanh không còn là loại giặt (Q33): là tuỳ chọn của order, phụ phí % trong settings.
+  @IsIn(LAUNDRY_ORDERABLE_SERVICE_TYPES)
   serviceType: LaundryServiceType;
   @IsOptional() price?: string | number;
   @IsOptional() @IsString() currency?: string;
-  @IsOptional() expressAvailable?: boolean;
-  @IsOptional() expressPrice?: string | number;
   @IsOptional() enabled?: boolean;
   @IsOptional() metadata?: Record<string, any>;
 }
 
 class UpdateLaundryOrderStatusDto {
   @IsString()
-  @IsIn(['submitted', 'accepted', 'processing', 'ready', 'delivered', 'completed', 'cancelled'])
+  @IsIn(LAUNDRY_ORDER_STATUSES)
   status: LaundryOrderStatus;
   @IsOptional() @IsString() note?: string;
 }
@@ -74,6 +74,7 @@ export class LaundryAdminController {
   constructor(
     private readonly laundry: LaundryService,
     private readonly vietqr: VietqrService,
+    private readonly notifications: NotificationsService,
   ) {}
 
   @Get('categories')
@@ -206,11 +207,12 @@ export class LaundryAdminController {
       const detail = settlement.shortfall > 0
         ? `Chấp nhận thiếu ${settlement.shortfall} ${order.currency}`
         : settlement.overpaid > 0 ? `Khách chuyển thừa ${settlement.overpaid} ${order.currency}, cần hoàn` : '';
-      await this.laundry.updatePaymentStatus(slug, order.id, 'paid', {
+      const paidOrder = await this.laundry.updatePaymentStatus(slug, order.id, 'paid', {
         method: 'qr',
         reference: transaction.providerTransactionId || transaction.reference,
         note: [dto.note || transaction.note, detail].filter(Boolean).join(' · ') || undefined,
       }, actor);
+      this.notifyPayment(paidOrder, buildAuditActor(req.user));
     }
     return { ...transaction, orderMarkedPaid: settlement.markPaid, shortfall: settlement.shortfall, overpaid: settlement.overpaid };
   }
@@ -224,26 +226,47 @@ export class LaundryAdminController {
   @Patch('orders/:id/status')
   @RequirePermissions('miniapp:laundry:status:update')
   @ApiOperation({ summary: 'Cập nhật trạng thái order giặt là' })
-  updateOrderStatus(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: UpdateLaundryOrderStatusDto, @Request() req: any) {
-    return this.laundry.updateOrderStatus(slug, id, dto.status, dto.note, buildAuditActorLabel(req.user));
+  async updateOrderStatus(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: UpdateLaundryOrderStatusDto, @Request() req: any) {
+    const result = await this.laundry.transitionOrderStatus(slug, id, dto.status, { note: dto.note, actor: buildAuditActorLabel(req.user) });
+    if (result.changed) {
+      this.notifications.notifyLaundryOrderEvent({
+        eventType: dto.status === 'cancelled' ? 'laundry_order.cancelled' : 'laundry_order.status_changed',
+        order: result.order,
+        status: result.order.status,
+        previousStatus: result.previousStatus,
+        actor: buildAuditActor(req.user),
+      }).catch(() => {});
+    }
+    return result.order;
   }
 
   @Patch('orders/:id/payment-status')
   @RequirePermissions('miniapp:laundry:payment:update')
   @ApiOperation({ summary: 'Cập nhật thanh toán bill giặt là' })
-  updatePaymentStatus(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: UpdateLaundryPaymentStatusDto, @Request() req: any) {
-    return this.laundry.updatePaymentStatus(slug, id, dto.paymentStatus, {
+  async updatePaymentStatus(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: UpdateLaundryPaymentStatusDto, @Request() req: any) {
+    const order = await this.laundry.updatePaymentStatus(slug, id, dto.paymentStatus, {
       method: dto.method,
       reference: dto.reference,
       note: dto.note,
     }, buildAuditActorLabel(req.user));
+    this.notifyPayment(order, buildAuditActor(req.user));
+    return order;
+  }
+
+  private notifyPayment(order: any, actor: any) {
+    this.notifications.notifyLaundryOrderEvent({
+      eventType: `laundry_order.payment.${order.paymentStatus ?? 'updated'}`,
+      order,
+      status: order.status,
+      paymentStatus: order.paymentStatus,
+      actor,
+    }).catch(() => {});
   }
 
   private pricePayload(dto: LaundryPriceDto) {
     return {
       ...dto,
       price: dto.price !== undefined ? String(dto.price) : undefined,
-      expressPrice: dto.expressPrice !== undefined ? String(dto.expressPrice) : undefined,
     };
   }
 }

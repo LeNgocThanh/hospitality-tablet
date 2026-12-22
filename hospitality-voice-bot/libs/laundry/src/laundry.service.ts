@@ -1,7 +1,10 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import {
+  LAUNDRY_ORDER_STATUS_SEQUENCE,
+  LAUNDRY_ORDERABLE_SERVICE_TYPES,
+  LAUNDRY_TERMINAL_STATUSES,
   LaundryCategory,
   LaundryItem,
   LaundryOrder,
@@ -20,6 +23,13 @@ import {
   legacyLaundryOrderCode,
   verifyLaundryGuestToken,
 } from './laundry-utils';
+import {
+  computePromisedAt,
+  DEFAULT_LAUNDRY_SETTINGS,
+  expressSurchargeAmount,
+  LaundryOrderingSettings,
+  LaundryPickupSlot,
+} from './laundry-schedule';
 
 type LaundryOrderLineInput = { itemId: string; priceId?: string; serviceType?: LaundryServiceType; quantity?: number; note?: string };
 
@@ -46,6 +56,25 @@ export function normalizeLaundryQuantity(value: unknown) {
   return quantity;
 }
 
+export type CreateLaundryOrderOptions = {
+  /** Giặt nhanh (Q33). */
+  express?: boolean;
+  /** Khung giờ lấy đồ đã kiểm hợp lệ (Q34); không có thì lấy đồ sớm nhất có thể. */
+  pickupSlot?: LaundryPickupSlot | null;
+  settings?: LaundryOrderingSettings;
+  timeZone?: string;
+  now?: Date;
+};
+
+/** Chỉ đi tiến (được nhảy bước); huỷ được từ trạng thái chưa kết thúc. */
+export function canTransitionLaundryStatus(from: LaundryOrderStatus, to: LaundryOrderStatus) {
+  if (LAUNDRY_TERMINAL_STATUSES.includes(from)) return false;
+  if (to === 'cancelled') return true;
+  const fromIndex = LAUNDRY_ORDER_STATUS_SEQUENCE.indexOf(from);
+  const toIndex = LAUNDRY_ORDER_STATUS_SEQUENCE.indexOf(to);
+  return fromIndex >= 0 && toIndex > fromIndex;
+}
+
 function isUniqueViolation(err: any) {
   return err?.code === '23505' || err?.driverError?.code === '23505';
 }
@@ -58,7 +87,9 @@ function maskPhone(phone?: string | null) {
 }
 
 @Injectable()
-export class LaundryService {
+export class LaundryService implements OnModuleInit {
+  private readonly logger = new Logger(LaundryService.name);
+
   constructor(
     @InjectRepository(LaundryCategory) private readonly categoryRepo: Repository<LaundryCategory>,
     @InjectRepository(LaundryItem) private readonly itemRepo: Repository<LaundryItem>,
@@ -67,6 +98,25 @@ export class LaundryService {
     @InjectRepository(LaundryOrderLine) private readonly lineRepo: Repository<LaundryOrderLine>,
     @InjectRepository(LaundryStatusLog) private readonly logRepo: Repository<LaundryStatusLog>,
   ) {}
+
+  /**
+   * Đợt 2a (Q33): giặt nhanh thành tuỳ chọn của order. Giá cũ có `serviceType = 'express'` bị tắt
+   * (ghi lý do vào metadata) để khách không chọn được nữa; order cũ giữ nguyên.
+   */
+  async onModuleInit() {
+    try {
+      const legacy = await this.priceRepo.find({ where: { serviceType: 'express', enabled: true } });
+      for (const price of legacy) {
+        await this.priceRepo.update({ id: price.id }, {
+          enabled: false,
+          metadata: { ...(price.metadata ?? {}), disabledReason: 'express_is_order_option', disabledAt: new Date().toISOString() } as any,
+        });
+      }
+      if (legacy.length) this.logger.log(`Đã tắt ${legacy.length} giá giặt nhanh kiểu cũ (giặt nhanh giờ là tuỳ chọn của order).`);
+    } catch (err: any) {
+      this.logger.warn(`Không chuyển được giá giặt nhanh cũ: ${err?.message}`);
+    }
+  }
 
   listCategories(hotelId: string) {
     return this.categoryRepo.find({ where: { hotelId }, order: { priority: 'ASC', createdAt: 'DESC' } });
@@ -154,12 +204,17 @@ export class LaundryService {
     const [categories, items, prices] = await Promise.all([
       this.categoryRepo.find({ where: { hotelId, enabled: true }, order: { priority: 'ASC', createdAt: 'DESC' } }),
       this.itemRepo.find({ where: { hotelId, enabled: true, available: true }, order: { createdAt: 'DESC' } }),
-      this.priceRepo.find({ where: { hotelId, enabled: true }, order: { createdAt: 'DESC' } }),
+      this.priceRepo.find({ where: { hotelId, enabled: true, serviceType: In(LAUNDRY_ORDERABLE_SERVICE_TYPES) }, order: { createdAt: 'DESC' } }),
     ]);
     return { categories, items, prices };
   }
 
-  async createOrder(hotelId: string, data: Partial<LaundryOrder> & { lines?: LaundryOrderLineInput[] }) {
+  async createOrder(hotelId: string, data: Partial<LaundryOrder> & { lines?: LaundryOrderLineInput[] }, options: CreateLaundryOrderOptions = {}) {
+    const settings = options.settings ?? DEFAULT_LAUNDRY_SETTINGS;
+    const timeZone = options.timeZone || 'Asia/Ho_Chi_Minh';
+    const now = options.now ?? new Date();
+    const express = options.express === true;
+    if (express && !settings.express.enabled) throw new BadRequestException('LAUNDRY_EXPRESS_UNAVAILABLE');
     const inputLines = data.lines ?? [];
     if (!inputLines.length) throw new BadRequestException('LAUNDRY_ORDER_EMPTY');
     if (inputLines.length > LAUNDRY_MAX_ORDER_LINES) throw new BadRequestException('LAUNDRY_ORDER_TOO_MANY_LINES');
@@ -178,10 +233,11 @@ export class LaundryService {
       const price = line.priceId ? pricesById.get(line.priceId) : pricesByItemAndType.get(`${line.itemId}:${line.serviceType ?? 'wash'}`);
       if (!price || price.itemId !== item.id) throw new BadRequestException('LAUNDRY_PRICE_NOT_FOUND');
       const quantity = normalizeLaundryQuantity(line.quantity);
-      const serviceType = line.serviceType ?? price.serviceType;
-      const unitPrice = serviceType === 'express' && price.expressAvailable && price.expressPrice
-        ? Number(price.expressPrice)
-        : Number(price.price);
+      const serviceType = price.serviceType;
+      // Giá giặt nhanh kiểu cũ (serviceType = 'express') không còn đặt được (Q33).
+      if (!LAUNDRY_ORDERABLE_SERVICE_TYPES.includes(serviceType)) throw new BadRequestException('LAUNDRY_SERVICE_TYPE_INVALID');
+      if (line.serviceType && line.serviceType !== serviceType) throw new BadRequestException('LAUNDRY_PRICE_NOT_FOUND');
+      const unitPrice = Number(price.price);
       if (!Number.isFinite(unitPrice) || unitPrice < 0) throw new BadRequestException('LAUNDRY_PRICE_INVALID');
       const lineTotal = quantity * unitPrice;
       return { input: line, item, price, quantity, serviceType, unitPrice, lineTotal };
@@ -190,6 +246,19 @@ export class LaundryService {
     if (currencies.size > 1) throw new BadRequestException('LAUNDRY_ORDER_MIXED_CURRENCY');
     const currency = builtLines[0].price.currency || 'VND';
     const subtotal = builtLines.reduce((sum, line) => sum + line.lineTotal, 0);
+    const expressSurcharge = express ? expressSurchargeAmount(subtotal, settings.express.surchargePercent, currency) : 0;
+    const pickupStart = options.pickupSlot ? new Date(options.pickupSlot.start) : now;
+    const pickupEnd = options.pickupSlot
+      ? new Date(options.pickupSlot.end)
+      : new Date(now.getTime() + settings.schedule.pickupDueMinutes * 60_000);
+    const promisedAt = computePromisedAt({
+      settings,
+      timeZone,
+      pickupStart,
+      pickupEnd,
+      express,
+      serviceTypes: builtLines.map(line => line.serviceType),
+    });
 
     const persist = (orderCode: string) => this.orderRepo.manager.transaction(async manager => {
       const orderRepo = manager.getRepository(LaundryOrder);
@@ -202,16 +271,22 @@ export class LaundryService {
         guestName: data.guestName,
         guestPhone: data.guestPhone,
         roomNumber: data.roomNumber,
-        pickupTime: data.pickupTime,
-        deliveryTime: data.deliveryTime,
+        pickupTime: options.pickupSlot?.label,
         note: data.note,
         subtotal: subtotal.toFixed(2),
-        total: subtotal.toFixed(2),
+        express,
+        expressSurcharge: expressSurcharge.toFixed(2),
+        total: (subtotal + expressSurcharge).toFixed(2),
+        pickupWindowStart: pickupStart,
+        pickupWindowEnd: pickupEnd,
+        promisedAt,
         currency,
         paymentStatus: 'unpaid',
         metadata: {
           ...(data.metadata ?? {}),
-          snapshotVersion: 1,
+          snapshotVersion: 2,
+          expressSurchargePercent: express ? settings.express.surchargePercent : undefined,
+          pickupSlotSelected: Boolean(options.pickupSlot),
           itemCount: builtLines.reduce((sum, line) => sum + line.quantity, 0),
         },
       }));
@@ -318,7 +393,9 @@ export class LaundryService {
   async cancelGuestOrder(hotelId: string, id: string, actor: LaundryGuestActor & { reason?: string } = {}) {
     const order = await this.getGuestOrder(hotelId, id, actor);
     if (order.status !== 'submitted') throw new BadRequestException('LAUNDRY_ORDER_CANNOT_CANCEL');
-    return this.updateOrderStatus(hotelId, id, 'cancelled', actor.reason, 'guest');
+    // Kiểm lại trong transaction có khoá dòng: staff có thể vừa nhận order.
+    const result = await this.transitionOrderStatus(hotelId, id, 'cancelled', { note: actor.reason, actor: 'guest', onlyFrom: ['submitted'] });
+    return result.order;
   }
 
   listOrders(hotelId: string, query: { status?: LaundryOrderStatus; from?: string; to?: string } = {}) {
@@ -373,7 +450,7 @@ export class LaundryService {
 
   async listStaffOrdersInbox(hotelId: string, query: { statusGroup?: 'active' | 'ended' | 'all'; limit?: number } = {}) {
     const statusGroup = query.statusGroup ?? 'active';
-    const activeStatuses: LaundryOrderStatus[] = ['submitted', 'accepted', 'processing', 'ready', 'delivered'];
+    const activeStatuses: LaundryOrderStatus[] = ['submitted', 'accepted', 'inspected', 'processing', 'ready', 'delivered'];
     const endedStatuses: LaundryOrderStatus[] = ['completed', 'cancelled'];
     const qb = this.orderRepo.createQueryBuilder('order').where('order.hotelId = :hotelId', { hotelId });
     if (statusGroup === 'active') qb.andWhere('order.status IN (:...statuses)', { statuses: activeStatuses });
@@ -437,20 +514,87 @@ export class LaundryService {
     };
   }
 
+  /**
+   * Đổi trạng thái theo luật chỉ đi tiến (B2), chạy trong transaction có khoá dòng.
+   * - Huỷ được từ trạng thái chưa kết thúc; order đã thu tiền phải hoàn trước (`LAUNDRY_ORDER_HAS_PAYMENT`).
+   * - `onlyFrom`: giới hạn trạng thái xuất phát (khách chỉ huỷ được order mới gửi).
+   * - Gửi lại đúng trạng thái hiện tại: không đổi trạng thái (`changed: false`), chỉ lưu ghi chú nếu có.
+   */
+  async transitionOrderStatus(
+    hotelId: string,
+    id: string,
+    status: LaundryOrderStatus,
+    input: { note?: string; actor?: string; metadataPatch?: Record<string, any>; onlyFrom?: LaundryOrderStatus[] } = {},
+  ) {
+    const result = await this.orderRepo.manager.transaction(async manager => {
+      const orderRepo = manager.getRepository(LaundryOrder);
+      const logRepo = manager.getRepository(LaundryStatusLog);
+      const order = await orderRepo.findOne({ where: { id, hotelId }, lock: { mode: 'pessimistic_write' } });
+      if (!order) throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
+      const previous = order.status;
+      if (previous === status) {
+        // Giữ nguyên trạng thái nhưng có ghi chú (ví dụ báo cáo nhanh "thiếu 1 áo"): chỉ ghi vào timeline.
+        if (input.note || input.metadataPatch) {
+          order.metadata = { ...(order.metadata ?? {}), ...(input.metadataPatch ?? {}), lastStatusNote: input.note ?? order.metadata?.lastStatusNote };
+          await orderRepo.save(order);
+          if (input.note) await logRepo.save(logRepo.create({ hotelId, orderId: id, fromStatus: previous, toStatus: status, actor: input.actor, note: input.note }));
+        }
+        return { changed: false, previousStatus: previous };
+      }
+      if (input.onlyFrom && !input.onlyFrom.includes(previous)) throw new BadRequestException('LAUNDRY_ORDER_CANNOT_CANCEL');
+      if (!canTransitionLaundryStatus(previous, status)) throw new BadRequestException('LAUNDRY_STATUS_TRANSITION_INVALID');
+      if (status === 'cancelled' && order.paymentStatus === 'paid') throw new BadRequestException('LAUNDRY_ORDER_HAS_PAYMENT');
+      order.status = status;
+      order.metadata = {
+        ...(order.metadata ?? {}),
+        ...(input.metadataPatch ?? {}),
+        lastStatusNote: input.note,
+        lastStatusActor: input.actor,
+        lastStatusAt: new Date().toISOString(),
+        [`${status}At`]: new Date().toISOString(),
+      };
+      await orderRepo.save(order);
+      await logRepo.save(logRepo.create({ hotelId, orderId: id, fromStatus: previous, toStatus: status, actor: input.actor, note: input.note }));
+      return { changed: true, previousStatus: previous };
+    });
+    return { ...result, order: await this.getOrder(hotelId, id) };
+  }
+
+  /** Giữ chữ ký cũ cho các chỗ gọi chỉ cần order sau khi đổi. */
   async updateOrderStatus(hotelId: string, id: string, status: LaundryOrderStatus, note?: string, actor?: string, metadataPatch?: Record<string, any>) {
-    const order = await this.orderRepo.findOne({ where: { id, hotelId } });
-    if (!order) throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
-    const previous = order.status;
-    order.status = status;
-    order.metadata = {
-      ...(order.metadata ?? {}),
-      ...(metadataPatch ?? {}),
-      lastStatusNote: note,
-      lastStatusActor: actor,
-      lastStatusAt: new Date().toISOString(),
-    };
-    const saved = await this.orderRepo.save(order);
-    await this.logRepo.save(this.logRepo.create({ hotelId, orderId: id, fromStatus: previous, toStatus: status, actor, note }));
-    return this.getOrder(hotelId, saved.id);
+    const { order } = await this.transitionOrderStatus(hotelId, id, status, { note, actor, metadataPatch });
+    return order;
+  }
+
+  // ─── Cảnh báo trễ (B8) ──────────────────────────────────────────────────────
+
+  /** Order chưa lấy đồ khi đã hết khung giờ lấy, chưa cảnh báo. */
+  listPickupOverdueOrders(now: Date, limit = 100) {
+    return this.orderRepo.createQueryBuilder('order')
+      .where('order.status IN (:...statuses)', { statuses: ['submitted', 'accepted'] })
+      .andWhere('order.pickupWindowEnd IS NOT NULL AND order.pickupWindowEnd < :now', { now })
+      .andWhere("(order.metadata ->> 'pickupOverdueWarnedAt') IS NULL")
+      .orderBy('order.pickupWindowEnd', 'ASC')
+      .limit(limit)
+      .getMany();
+  }
+
+  /** Order quá hạn trả mà chưa trả đồ, chưa cảnh báo. */
+  listDeliveryOverdueOrders(now: Date, limit = 100) {
+    return this.orderRepo.createQueryBuilder('order')
+      .where('order.status IN (:...statuses)', { statuses: ['submitted', 'accepted', 'inspected', 'processing', 'ready'] })
+      .andWhere('order.promisedAt IS NOT NULL AND order.promisedAt < :now', { now })
+      .andWhere("(order.metadata ->> 'deliveryOverdueWarnedAt') IS NULL")
+      .orderBy('order.promisedAt', 'ASC')
+      .limit(limit)
+      .getMany();
+  }
+
+  /** Đánh dấu đã cảnh báo, không đổi `updatedAt` (để không đẩy order lên đầu danh sách). */
+  async markOrderWarned(order: LaundryOrder, key: 'pickupOverdueWarnedAt' | 'deliveryOverdueWarnedAt', at: Date) {
+    await this.orderRepo.update(
+      { id: order.id, hotelId: order.hotelId },
+      { metadata: { ...(order.metadata ?? {}), [key]: at.toISOString() } as any, updatedAt: order.updatedAt },
+    );
   }
 }

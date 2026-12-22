@@ -159,6 +159,26 @@ Còn tồn (ngoài phạm vi đợt 1, ghi lại để không quên):
   - cron cảnh báo khi chưa lấy đồ sau X phút hoặc quá `promisedAt`.
 - Service Registry (B7, Q37): dịch vụ Giặt là mở thẳng mini-app, bỏ form và submission riêng.
 
+#### Tiến độ 2a (2026-12-22, nhánh `fix/laundry-2a`) – đã làm xong
+
+| Mục | Đã làm | File chính |
+| --- | --- | --- |
+| B2 | Trạng thái: `submitted → accepted → inspected → processing → ready → delivered → completed`, chỉ đi tiến (được nhảy bước), huỷ khi chưa kết thúc. Order đã thu tiền thì không huỷ được (`LAUNDRY_ORDER_HAS_PAYMENT`). Đổi trạng thái chạy trong transaction, khoá dòng. Khách chỉ huỷ được order `submitted`, kiểm lại trong khoá. Gửi lại đúng trạng thái hiện tại chỉ lưu ghi chú (báo cáo nhanh "thiếu 1 áo"). Bảng trạng thái `laundry_order` có trong status catalog. | `laundry.service.ts` `transitionOrderStatus`, `hotel.service.ts` |
+| B4 / Q33 | Giặt nhanh là cờ `express` của order: phụ phí % (mặc định 50%) trên tiền giặt, lưu `expressSurcharge`. Không còn loại giặt `express` và giá giặt nhanh từng món: giá cũ kiểu này bị tắt khi khởi động (ghi `metadata.disabledReason`), admin không tạo được nữa. | `laundry-schedule.ts`, `laundry.service.ts` |
+| B3 / Q34 | Settings `laundry.express` và `laundry.schedule`: khung giờ lấy đồ, giờ chốt, giờ trả, số ngày cho chọn trước, số ngày cộng thêm theo loại giặt (giặt khô +1), thời gian lấy đồ khi không chọn giờ. Catalog trả `ordering` (khung giờ còn chọn được, theo giờ khách sạn). Order lưu `pickupWindowStart/End` và `promisedAt` (hạn trả do backend tính). | `laundry-schedule.ts`, `laundry.controller.ts`, admin cài đặt khách sạn |
+| B5 | Thông báo `laundry_order.submitted`, `.cancelled`, `.status_changed`, `.payment.<trạng thái>` từ mini-app, staff web/mobile, báo cáo nhanh, admin và webhook VietQR. Không có rule thì gửi bộ phận buồng phòng. | `notifications.service.ts` `notifyLaundryOrderEvent` |
+| B8 | Cron 5 phút: `laundry_order.pickup_overdue` (hết khung lấy đồ mà chưa lấy) và `laundry_order.overdue` (quá `promisedAt` mà chưa trả), mỗi order báo một lần. Tắt bằng `laundry.slaAlerts = false`. | `laundry-sla.service.ts` |
+| B7 / Q37 | Dịch vụ "Giặt là" trong Service Registry có CTA `mini_app` → bot và tablet mở thẳng mini-app; route submit form từ chối (`SERVICE_OPENS_MINI_APP`). Bản ghi cũ dùng CTA form được chuyển khi khởi động. Tablet không hiện ô trùng. | `hotel.service.ts`, `orchestrator.service.ts`, tablet |
+| Giao diện | Mini-app: chọn khung giờ lấy đồ, bật giặt nhanh, xem phụ phí và hạn trả, báo lỗi rõ. Admin: trạng thái chỉ đi tiến, cột giặt nhanh/hạn trả, bỏ giá giặt nhanh, cài đặt giờ/giặt nhanh, sự kiện thông báo mới. Staff web/mobile: trạng thái chỉ đi tiến, nhãn mới, thẻ việc hiện giặt nhanh + hạn trả (quá hạn tô đỏ). Mobile "nhận việc" chuyển sang `accepted` thay vì nhảy thẳng `processing`. | các app |
+
+Test: `laundry-schedule.spec.ts`, `laundry.service.spec.ts` (giặt nhanh, hạn trả, luật trạng thái), `laundry-sla.service.spec.ts`.
+
+Để lại cho phần sau:
+- Trạng thái `awaiting_guest` (khách xác nhận giá mới) làm cùng bước kiểm đồ ở 2c; `inspected` hiện chỉ là bước staff tự chuyển.
+- Huỷ order đã thu tiền phải hoàn trước: luồng hoàn tiền thật làm ở 2b (sổ giao dịch).
+- Webhook vẫn đánh dấu `paid` cho order đã huỷ nếu tiền về đủ: xử lý ở 2b.
+- Đổi cài đặt giờ/giặt nhanh chỉ áp dụng cho order mới (phụ phí và hạn trả được chụp vào order).
+
 **2b. Sổ giao dịch dịch vụ dùng chung và bộ tính phí/thuế** (Q35, Q36; ảnh hưởng cả restaurant)
 - Bảng dùng chung cho mọi dịch vụ có tiền: laundry trước, transport sau, restaurant chuyển dần.
   - Mỗi dòng có: loại dịch vụ, id đơn, phòng, loại dòng (thu / hoàn / điều chỉnh / ghi vào phòng), số tiền thật, phương thức, mã tham chiếu, người làm.

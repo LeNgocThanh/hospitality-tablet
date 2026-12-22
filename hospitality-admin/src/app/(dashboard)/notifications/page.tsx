@@ -47,6 +47,14 @@ const eventOptions = [
   'dining_payment.needs_review',
   'dining_payment.refunded',
   'dining_table.idle',
+  'laundry_order.submitted',
+  'laundry_order.cancelled',
+  'laundry_order.status_changed',
+  'laundry_order.payment.paid',
+  'laundry_order.payment.unpaid',
+  'laundry_order.payment.refunded',
+  'laundry_order.pickup_overdue',
+  'laundry_order.overdue',
 ];
 
 const emptyRuleForm = {
@@ -392,6 +400,7 @@ export default function NotificationsPage() {
                     <Select value={ruleForm.sourceType} onChange={event => setRuleForm({ ...ruleForm, sourceType: event.target.value })}>
                       <option value="service_submission">Service submission</option>
                       <option value="food_order">Food order</option>
+                      <option value="laundry_order">Laundry order</option>
                     </Select>
                   </div>
                   <div>

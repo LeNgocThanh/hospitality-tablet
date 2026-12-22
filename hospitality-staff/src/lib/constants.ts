@@ -1,6 +1,16 @@
 export const SERVICE_STATUSES = ['submitted', 'acknowledged', 'processing', 'sent', 'completed', 'cancelled', 'failed'];
 export const ORDER_STATUSES = ['submitted', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'];
-export const LAUNDRY_STATUSES = ['submitted', 'accepted', 'processing', 'ready', 'delivered', 'completed', 'cancelled'];
+export const LAUNDRY_STATUSES = ['submitted', 'accepted', 'inspected', 'processing', 'ready', 'delivered', 'completed', 'cancelled'];
+export const LAUNDRY_STATUS_LABEL: Record<string, string> = {
+  submitted: 'Mới gửi',
+  accepted: 'Đã nhận yêu cầu',
+  inspected: 'Đã lấy & kiểm đồ',
+  processing: 'Đang giặt',
+  ready: 'Giặt xong',
+  delivered: 'Đã trả đồ',
+  completed: 'Hoàn tất',
+  cancelled: 'Đã hủy',
+};
 export const TRANSPORT_STATUSES = ['submitted', 'checking', 'quote_pending', 'quoted', 'quote_rejected', 'guest_confirmed', 'partner_confirmed', 'scheduled', 'in_progress', 'completed', 'cancelled', 'no_show'];
 export const MAINTENANCE_STATUSES = ['submitted', 'triaged', 'inspection_started', 'inspected', 'approval_required', 'approved', 'rejected', 'accepted', 'inspecting', 'repair_started', 'waiting_parts', 'fixing', 'repaired', 'verification_required', 'resolved', 'verified', 'completed', 'cancelled', 'cannot_access_room', 'duplicate', 'external_vendor_required', 'on_hold'];
 export const MAINTENANCE_STAGES = ['triage', 'inspection', 'approval', 'repair', 'parts', 'verification', 'completion', 'general'];

@@ -27,6 +27,7 @@ import {
   RUNTIME_TABLE_CODE,
   type LaundryItem,
   type LaundryOrder,
+  type LaundryOrdering,
   type LaundryPrice,
   type LaundryVietqrPayment,
   laundryApi,
@@ -47,22 +48,40 @@ const SERVICE_LABEL: Record<string, string> = {
   dry_clean: 'Giặt khô',
   iron: 'Là/Ủi',
   wash_iron: 'Giặt + là',
+  // Chỉ còn ở order cũ: giặt nhanh giờ là tuỳ chọn của cả order.
   express: 'Nhanh',
 };
 
 const STATUS_LABEL: Record<string, string> = {
   submitted: 'Mới gửi',
-  accepted: 'Đã nhận',
-  processing: 'Đang xử lý',
-  ready: 'Sẵn sàng giao',
-  delivered: 'Đã giao',
-  completed: 'Hoàn thành',
+  accepted: 'Đã nhận yêu cầu',
+  inspected: 'Đã lấy & kiểm đồ',
+  processing: 'Đang giặt',
+  ready: 'Giặt xong',
+  delivered: 'Đã trả đồ',
+  completed: 'Hoàn tất',
   cancelled: 'Đã hủy',
 };
+
+/** Lỗi backend → câu báo cho khách. */
+const ERROR_MESSAGE: Record<string, string> = {
+  LAUNDRY_PICKUP_SLOT_INVALID: 'Khung giờ lấy đồ đã qua hoặc không còn. Vui lòng chọn lại.',
+  LAUNDRY_EXPRESS_UNAVAILABLE: 'Khách sạn hiện không nhận giặt nhanh.',
+  LAUNDRY_ITEM_UNAVAILABLE: 'Có món vừa ngừng nhận giặt. Vui lòng xoá khỏi giỏ.',
+  LAUNDRY_PRICE_NOT_FOUND: 'Bảng giá vừa thay đổi. Vui lòng tải lại.',
+  LAUNDRY_SERVICE_TYPE_INVALID: 'Bảng giá vừa thay đổi. Vui lòng tải lại.',
+  LAUNDRY_ORDER_CANNOT_CANCEL: 'Bộ phận giặt là đã nhận yêu cầu, không huỷ được nữa. Vui lòng gọi lễ tân.',
+};
+
+function errorMessage(error: any, fallback: string) {
+  const code = error?.response?.data?.message;
+  return (typeof code === 'string' && ERROR_MESSAGE[code]) || fallback;
+}
 
 const STATUS_CLASS: Record<string, string> = {
   submitted: 'border-blue-200 bg-blue-50 text-blue-700',
   accepted: 'border-indigo-200 bg-indigo-50 text-indigo-700',
+  inspected: 'border-violet-200 bg-violet-50 text-violet-700',
   processing: 'border-amber-200 bg-amber-50 text-amber-700',
   ready: 'border-emerald-200 bg-emerald-50 text-emerald-700',
   delivered: 'border-cyan-200 bg-cyan-50 text-cyan-700',
@@ -148,6 +167,10 @@ export default function App() {
   const [vietqrByOrderId, setVietqrByOrderId] = useState<Record<string, VietqrState>>({});
   const [toast, setToast] = useState<Toast | null>(null);
   const [lastOrderCode, setLastOrderCode] = useState('');
+  const [ordering, setOrdering] = useState<LaundryOrdering | null>(null);
+  const [express, setExpress] = useState(false);
+  /** Rỗng = lấy đồ sớm nhất có thể. */
+  const [pickupSlotStart, setPickupSlotStart] = useState('');
 
   const pricesByItem = useMemo(() => {
     return prices.reduce<Record<string, LaundryPrice[]>>((acc, price) => {
@@ -164,7 +187,11 @@ export default function App() {
   }, [cart]);
 
   const totalQuantity = cart.reduce((sum, line) => sum + line.quantity, 0);
-  const total = cart.reduce((sum, line) => sum + Number(line.price.price) * line.quantity, 0);
+  const subtotal = cart.reduce((sum, line) => sum + Number(line.price.price) * line.quantity, 0);
+  const expressOn = express && Boolean(ordering?.express.enabled);
+  // Ước tính để khách xem trước; số chính xác do backend tính.
+  const expressSurcharge = expressOn ? Math.round((subtotal * (ordering?.express.surchargePercent ?? 0)) / 100) : 0;
+  const total = subtotal + expressSurcharge;
 
   useEffect(() => {
     postMiniAppEvent('miniapp.ready', { appKey: APP_KEY }, { refreshActivities: false });
@@ -206,6 +233,7 @@ export default function App() {
       const res = await laundryApi.catalog();
       setItems(res.data.items ?? []);
       setPrices(res.data.prices ?? []);
+      setOrdering(res.data.ordering ?? null);
     } catch {
       postMiniAppEvent('miniapp.error', {
         code: 'LAUNDRY_CATALOG_LOAD_FAILED',
@@ -245,6 +273,8 @@ export default function App() {
         guestPhone,
         roomNumber,
         note,
+        express: expressOn,
+        pickupSlotStart: pickupSlotStart || undefined,
         lines: cart.map(line => ({
           itemId: line.item.id,
           priceId: line.price.id,
@@ -255,6 +285,8 @@ export default function App() {
       });
       setLastOrderCode(res.data.orderCode);
       setCart([]);
+      setExpress(false);
+      setPickupSlotStart('');
       setCartOpen(false);
       upsertHistory(res.data);
       setViewMode('history');
@@ -266,12 +298,18 @@ export default function App() {
         total: res.data.total,
         currency: res.data.currency,
       });
-    } catch {
+    } catch (error: any) {
+      const message = errorMessage(error, 'Không gửi được yêu cầu giặt là.');
       postMiniAppEvent('miniapp.error', {
         code: 'LAUNDRY_ORDER_CREATE_FAILED',
-        message: 'Không gửi được yêu cầu giặt là.',
+        message,
       }, { refreshActivities: false });
-      setToast({ type: 'error', message: 'Không gửi được yêu cầu giặt là.' });
+      setToast({ type: 'error', message });
+      // Khung giờ đã qua: tải lại danh sách khung giờ.
+      if (error?.response?.data?.message === 'LAUNDRY_PICKUP_SLOT_INVALID') {
+        setPickupSlotStart('');
+        loadCatalog();
+      }
     } finally {
       setSubmitting(false);
     }
@@ -291,14 +329,15 @@ export default function App() {
         orderCode: res.data.orderCode,
         status: res.data.status,
       });
-    } catch {
+    } catch (error: any) {
+      const message = errorMessage(error, 'Không thể hủy yêu cầu lúc này.');
       postMiniAppEvent('miniapp.error', {
         code: 'LAUNDRY_ORDER_CANCEL_FAILED',
-        message: 'Không thể hủy yêu cầu lúc này.',
+        message,
         orderId: order.id,
         orderCode: order.orderCode,
       }, { refreshActivities: false });
-      setToast({ type: 'error', message: 'Không thể hủy yêu cầu lúc này.' });
+      setToast({ type: 'error', message });
     } finally {
       setCancellingId('');
     }
@@ -456,8 +495,15 @@ export default function App() {
       {cartOpen && (
         <CartSheet
           cart={cart}
+          subtotal={subtotal}
+          expressSurcharge={expressSurcharge}
           total={total}
           totalQuantity={totalQuantity}
+          ordering={ordering}
+          express={expressOn}
+          pickupSlotStart={pickupSlotStart}
+          onExpressChange={setExpress}
+          onPickupSlotChange={setPickupSlotStart}
           guestName={guestName}
           guestPhone={guestPhone}
           roomNumber={roomNumber}
@@ -475,6 +521,18 @@ export default function App() {
       )}
     </div>
   );
+}
+
+function slotLabel(start: string, end: string, timeZone: string) {
+  const fmt = (value: string, options: Intl.DateTimeFormatOptions) => {
+    try {
+      return new Date(value).toLocaleString('vi-VN', { timeZone, ...options });
+    } catch {
+      return new Date(value).toLocaleString('vi-VN', options);
+    }
+  };
+  const day = fmt(start, { weekday: 'short', day: '2-digit', month: '2-digit' });
+  return `${day} · ${fmt(start, { hour: '2-digit', minute: '2-digit' })}–${fmt(end, { hour: '2-digit', minute: '2-digit' })}`;
 }
 
 function LoadingCard() {
@@ -520,8 +578,15 @@ function CheckoutBar({ totalQuantity, total, onOpen }: { totalQuantity: number; 
 
 function CartSheet({
   cart,
+  subtotal,
+  expressSurcharge,
   total,
   totalQuantity,
+  ordering,
+  express,
+  pickupSlotStart,
+  onExpressChange,
+  onPickupSlotChange,
   guestName,
   guestPhone,
   roomNumber,
@@ -537,8 +602,15 @@ function CartSheet({
   onSubmit,
 }: {
   cart: CartLine[];
+  subtotal: number;
+  expressSurcharge: number;
   total: number;
   totalQuantity: number;
+  ordering: LaundryOrdering | null;
+  express: boolean;
+  pickupSlotStart: string;
+  onExpressChange: (value: boolean) => void;
+  onPickupSlotChange: (value: string) => void;
   guestName: string;
   guestPhone: string;
   roomNumber: string;
@@ -608,12 +680,49 @@ function CartSheet({
                 <Input placeholder="Số điện thoại" value={guestPhone} onChange={e => onGuestPhoneChange(e.target.value)} />
                 <Input placeholder="Phòng" value={roomNumber} onChange={e => onRoomNumberChange(e.target.value)} />
               </div>
-              <Textarea placeholder="Ghi chú: cần lấy trước 18h, đồ dễ phai màu..." value={note} onChange={e => onNoteChange(e.target.value)} />
+              <Textarea placeholder="Ghi chú: đồ dễ phai màu, cần giặt riêng..." value={note} onChange={e => onNoteChange(e.target.value)} />
             </div>
           </div>
+
+          {ordering && (
+            <div className="mt-5 rounded-3xl border border-slate-200 bg-white p-4 shadow-sm">
+              <div className="mb-3 flex items-center gap-2">
+                <Clock3 className="h-5 w-5 text-indigo-600" />
+                <h3 className="font-bold text-slate-950">Giờ lấy đồ</h3>
+              </div>
+              <select
+                value={pickupSlotStart}
+                onChange={e => onPickupSlotChange(e.target.value)}
+                className="h-11 w-full rounded-2xl border border-slate-200 bg-white px-3 text-sm text-slate-900"
+              >
+                <option value="">Lấy sớm nhất có thể</option>
+                {ordering.pickupSlots.map(slot => (
+                  <option key={slot.start} value={slot.start}>{slotLabel(slot.start, slot.end, ordering.timeZone)}</option>
+                ))}
+              </select>
+              <p className="mt-2 text-xs text-slate-500">
+                Đồ lấy trước {ordering.cutoffTime} được trả trong ngày lúc {ordering.returnTime}; sau giờ này trả ngày hôm sau.
+              </p>
+              {ordering.express.enabled && (
+                <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-3">
+                  <input type="checkbox" className="mt-1 h-4 w-4" checked={express} onChange={e => onExpressChange(e.target.checked)} />
+                  <span className="text-sm">
+                    <span className="flex items-center gap-1 font-bold text-amber-900"><Sparkles className="h-4 w-4" /> Giặt nhanh</span>
+                    <span className="text-amber-800">Trả trong khoảng {ordering.express.turnaroundHours} giờ sau khi lấy đồ · phụ phí {ordering.express.surchargePercent}%</span>
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
         </SheetContent>
 
         <SheetFooter>
+          {expressSurcharge > 0 && (
+            <div className="mb-1 space-y-1 text-sm text-slate-500">
+              <div className="flex justify-between"><span>Tiền giặt</span><span>{money(subtotal)}</span></div>
+              <div className="flex justify-between"><span>Phụ phí giặt nhanh</span><span>{money(expressSurcharge)}</span></div>
+            </div>
+          )}
           <div className="mb-3 flex items-center justify-between">
             <span className="text-sm font-semibold text-slate-500">Tổng tạm tính</span>
             <strong className="text-2xl text-slate-950">{money(total)}</strong>
@@ -664,10 +773,22 @@ function HistoryList({ orders, cancellingId, vietqrByOrderId, onCancel, onVietqr
               <span className="text-slate-500">Phòng/khách</span>
               <span className="font-semibold text-slate-900">{[order.roomNumber ? `Phòng ${order.roomNumber}` : '', order.guestName].filter(Boolean).join(' · ') || '—'}</span>
             </div>
+            {order.express && (
+              <div className="mt-2 flex justify-between gap-3">
+                <span className="text-slate-500">Giặt nhanh</span>
+                <span className="font-semibold text-amber-700">+{money(order.expressSurcharge ?? 0, order.currency)}</span>
+              </div>
+            )}
             <div className="mt-2 flex justify-between gap-3">
               <span className="text-slate-500">Tổng tiền</span>
               <span className="font-semibold text-slate-900">{money(order.total, order.currency)}</span>
             </div>
+            {order.promisedAt && !['completed', 'cancelled', 'delivered'].includes(order.status) && (
+              <div className="mt-2 flex justify-between gap-3">
+                <span className="text-slate-500">Dự kiến trả đồ</span>
+                <span className="font-semibold text-slate-900">{formatDateTime(order.promisedAt)}</span>
+              </div>
+            )}
           </div>
           {Boolean(order.lines?.length) && (
             <div className="mt-3 space-y-2">

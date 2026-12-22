@@ -935,7 +935,7 @@ export class AdminController {
     else metric.unassigned += 1;
     if (row.statusGroup !== 'ended') metric.open += 1;
     if (['accepted', 'acknowledged'].includes(row.status)) metric.acknowledged += 1;
-    if (['processing', 'preparing', 'ready', 'served', 'delivered'].includes(row.status)) metric.processing += 1;
+    if (['inspected', 'processing', 'preparing', 'ready', 'served', 'delivered'].includes(row.status)) metric.processing += 1;
     if (row.status === 'completed') metric.completed += 1;
     if (row.status === 'cancelled') metric.cancelled += 1;
     if (row.status === 'failed') metric.failed += 1;

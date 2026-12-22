@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Param, Patch, Post, Request, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, HttpCode, HttpStatus, Param, Patch, Post, Request, UseGuards } from '@nestjs/common';
 import { GuestScope, GuestScopeGuard } from '../auth/guest-scope.guard';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
@@ -6,6 +6,8 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsBoolean,
+  IsDateString,
   IsIn,
   IsInt,
   IsOptional,
@@ -20,14 +22,20 @@ import {
   createLaundryGuestToken,
   LAUNDRY_MAX_LINE_QUANTITY,
   LAUNDRY_MAX_ORDER_LINES,
+  LAUNDRY_ORDERABLE_SERVICE_TYPES,
   LaundryGuestActor,
   LaundryService,
   LaundryServiceType,
+  listPickupSlots,
+  normalizeLaundrySettings,
+  resolvePickupSlot,
 } from '@app/laundry';
+import { DEFAULT_HOTEL_TIMEZONE } from '@app/restaurant';
 import { HotelService } from '@app/hotel';
 import { VietqrService } from '@app/vietqr';
+import { NotificationsService } from '../notifications/notifications.service';
 
-const LAUNDRY_SERVICE_TYPES: LaundryServiceType[] = ['wash', 'dry_clean', 'iron', 'wash_iron', 'express'];
+const LAUNDRY_SERVICE_TYPES: LaundryServiceType[] = LAUNDRY_ORDERABLE_SERVICE_TYPES;
 
 class CreateLaundryOrderLineDto {
   @IsUUID() itemId: string;
@@ -41,8 +49,10 @@ class CreateLaundryOrderDto {
   @IsOptional() @IsString() @MaxLength(120) guestName?: string;
   @IsOptional() @IsString() @MaxLength(32) guestPhone?: string;
   @IsOptional() @IsString() @MaxLength(32) roomNumber?: string;
-  @IsOptional() @IsString() @MaxLength(64) pickupTime?: string;
-  @IsOptional() @IsString() @MaxLength(64) deliveryTime?: string;
+  /** Giờ bắt đầu của một khung lấy đồ trong `catalog.ordering.pickupSlots`; bỏ trống = lấy sớm nhất có thể. */
+  @IsOptional() @IsDateString() pickupSlotStart?: string;
+  /** Giặt nhanh (phụ phí % theo cấu hình khách sạn). */
+  @IsOptional() @IsBoolean() express?: boolean;
   @IsOptional() @IsString() @MaxLength(1000) note?: string;
   @IsArray()
   @ArrayMinSize(1)
@@ -74,13 +84,27 @@ export class LaundryController {
     private readonly laundry: LaundryService,
     private readonly hotels: HotelService,
     private readonly vietqr: VietqrService,
+    private readonly notifications: NotificationsService,
   ) {}
 
   @GuestScope('miniapp:laundry:read')
   @Get('catalog')
-  @ApiOperation({ summary: 'Danh mục giặt là cho khách theo API key' })
-  getCatalog(@Request() req: any) {
-    return this.laundry.getCatalog(req.user.hotelId);
+  @ApiOperation({ summary: 'Danh mục giặt là cho khách theo API key, kèm tuỳ chọn giặt nhanh và khung giờ lấy đồ' })
+  async getCatalog(@Request() req: any) {
+    const [catalog, { settings, timeZone }] = await Promise.all([
+      this.laundry.getCatalog(req.user.hotelId),
+      this.orderingContext(req.user.hotelId),
+    ]);
+    return {
+      ...catalog,
+      ordering: {
+        express: settings.express,
+        cutoffTime: settings.schedule.cutoffTime,
+        returnTime: settings.schedule.returnTime,
+        timeZone,
+        pickupSlots: listPickupSlots(settings, new Date(), timeZone),
+      },
+    };
   }
 
   @GuestScope('miniapp:laundry:read')
@@ -133,16 +157,23 @@ export class LaundryController {
   @GuestScope('miniapp:laundry:create')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Khách hủy order giặt là khi còn mới gửi' })
-  cancelOrder(
+  async cancelOrder(
     @Param('id') id: string,
     @Body() dto: CancelLaundryOrderDto,
     @Headers('x-guest-token') guestToken: string | undefined,
     @Request() req: any,
   ) {
-    return this.laundry.cancelGuestOrder(req.user.hotelId, id, {
+    const order = await this.laundry.cancelGuestOrder(req.user.hotelId, id, {
       ...this.guestActor(req, guestToken),
       reason: dto.reason?.trim() || undefined,
     });
+    this.notifications.notifyLaundryOrderEvent({
+      eventType: 'laundry_order.cancelled',
+      order,
+      status: 'cancelled',
+      actor: { source: 'guest', apiKeyId: req.user?.keyId, label: req.user?.keyLabel },
+    }).catch(() => {});
+    return order;
   }
 
   @Post('orders')
@@ -154,12 +185,14 @@ export class LaundryController {
     // Key không gắn phòng: khách tự nhập, đánh dấu chưa xác thực.
     const roomBound = Boolean(context.roomNumber);
     const roomNumber = roomBound ? `${context.roomNumber}` : dto.roomNumber?.trim() || undefined;
+    const { settings, timeZone } = await this.orderingContext(req.user.hotelId);
+    const now = new Date();
+    const pickupSlot = dto.pickupSlotStart ? resolvePickupSlot(settings, dto.pickupSlotStart, now, timeZone) : null;
+    if (dto.pickupSlotStart && !pickupSlot) throw new BadRequestException('LAUNDRY_PICKUP_SLOT_INVALID');
     const order = await this.laundry.createOrder(req.user.hotelId, {
       guestName: dto.guestName?.trim() || undefined,
       guestPhone: dto.guestPhone?.trim() || undefined,
       roomNumber,
-      pickupTime: dto.pickupTime?.trim() || undefined,
-      deliveryTime: dto.deliveryTime?.trim() || undefined,
       note: dto.note?.trim() || undefined,
       lines: dto.lines,
       metadata: {
@@ -172,11 +205,26 @@ export class LaundryController {
         apiKeyContext: context,
         actor: req.user?.keyLabel ?? 'guest',
       },
-    });
+    }, { express: dto.express === true, pickupSlot, settings, timeZone, now });
+    this.notifications.notifyLaundryOrderEvent({
+      eventType: 'laundry_order.submitted',
+      order,
+      status: order.status,
+      timeZone,
+      actor: { source: 'guest', apiKeyId: req.user?.keyId, label: req.user?.keyLabel },
+    }).catch(() => {});
     return {
       ...order,
       // Khách dùng token này để xem/huỷ/thanh toán đúng order của mình (header X-Guest-Token).
       guestAccessToken: createLaundryGuestToken(order.id),
+    };
+  }
+
+  private async orderingContext(hotelId: string) {
+    const hotel = await this.hotels.findBySlug(hotelId).catch(() => null);
+    return {
+      settings: normalizeLaundrySettings(hotel?.settings?.laundry),
+      timeZone: hotel?.settings?.timezone || DEFAULT_HOTEL_TIMEZONE,
     };
   }
 

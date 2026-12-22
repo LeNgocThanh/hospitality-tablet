@@ -833,6 +833,22 @@ export class OrchestratorService {
 
     const service = (winner as any).service;
     const label = this._pickLocalizedText(service.name, lang) || service.serviceKey;
+    // Dịch vụ có CTA mini-app (ví dụ Giặt là, Q37): mở thẳng mini-app thay vì form.
+    if (service.cta?.type === 'mini_app' && service.cta?.appKey) {
+      return {
+        priority: winner.priority,
+        source: 'service',
+        reply: {
+          text: this._phrase(lang, 'miniapp_open_prompt', { name: label }),
+          ctas: [{
+            type: 'booking',
+            icon: service.cta.icon ?? service.icon ?? '🧩',
+            label: this._localizedCtaLabel(service.name, label),
+            url: `miniapp://${service.cta.appKey}`,
+          }],
+        },
+      };
+    }
     return {
       priority: winner.priority,
       source: 'service',

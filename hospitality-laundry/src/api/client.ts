@@ -54,8 +54,15 @@ export interface LaundryOrder {
   paymentStatus?: string;
   guestName?: string;
   roomNumber?: string;
+  subtotal?: string;
+  /** Giặt nhanh: phụ phí % trên giá thường. */
+  express?: boolean;
+  expressSurcharge?: string;
   total: string;
   currency: string;
+  /** Khung lấy đồ đã chọn (nhãn) và hạn trả do khách sạn tính. */
+  pickupTime?: string;
+  promisedAt?: string;
   createdAt?: string;
   updatedAt?: string;
   /** Trả về lúc tạo order; gửi lại qua header `X-Guest-Token` để xem/huỷ/thanh toán order này. */
@@ -88,8 +95,22 @@ function guestHeaders(guestToken?: string) {
   return guestToken ? { 'X-Guest-Token': guestToken } : {};
 }
 
+export interface LaundryPickupSlot {
+  start: string;
+  end: string;
+  label: string;
+}
+
+export interface LaundryOrdering {
+  express: { enabled: boolean; surchargePercent: number; turnaroundHours: number };
+  cutoffTime: string;
+  returnTime: string;
+  timeZone: string;
+  pickupSlots: LaundryPickupSlot[];
+}
+
 export const laundryApi = {
-  catalog: () => api.get<{ categories: LaundryCategory[]; items: LaundryItem[]; prices: LaundryPrice[] }>('/v1/laundry/catalog'),
+  catalog: () => api.get<{ categories: LaundryCategory[]; items: LaundryItem[]; prices: LaundryPrice[]; ordering?: LaundryOrdering }>('/v1/laundry/catalog'),
   createOrder: (data: any) => api.post<LaundryOrder>('/v1/laundry/orders', data),
   // Quyền xem/huỷ dựa trên header X-Guest-Token hoặc key gắn phòng, không qua sessionId.
   getOrder: (id: string, guestToken?: string) =>

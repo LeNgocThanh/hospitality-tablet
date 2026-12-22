@@ -3,7 +3,7 @@ import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { HotelService, ServiceSubmission, ServiceSubmissionStatus } from '@app/hotel';
-import { LaundryOrderStatus, LaundryService } from '@app/laundry';
+import { LAUNDRY_ORDER_STATUSES, LaundryOrderStatus, LaundryService } from '@app/laundry';
 import { LlmService } from '@app/llm';
 import { JwtAuthGuard } from '../auth/auth.guard';
 import { PermissionGuard, RequirePermissions } from '../identity/permission.guard';
@@ -20,7 +20,7 @@ type QuickReportAction = {
 
 const SERVICE_STATUSES: ServiceSubmissionStatus[] = ['submitted', 'acknowledged', 'processing', 'sent', 'completed', 'cancelled', 'failed'];
 const TERMINAL_STATUSES: ServiceSubmissionStatus[] = ['completed', 'cancelled'];
-const LAUNDRY_STATUSES: LaundryOrderStatus[] = ['submitted', 'accepted', 'processing', 'ready', 'delivered', 'completed', 'cancelled'];
+const LAUNDRY_STATUSES: LaundryOrderStatus[] = LAUNDRY_ORDER_STATUSES;
 const LAUNDRY_TERMINAL_STATUSES: LaundryOrderStatus[] = ['completed', 'cancelled'];
 
 @ApiTags('Staff')
@@ -131,12 +131,26 @@ export class StaffQuickReportController {
     }
 
     const note = action.note || text;
-    const saved = await this.laundry.updateOrderStatus(hotelId, id, nextStatus as LaundryOrderStatus, note, buildAuditActorLabel(req.user), {
-      ...(action.action === 'update_status' && nextStatus === 'accepted' ? { assignedUserId: req.user?.userId, assignedUserName: req.user?.username ?? req.user?.email } : {}),
-      quickReport: true,
-      originalText: text,
-      parsedAction: action,
+    const result = await this.laundry.transitionOrderStatus(hotelId, id, nextStatus as LaundryOrderStatus, {
+      note,
+      actor: buildAuditActorLabel(req.user),
+      metadataPatch: {
+        ...(action.action === 'update_status' && nextStatus === 'accepted' ? { assignedUserId: req.user?.userId, assignedUserName: req.user?.username ?? req.user?.email } : {}),
+        quickReport: true,
+        originalText: text,
+        parsedAction: action,
+      },
     });
+    const saved = result.order;
+    if (result.changed) {
+      this.notifications.notifyLaundryOrderEvent({
+        eventType: nextStatus === 'cancelled' ? 'laundry_order.cancelled' : 'laundry_order.status_changed',
+        order: saved,
+        status: saved.status,
+        previousStatus: result.previousStatus,
+        actor: buildAuditActor(req.user),
+      }).catch(() => {});
+    }
 
     return {
       success: true,
@@ -214,6 +228,9 @@ export class StaffQuickReportController {
     if (/(đã nhận đồ|nhận đồ|đã nhận|da nhan do|nhan do|accepted|received)/i.test(normalized)) {
       return { action: 'update_status', nextStatus: 'accepted', note: text, confidence: 0.9, reason: 'matched_laundry_accepted_keywords' };
     }
+    if (/(đã kiểm đồ|kiểm đồ xong|kiểm xong|da kiem do|kiem xong|inspected)/i.test(normalized)) {
+      return { action: 'update_status', nextStatus: 'inspected', note: text, confidence: 0.9, reason: 'matched_laundry_inspected_keywords' };
+    }
     if (/(đang giặt|đang là|đang ủi|đang xử lý|dang giat|dang la|dang ui|washing|ironing|processing)/i.test(normalized)) {
       return { action: 'update_status', nextStatus: 'processing', note: text, confidence: 0.9, reason: 'matched_laundry_processing_keywords' };
     }
@@ -239,8 +256,10 @@ export class StaffQuickReportController {
     const systemPrompt = [
       'Bạn là bộ phân tích báo cáo nhanh của nhân viên khách sạn cho đơn giặt là.',
       'Chỉ trả về JSON hợp lệ, không markdown.',
-      'Không tự tạo trạng thái ngoài danh sách: accepted, processing, ready, delivered, completed, cancelled.',
+      'Không tự tạo trạng thái ngoài danh sách: accepted, inspected, processing, ready, delivered, completed, cancelled.',
+      'Trạng thái chỉ được đi tiến so với currentStatus.',
       'Nếu nhân viên nói đã nhận đồ, chọn update_status accepted.',
+      'Nếu nhân viên nói đã kiểm đồ/kiểm đếm xong, chọn update_status inspected.',
       'Nếu nhân viên nói đang giặt/đang là/đang xử lý, chọn update_status processing.',
       'Nếu nhân viên nói giặt xong/sẵn sàng giao, chọn update_status ready.',
       'Nếu nhân viên nói đã giao/trả đồ cho khách, chọn update_status delivered.',
@@ -252,7 +271,7 @@ export class StaffQuickReportController {
       orderCode: order.orderCode,
       allowedOutput: {
         action: ['update_status', 'add_note', 'unclear'],
-        nextStatus: ['accepted', 'processing', 'ready', 'delivered', 'completed', 'cancelled'],
+        nextStatus: ['accepted', 'inspected', 'processing', 'ready', 'delivered', 'completed', 'cancelled'],
         confidence: '0..1',
       },
     });

@@ -26,7 +26,8 @@ describe('LaundryAdminController.confirmPaymentTransaction', () => {
       findTransaction: jest.fn().mockResolvedValue(transaction),
       confirmTransactionManually: jest.fn(async () => ({ ...transaction, status: 'manual_confirmed' })),
     };
-    const controller = new LaundryAdminController(laundry as any, vietqr as any);
+    const notifications = { notifyLaundryOrderEvent: jest.fn().mockResolvedValue([]) };
+    const controller = new LaundryAdminController(laundry as any, vietqr as any, notifications as any);
     return { controller, laundry, vietqr };
   }
   const req = { user: { id: 'u1', email: 'staff@example.com' } };

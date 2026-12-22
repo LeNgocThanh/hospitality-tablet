@@ -1218,7 +1218,8 @@ function nextStatusOptions(item: InboxItem) {
     service_submission: ['submitted', 'processing', 'completed', 'cancelled'],
     // `draft`: order đầu của bàn chưa mở (T2), chỉ hiện khi order đang ở trạng thái này.
     food_order: [...(item.status === 'draft' ? ['draft'] : []), 'submitted', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'],
-    laundry_order: ['submitted', 'processing', 'ready', 'delivered', 'completed', 'cancelled'],
+    // Giặt là: chỉ đi tiến (được nhảy bước), huỷ khi chưa kết thúc.
+    laundry_order: forwardOnly(item.status, ['submitted', 'accepted', 'inspected', 'processing', 'ready', 'delivered', 'completed']),
     transport_request: [
       'submitted',
       'searching_partner',
@@ -1244,6 +1245,12 @@ function nextStatusOptions(item: InboxItem) {
     lost_found_case: ['reported', 'searching', 'not_found', 'found', 'matched', 'returned', 'archived', 'cancelled'],
   };
   return [item.status, ...(maps[item.type] ?? [item.status])].filter((value, index, rows) => value && rows.indexOf(value) === index);
+}
+
+function forwardOnly(current: string, sequence: string[]) {
+  if (['completed', 'cancelled'].includes(current)) return [current];
+  const index = sequence.indexOf(current);
+  return [...(index < 0 ? sequence : sequence.slice(index)), 'cancelled'];
 }
 
 function FilterChip({ active, label, onPress }: { active: boolean; label: string; onPress: () => void }) {

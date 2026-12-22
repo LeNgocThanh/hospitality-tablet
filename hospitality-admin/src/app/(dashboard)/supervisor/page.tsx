@@ -135,6 +135,7 @@ function workTaskStatusLabel(status?: string) {
     ready: 'Sẵn sàng',
     served: 'Đã phục vụ',
     delivered: 'Đã giao',
+    inspected: 'Đã lấy & kiểm đồ',
     completed: 'Hoàn tất',
     cancelled: 'Đã hủy',
     failed: 'Lỗi',

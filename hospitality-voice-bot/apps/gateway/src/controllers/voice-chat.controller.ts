@@ -228,6 +228,8 @@ export class VoiceChatController {
     const services = await this.hotels.listServices(req.user.hotelId);
     const service = services.find(item => item.serviceKey === serviceKey);
     if (!service) return { success: false, error: 'SERVICE_NOT_FOUND' };
+    // Dịch vụ mở mini-app (Giặt là, Q37) không nhận form: đặt qua mini-app để chỉ có một quy trình.
+    if (service.cta?.type === 'mini_app') return { success: false, error: 'SERVICE_OPENS_MINI_APP', appKey: service.cta?.appKey };
     const lifecycle = body.sessionId ? await this.analytics.getSessionById(req.user.hotelId, body.sessionId).catch(() => null) : null;
     const latestConversation = body.sessionId ? await this.analytics.getLatestConversation(req.user.hotelId, body.sessionId).catch(() => null) : null;
     const guestNoteField = service.formSchema?.find(field => field.role === 'guest_note');

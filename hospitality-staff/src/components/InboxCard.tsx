@@ -14,6 +14,7 @@ import {
   SERVICE_STATUSES,
   ORDER_STATUSES,
   LAUNDRY_STATUSES,
+  LAUNDRY_STATUS_LABEL,
   TRANSPORT_STATUSES,
   MAINTENANCE_STATUSES,
   MAINTENANCE_STAGES,
@@ -87,6 +88,15 @@ interface InboxCardProps {
 }
 
 /** Giống backend: order chỉ đi tiến, huỷ được từ mọi trạng thái chưa kết thúc; `draft` là order đầu của bàn chưa mở. */
+/** Giặt là: chỉ đi tiến (được nhảy bước), huỷ khi chưa kết thúc. Khớp luật backend. */
+function laundryStatusOptions(current: string): string[] {
+  const sequence = LAUNDRY_STATUSES.filter(status => status !== 'cancelled');
+  if (['completed', 'cancelled'].includes(current)) return [current];
+  const index = sequence.indexOf(current);
+  if (index < 0) return LAUNDRY_STATUSES;
+  return [...sequence.slice(index), 'cancelled'];
+}
+
 function foodOrderStatusOptions(current: string): string[] {
   const sequence = ['draft', ...ORDER_STATUSES.filter(status => status !== 'cancelled')];
   if (['completed', 'cancelled'].includes(current)) return [current];
@@ -147,7 +157,7 @@ export function InboxCard({
     item.type === 'food_order'
       ? foodOrderStatusOptions(item.status)
       : item.type === 'laundry_order'
-        ? LAUNDRY_STATUSES
+        ? laundryStatusOptions(item.status)
         : item.type === 'transport_request'
           ? transportStatusOptions(item.status, transportStatusCatalog)
           : item.type === 'maintenance_ticket'
@@ -681,6 +691,19 @@ export function InboxCard({
             </div>
           )}
 
+          {/* Giặt là: giặt nhanh, khung lấy đồ, hạn trả */}
+          {item.type === 'laundry_order' && (raw.express || raw.pickupTime || raw.promisedAt) && (
+            <div className="flex flex-wrap gap-2 rounded-2xl border border-violet-100 bg-violet-50/60 p-3 text-xs font-semibold text-violet-900">
+              {raw.express ? <span className="rounded-full bg-amber-500 px-2 py-0.5 text-white">Giặt nhanh</span> : null}
+              {raw.pickupTime ? <span>Lấy đồ: {raw.pickupTime}</span> : null}
+              {raw.promisedAt ? (
+                <span className={new Date(raw.promisedAt).getTime() < Date.now() && !terminal && item.status !== 'delivered' ? 'text-red-600' : ''}>
+                  Hạn trả: {new Date(raw.promisedAt).toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' })}
+                </span>
+              ) : null}
+            </div>
+          )}
+
           {/* Guest note */}
           {guestNote && (
             <div className="rounded-2xl border border-amber-100 bg-amber-50/50 p-4 text-xs font-semibold text-amber-900 leading-relaxed shadow-sm">
@@ -734,7 +757,9 @@ export function InboxCard({
                         ? transportStatusLabel(status, transportStatusCatalog)
                         : item.type === 'lost_found_case'
                           ? lostFoundStatusLabel(status, lostFoundStatusCatalog)
-                          : status}
+                          : item.type === 'laundry_order'
+                            ? LAUNDRY_STATUS_LABEL[status] ?? status
+                            : status}
                   </option>
                 ))}
               </Select>

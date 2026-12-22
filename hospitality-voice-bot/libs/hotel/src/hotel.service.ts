@@ -256,11 +256,31 @@ export class HotelService {
     return this.listServices(hotelSlug);
   }
 
+  /**
+   * Q37 (đợt 2a laundry): dịch vụ "Giặt là" trong Service Registry mở thẳng mini-app giặt là,
+   * không còn form và service submission riêng. Chỉ đổi bản ghi còn dùng CTA form mặc định.
+   */
+  private async _upgradeLaundryServiceToMiniApp() {
+    const cta = this.defaultServiceCatalogs().find(item => item.serviceKey === 'laundry_service')?.defaultCta;
+    if (!cta) return;
+    const catalog = await this.serviceCatalogRepo.findOne({ where: { serviceKey: 'laundry_service' } });
+    if (catalog && catalog.defaultCta?.type !== 'mini_app') {
+      await this.serviceCatalogRepo.update(catalog.id, { defaultCta: cta as any });
+    }
+    const services = await this.serviceRegistryRepo.find({ where: [{ serviceKey: 'laundry_service' }, { catalogKey: 'laundry_service' }] });
+    for (const service of services) {
+      if (!service.cta?.type || service.cta.type === 'form') {
+        await this.serviceRegistryRepo.update(service.id, { cta: { ...(service.cta ?? {}), ...cta } as any });
+      }
+    }
+  }
+
   async ensureDefaultCatalogs(): Promise<void> {
     const serviceCount = await this.serviceCatalogRepo.count();
     if (serviceCount === 0) {
       await this.serviceCatalogRepo.save(this.defaultServiceCatalogs().map(item => this.serviceCatalogRepo.create(item)));
     }
+    await this._upgradeLaundryServiceToMiniApp();
 
     const statusCount = await this.statusCatalogRepo.count();
     if (statusCount === 0) {
@@ -273,7 +293,7 @@ export class HotelService {
       else if (item.domain === 'food_order' && item.value === 'draft' && (exists.label as any)?.vi === 'Nháp') {
         // Nhãn cũ "Nháp" đổi theo nghĩa mới (T2), giữ nguyên nếu khách sạn đã tự đổi nhãn.
         await this.statusCatalogRepo.update(exists.id, { label: item.label });
-      } else if (item.domain === 'maintenance_ticket') {
+      } else if (item.domain === 'maintenance_ticket' || item.domain === 'laundry_order') {
         await this.statusCatalogRepo.update(exists.id, {
           label: item.label ?? exists.label,
           group: item.group ?? exists.group,
@@ -346,6 +366,12 @@ export class HotelService {
         staff: ['miniapp:laundry:read', 'miniapp:laundry:status:update', 'miniapp:laundry:payment:update'],
         admin: ['miniapp:laundry:manage', 'miniapp:laundry:payment:update'],
       };
+      // Đợt 2a: thêm bước kiểm đồ vào SLA, cập nhật sự kiện thông báo.
+      const laundryDefaults = this.defaultMiniAppCatalogs().find(item => item.appKey === 'laundry');
+      const laundrySla = (laundryApp.sla ?? {}) as Record<string, any>;
+      if (!laundrySla.inspected) laundryApp.sla = { ...laundrySla, inspected: (laundryDefaults?.sla as any)?.inspected };
+      laundryApp.notificationRules = { ...(laundryApp.notificationRules ?? {}), events: (laundryDefaults?.notificationRules as any)?.events };
+      laundryApp.eventSchema = { ...(laundryApp.eventSchema ?? {}), events: (laundryDefaults?.eventSchema as any)?.events };
       await this.miniAppCatalogRepo.save(laundryApp);
     }
     const maintenanceApp = await this.miniAppCatalogRepo.findOne({ where: { appKey: 'maintenance' } });
@@ -1635,7 +1661,8 @@ export class HotelService {
         groupKey: 'room',
         priority: 50,
         defaultTriggers: ['giặt là', 'laundry'],
-        defaultCta: { type: 'form', label: { vi: 'Gửi đồ giặt', en: 'Request laundry' }, icon: '🧺' },
+        // Q37: một quy trình duy nhất là order giặt là; dịch vụ này mở thẳng mini-app, không dùng form.
+        defaultCta: { type: 'mini_app', appKey: 'laundry', label: { vi: 'Gửi đồ giặt', en: 'Request laundry' }, icon: '🧺' },
         defaultFormSchema: [
           { key: 'guestName', role: 'guest_name', label: { vi: 'Tên khách', en: 'Guest name' }, type: 'text', required: true, order: 1 },
           { key: 'roomNumber', role: 'room_number', label: { vi: 'Số phòng', en: 'Room number' }, type: 'text', required: true, order: 2 },
@@ -1720,6 +1747,15 @@ export class HotelService {
       { domain: 'transport_request', value: 'completed', label: { vi: 'Hoàn thành', en: 'Completed' }, group: 'ended', terminal: true, priority: 90, metadata: { stage: 'completion', allowedTo: [] } },
       { domain: 'transport_request', value: 'cancelled', label: { vi: 'Đã hủy', en: 'Cancelled' }, group: 'ended', terminal: true, priority: 95, metadata: { stage: 'completion', allowedTo: [] } },
       { domain: 'transport_request', value: 'no_show', label: { vi: 'Khách không xuất hiện', en: 'No-show' }, group: 'ended', terminal: true, priority: 96, metadata: { stage: 'completion', allowedTo: [] } },
+      // laundry_order: chỉ đi tiến (đợt 2a laundry); `allowedTo` dùng cho staff/admin chọn bước tiếp.
+      { domain: 'laundry_order', value: 'submitted', label: { vi: 'Mới gửi', en: 'Submitted' }, group: 'active', terminal: false, priority: 10, metadata: { stage: 'intake', allowedTo: ['accepted', 'inspected', 'processing', 'ready', 'delivered', 'completed', 'cancelled'] } },
+      { domain: 'laundry_order', value: 'accepted', label: { vi: 'Đã nhận yêu cầu', en: 'Accepted' }, group: 'active', terminal: false, priority: 20, metadata: { stage: 'pickup', allowedTo: ['inspected', 'processing', 'ready', 'delivered', 'completed', 'cancelled'] } },
+      { domain: 'laundry_order', value: 'inspected', label: { vi: 'Đã lấy & kiểm đồ', en: 'Picked up & checked' }, group: 'active', terminal: false, priority: 30, metadata: { stage: 'inspection', allowedTo: ['processing', 'ready', 'delivered', 'completed', 'cancelled'] } },
+      { domain: 'laundry_order', value: 'processing', label: { vi: 'Đang giặt', en: 'Processing' }, group: 'active', terminal: false, priority: 40, metadata: { stage: 'processing', allowedTo: ['ready', 'delivered', 'completed', 'cancelled'] } },
+      { domain: 'laundry_order', value: 'ready', label: { vi: 'Giặt xong', en: 'Ready' }, group: 'active', terminal: false, priority: 50, metadata: { stage: 'processing', allowedTo: ['delivered', 'completed', 'cancelled'] } },
+      { domain: 'laundry_order', value: 'delivered', label: { vi: 'Đã trả đồ', en: 'Delivered' }, group: 'active', terminal: false, priority: 60, metadata: { stage: 'delivery', allowedTo: ['completed', 'cancelled'] } },
+      { domain: 'laundry_order', value: 'completed', label: { vi: 'Hoàn tất', en: 'Completed' }, group: 'ended', terminal: true, priority: 90, metadata: { stage: 'completion', allowedTo: [] } },
+      { domain: 'laundry_order', value: 'cancelled', label: { vi: 'Đã hủy', en: 'Cancelled' }, group: 'ended', terminal: true, priority: 95, metadata: { stage: 'completion', allowedTo: [] } },
       { domain: 'lost_found_case', value: 'reported', label: { vi: 'Mới báo', en: 'Reported' }, group: 'active', terminal: false, priority: 10, metadata: { stage: 'intake', allowedTo: ['searching', 'pending_guest_info', 'cancelled'] } },
       { domain: 'lost_found_case', value: 'searching', label: { vi: 'Đang tìm kiếm', en: 'Searching' }, group: 'active', terminal: false, priority: 20, metadata: { stage: 'search', allowedTo: ['found', 'matched', 'not_found', 'pending_guest_info', 'dormant', 'cancelled'] } },
       { domain: 'lost_found_case', value: 'pending_guest_info', label: { vi: 'Chờ thêm thông tin khách', en: 'Pending guest info' }, group: 'active', terminal: false, priority: 25, metadata: { stage: 'intake', allowedTo: ['searching', 'cancelled'] } },
@@ -1851,11 +1887,12 @@ export class HotelService {
         sla: {
           submitted: { responseDueMin: 5 },
           accepted: { nextStepDueMin: 30 },
+          inspected: { nextStepDueMin: 60 },
           processing: { nextStepDueMin: 240 },
           ready: { nextStepDueMin: 30 },
         },
         notificationRules: {
-          events: ['laundry_order.submitted', 'laundry_order.status_changed'],
+          events: ['laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status_changed', 'laundry_order.payment.paid', 'laundry_order.pickup_overdue', 'laundry_order.overdue'],
           channels: ['telegram'],
           escalation: { overdueMin: 10 },
         },
@@ -1878,7 +1915,7 @@ export class HotelService {
           optional: ['roomNumber', 'displayLabel'],
         },
         eventSchema: {
-          events: ['miniapp.ready', 'miniapp.error', 'laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status.updated', 'laundry_order.payment.updated', 'laundry_order.completed'],
+          events: ['miniapp.ready', 'miniapp.error', 'laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status.updated', 'laundry_order.payment.updated', 'laundry_order.completed', 'laundry_order.pickup_overdue', 'laundry_order.overdue'],
         },
         inboxMapping: {
           source: 'laundry_orders',

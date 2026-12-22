@@ -388,6 +388,54 @@ export class NotificationsService {
     })));
   }
 
+  /**
+   * Thông báo order giặt là (B5, B8). Sự kiện:
+   * `laundry_order.submitted`, `laundry_order.cancelled`, `laundry_order.status_changed`,
+   * `laundry_order.payment.updated`, `laundry_order.pickup_overdue`, `laundry_order.overdue`.
+   * Không có rule thì gửi bộ phận buồng phòng (housekeeping).
+   */
+  async notifyLaundryOrderEvent(input: NotifyFoodOrderInput & { previousStatus?: string; timeZone?: string }) {
+    const order = input.order;
+    const hotelId = order?.hotelId;
+    if (!hotelId || !order?.id) return [];
+    const departments = [order.metadata?.assignedDepartmentKey || 'housekeeping'];
+    const context = {
+      eventType: input.eventType,
+      sourceType: 'laundry_order',
+      sourceId: order.id,
+      status: input.status ?? order.status,
+      paymentStatus: input.paymentStatus ?? order.paymentStatus,
+      departmentKeys: departments,
+    };
+    const rules = await this.matchingRules(hotelId, context);
+    const title = this.laundryOrderTitle(input.eventType, order);
+    const body = this.laundryOrderBody(order, input.status, input.paymentStatus, input.timeZone);
+    const deliveries = rules.length
+      ? rules.flatMap(rule => this.uniqueTargets(this.ruleTargets(rule, departments)).map(target => ({ rule, target })))
+      : departments.map(departmentKey => ({ rule: null, target: { departmentKey } }));
+    return Promise.all(deliveries.map(({ rule, target }) => this.create({
+      hotelId,
+      ...target,
+      eventType: input.eventType,
+      title: this.renderTemplate(rule?.template?.title, title, context),
+      body: this.renderTemplate(rule?.template?.body, body, context),
+      priority: this.priorityForEvent(input.eventType),
+      sourceType: 'laundry_order',
+      sourceId: order.id,
+      actionUrl: '/laundry',
+      payload: {
+        orderId: order.id,
+        orderCode: order.orderCode,
+        status: input.status ?? order.status,
+        previousStatus: input.previousStatus,
+        paymentStatus: input.paymentStatus ?? order.paymentStatus,
+        express: Boolean(order.express),
+        promisedAt: order.promisedAt ?? null,
+        actor: input.actor ?? null,
+      },
+    })));
+  }
+
   async notifyMaintenanceTicketEvent(input: NotifyMaintenanceInput) {
     const hotelId = input.ticket?.hotelId;
     if (!hotelId || !input.ticket?.id) return [];
@@ -1070,6 +1118,26 @@ export class NotificationsService {
     const place = [order.tableCode ? `Bàn ${order.tableCode}` : null, order.roomNumber ? `Phòng ${order.roomNumber}` : null, order.guestName].filter(Boolean).join(' · ');
     const amount = Number(order.total ?? 0).toLocaleString('vi-VN');
     return `${place || 'Khách'} · ${amount} ${order.currency ?? 'VND'} · trạng thái ${status ?? order.status}${paymentStatus ? ` · thanh toán ${paymentStatus}` : ''}.`;
+  }
+
+  private laundryOrderTitle(eventType: string, order: any) {
+    const code = order.orderCode ?? order.id;
+    const express = order.express ? ' (giặt nhanh)' : '';
+    if (eventType === 'laundry_order.submitted') return `Order giặt là mới${express}: ${code}`;
+    if (eventType === 'laundry_order.cancelled') return `Order giặt là đã huỷ: ${code}`;
+    if (eventType === 'laundry_order.pickup_overdue') return `Quá giờ lấy đồ giặt: ${code}`;
+    if (eventType === 'laundry_order.overdue') return `Quá hạn trả đồ giặt${express}: ${code}`;
+    if (eventType.startsWith('laundry_order.payment.')) return `Thanh toán giặt là: ${code}`;
+    return `Cập nhật order giặt là: ${code}`;
+  }
+
+  private laundryOrderBody(order: any, status?: string, paymentStatus?: string, timeZone = 'Asia/Ho_Chi_Minh') {
+    const place = [order.roomNumber ? `Phòng ${order.roomNumber}` : null, order.guestName].filter(Boolean).join(' · ');
+    const amount = Number(order.total ?? 0).toLocaleString('vi-VN');
+    const promised = order.promisedAt
+      ? ` · hạn trả ${new Date(order.promisedAt).toLocaleString('vi-VN', { timeZone, dateStyle: 'short', timeStyle: 'short' })}`
+      : '';
+    return `${place || 'Khách'} · ${amount} ${order.currency ?? 'VND'} · trạng thái ${status ?? order.status}${paymentStatus ? ` · thanh toán ${paymentStatus}` : ''}${promised}.`;
   }
 
   private defaultMaintenanceTargets(eventType: string, ticket: any, departments: string[]) {

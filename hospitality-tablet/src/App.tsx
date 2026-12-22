@@ -46,7 +46,8 @@ interface ServiceRegistry {
   priority?: number;
   triggers?: string[];
   formSchema: ServiceField[];
-  cta?: { label?: Record<string, string>; icon?: string; type?: string };
+  /** `type: 'mini_app'` + `appKey`: dịch vụ mở thẳng mini-app (ví dụ Giặt là, Q37). */
+  cta?: { label?: Record<string, string>; icon?: string; type?: string; appKey?: string };
   fallbackText?: string | Record<string, string>;
 }
 
@@ -709,6 +710,11 @@ export default function App() {
   const shownSignageIdsRef = useRef<Set<string>>(new Set());
   const seenConversationIdsRef = useRef<Set<string>>(new Set());
   const tabletMiniApps = useMemo(() => withFallbackMiniApps(miniApps), [miniApps]);
+  // Dịch vụ chỉ để mở một mini-app đã có ô riêng thì không hiện thêm ô trùng.
+  const launcherServices = useMemo(
+    () => services.filter(service => !(service.cta?.type === 'mini_app' && tabletMiniApps.some(app => app.appKey === service.cta?.appKey))),
+    [services, tabletMiniApps],
+  );
 
   async function buildMiniAppUrl(appKey: string) {
     const miniApp = tabletMiniApps.find(app => app.appKey === appKey);
@@ -1157,6 +1163,10 @@ export default function App() {
       return_scheduled: { vi: 'Đã hẹn trả', en: 'Return scheduled', zh: '已安排归还', ja: '返却予定', ko: '반환 예정' },
       returned: { vi: 'Đã trả khách', en: 'Returned', zh: '已归还', ja: '返却済み', ko: '반환됨' },
       archived: { vi: 'Lưu hồ sơ', en: 'Archived', zh: '已归档', ja: 'アーカイブ済み', ko: '보관됨' },
+      // Giặt là (đợt 2a).
+      inspected: { vi: 'Đã lấy & kiểm đồ', en: 'Picked up & checked', zh: '已取件并检查', ja: '回収・確認済み', ko: '수거·검수 완료' },
+      processing: { vi: 'Đang giặt', en: 'Processing', zh: '洗涤中', ja: '洗濯中', ko: '세탁 중' },
+      delivered: { vi: 'Đã trả đồ', en: 'Delivered', zh: '已送回', ja: 'お届け済み', ko: '배달 완료' },
     };
     const className = activity.statusGroup === 'ended'
       ? 'bg-gray-500/15 text-gray-300 border-gray-500/30'
@@ -1406,6 +1416,10 @@ export default function App() {
 
   function openService(service: ServiceRegistry, matchInfo?: { serviceKey: string; trigger: string }, sourceText?: string) {
     setShowLauncherPanel(false);
+    if (service.cta?.type === 'mini_app' && service.cta.appKey) {
+      void openMiniApp(service.cta.appKey);
+      return;
+    }
     setServiceModal(service);
     setServiceMatchInfo(matchInfo ?? null);
     const lastUserText = getLastUserText();
@@ -1848,11 +1862,11 @@ export default function App() {
                   </div>
                 </div>
 
-                {(tabletMiniApps.length > 0 || services.length > 0) && (
+                {(tabletMiniApps.length > 0 || launcherServices.length > 0) && (
                   <div className="flex min-h-[320px] flex-col rounded-3xl border border-gray-800 bg-gray-900/80 p-5">
                     <div className="mb-3 flex items-center justify-between">
                       <p className="text-xs uppercase tracking-[0.18em] text-gray-500">{ui.quickServices}</p>
-                      <span className="text-xs text-gray-600">{services.length + tabletMiniApps.length}</span>
+                      <span className="text-xs text-gray-600">{launcherServices.length + tabletMiniApps.length}</span>
                     </div>
                     <div className="grid flex-1 grid-cols-2 content-start gap-2 overflow-y-auto pr-1 md:grid-cols-3">
                       {tabletMiniApps.map(app => (
@@ -1866,7 +1880,7 @@ export default function App() {
                           {pickLocalizedText(app.name, activeLang)}
                         </button>
                       ))}
-                      {services.map(service => (
+                      {launcherServices.map(service => (
                         <button
                           key={service.id}
                           onClick={() => openService(service)}
@@ -2008,7 +2022,7 @@ export default function App() {
                   {app.icon ?? '🧩'} {pickLocalizedText(app.name, activeLang)}
                 </button>
               ))}
-              {services.map(service => (
+              {launcherServices.map(service => (
                 <button
                   key={service.id}
                   type="button"
@@ -2022,7 +2036,7 @@ export default function App() {
           </div>
         )}
         <form onSubmit={sendText} className="flex items-center gap-3">
-          {(tabletMiniApps.length > 0 || services.length > 0) && (
+          {(tabletMiniApps.length > 0 || launcherServices.length > 0) && (
             <button
               type="button"
               onClick={() => setQuickServiceMenuOpen(prev => !prev)}

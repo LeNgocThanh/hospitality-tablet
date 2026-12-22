@@ -34,7 +34,7 @@ function setup(hotel = restaurantSettings({ webhookSecret: 'secret' })) {
     recordDiningPayment: jest.fn().mockResolvedValue({ status: 'recorded', paymentId: 'p1', remainingBefore: 150000, writtenOff: 0 }),
   };
   const laundry = { getOrderByCode: jest.fn(), updatePaymentStatus: jest.fn() };
-  const notifications = { notifyDiningPaymentEvent: jest.fn().mockResolvedValue([]) };
+  const notifications = { notifyDiningPaymentEvent: jest.fn().mockResolvedValue([]), notifyLaundryOrderEvent: jest.fn().mockResolvedValue([]) };
   const service = new VietqrPaymentWebhookService(hotels as any, restaurant as any, laundry as any, vietqr, notifications as any);
   return { service, restaurant, transactionRepo, logRepo, notifications };
 }

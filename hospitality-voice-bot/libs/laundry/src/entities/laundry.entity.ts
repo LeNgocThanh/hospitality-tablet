@@ -1,7 +1,18 @@
 import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
 
-export type LaundryOrderStatus = 'submitted' | 'accepted' | 'processing' | 'ready' | 'delivered' | 'completed' | 'cancelled';
+/**
+ * Trạng thái order giặt là, theo thứ tự đi tiến (đợt 2a):
+ * mới gửi → đã nhận yêu cầu → đã lấy & kiểm đồ → đang giặt → giặt xong → đã trả đồ → hoàn tất. Huỷ được khi chưa kết thúc.
+ */
+export type LaundryOrderStatus = 'submitted' | 'accepted' | 'inspected' | 'processing' | 'ready' | 'delivered' | 'completed' | 'cancelled';
+export const LAUNDRY_ORDER_STATUS_SEQUENCE: LaundryOrderStatus[] = ['submitted', 'accepted', 'inspected', 'processing', 'ready', 'delivered', 'completed'];
+export const LAUNDRY_ORDER_STATUSES: LaundryOrderStatus[] = [...LAUNDRY_ORDER_STATUS_SEQUENCE, 'cancelled'];
+export const LAUNDRY_TERMINAL_STATUSES: LaundryOrderStatus[] = ['completed', 'cancelled'];
+/**
+ * `express` chỉ còn ở dữ liệu cũ: từ đợt 2a giặt nhanh là tuỳ chọn của order (Q33), không còn là loại giặt.
+ */
 export type LaundryServiceType = 'wash' | 'dry_clean' | 'iron' | 'wash_iron' | 'express';
+export const LAUNDRY_ORDERABLE_SERVICE_TYPES: LaundryServiceType[] = ['wash', 'dry_clean', 'iron', 'wash_iron'];
 export type LaundryPaymentStatus = 'unpaid' | 'paid' | 'refunded' | 'voided';
 export type LaundryPaymentMethod = 'cash' | 'bank_transfer' | 'card' | 'qr' | 'room_charge' | 'other';
 
@@ -104,9 +115,11 @@ export class LaundryPrice {
   @Column({ type: 'varchar', default: 'VND' })
   currency: string;
 
+  /** Không còn dùng từ đợt 2a (giặt nhanh = phụ phí % cấp order). Giữ cột cho dữ liệu cũ. */
   @Column({ default: false })
   expressAvailable: boolean;
 
+  /** Không còn dùng từ đợt 2a. Giữ cột cho dữ liệu cũ. */
   @Column({ type: 'numeric', precision: 14, scale: 2, nullable: true })
   expressPrice?: string;
 
@@ -161,8 +174,27 @@ export class LaundryOrder {
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   subtotal: string;
 
+  /** Giặt nhanh (Q33): phụ phí % trên giá thường, chụp lúc tạo order. */
+  @Column({ default: false })
+  express: boolean;
+
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  expressSurcharge: string;
+
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   total: string;
+
+  /** Khung giờ lấy đồ khách chọn (Q34). Không chọn thì bắt đầu = lúc đặt. */
+  @Column({ type: 'timestamptz', nullable: true })
+  pickupWindowStart?: Date;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  pickupWindowEnd?: Date;
+
+  /** Hạn trả đồ do backend tính (Q34), dùng cho cảnh báo trễ. */
+  @Index()
+  @Column({ type: 'timestamptz', nullable: true })
+  promisedAt?: Date;
 
   @Column({ type: 'varchar', default: 'VND' })
   currency: string;

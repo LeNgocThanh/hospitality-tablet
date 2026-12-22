@@ -293,7 +293,8 @@ export const staffApi = {
       return api.patch(`/v1/staff/me/food-orders/${item.sourceId}/status`, { hotelSlug, status: 'preparing', note: 'Nhân viên nhận việc từ mobile app' });
     }
     if (item.type === 'laundry_order') {
-      return api.patch(`/v1/staff/me/laundry-orders/${item.sourceId}/status`, { hotelSlug, status: 'processing', note: 'Nhân viên nhận việc từ mobile app' });
+      // Nhận việc = nhận yêu cầu, đi lấy đồ (trạng thái chỉ đi tiến nên không nhảy thẳng sang đang giặt).
+      return api.patch(`/v1/staff/me/laundry-orders/${item.sourceId}/status`, { hotelSlug, status: 'accepted', note: 'Nhân viên nhận việc từ mobile app' });
     }
     if (item.type === 'transport_request') {
       return api.patch(`/v1/staff/me/transport-requests/${item.sourceId}/status`, { hotelSlug, status: 'searching_partner', note: 'Nhân viên nhận việc từ mobile app' });

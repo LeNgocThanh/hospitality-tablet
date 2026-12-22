@@ -230,11 +230,18 @@ export class VietqrPaymentWebhookService {
     }
     const applied = await this.vietqr.applyIncomingToTransaction(transaction, { parsed, providerTransactionId, expectedAmount, tolerance });
     if (applied.status === 'matched' || applied.status === 'within_tolerance') {
-      await this.laundry.updatePaymentStatus(hotelId, order.id, 'paid', {
+      const paidOrder = await this.laundry.updatePaymentStatus(hotelId, order.id, 'paid', {
         method: 'qr',
         reference: providerTransactionId,
         note: parsed.content,
       }, `vietqr:${parsed.provider}`);
+      this.notifications.notifyLaundryOrderEvent({
+        eventType: 'laundry_order.payment.paid',
+        order: paidOrder,
+        status: paidOrder.status,
+        paymentStatus: 'paid',
+        actor: { source: `vietqr:${parsed.provider}` },
+      }).catch(err => this.logger.warn(`Notify failed: ${err?.message}`));
     }
     return log(applied.status as VietqrWebhookLogStatus, { reference, error: applied.needsReview ? applied.reviewReason : undefined });
   }
