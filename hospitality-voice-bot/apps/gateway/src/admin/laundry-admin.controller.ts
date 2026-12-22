@@ -1,6 +1,6 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, Request, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, Request, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { IsIn, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsIn, IsOptional, IsString } from 'class-validator';
 import { LaundryOrderStatus, LaundryPaymentMethod, LaundryPaymentStatus, LaundryService, LaundryServiceType } from '@app/laundry';
 import { VietqrService } from '@app/vietqr';
 import { PaymentTransactionStatus } from '@app/vietqr/entities/payment-transaction.entity';
@@ -61,6 +61,8 @@ class UpdateLaundryPaymentStatusDto {
 
 class ConfirmPaymentTransactionDto {
   @IsOptional() @IsString() note?: string;
+  /** Khách chuyển thiếu mà vẫn coi là đã trả đủ: staff phải chọn rõ (C1). */
+  @IsOptional() @IsBoolean() acceptShortfall?: boolean;
 }
 
 @ApiTags('Laundry Admin')
@@ -193,15 +195,24 @@ export class LaundryAdminController {
     @Request() req: any,
   ) {
     const actor = buildAuditActorLabel(req.user);
+    const current = await this.vietqr.findTransaction(slug, id);
+    if (!current || current.targetType !== 'laundry_order') throw new BadRequestException('PAYMENT_TRANSACTION_NOT_FOUND');
+    const order = await this.laundry.getOrder(slug, current.targetId);
+    const settlement = laundryManualSettlement(order, current.receivedAmount);
+    // C1: tiền nhận thiếu thì không tự đánh dấu đã trả; staff phải chọn chấp nhận thiếu.
+    if (settlement.shortfall > 0 && !dto.acceptShortfall) throw new BadRequestException('PAYMENT_AMOUNT_SHORT');
     const transaction = await this.vietqr.confirmTransactionManually(slug, id, actor, dto.note);
-    if (transaction.targetType === 'laundry_order') {
-      await this.laundry.updatePaymentStatus(slug, transaction.targetId, 'paid', {
+    if (settlement.markPaid) {
+      const detail = settlement.shortfall > 0
+        ? `Chấp nhận thiếu ${settlement.shortfall} ${order.currency}`
+        : settlement.overpaid > 0 ? `Khách chuyển thừa ${settlement.overpaid} ${order.currency}, cần hoàn` : '';
+      await this.laundry.updatePaymentStatus(slug, order.id, 'paid', {
         method: 'qr',
         reference: transaction.providerTransactionId || transaction.reference,
-        note: dto.note || transaction.note,
+        note: [dto.note || transaction.note, detail].filter(Boolean).join(' · ') || undefined,
       }, actor);
     }
-    return transaction;
+    return { ...transaction, orderMarkedPaid: settlement.markPaid, shortfall: settlement.shortfall, overpaid: settlement.overpaid };
   }
 
   @Get('orders/:id')
@@ -235,4 +246,21 @@ export class LaundryAdminController {
       expressPrice: dto.expressPrice !== undefined ? String(dto.expressPrice) : undefined,
     };
   }
+}
+
+/**
+ * Xác nhận tay một giao dịch laundry: so số tiền thực nhận với tổng order.
+ * - chưa ghi nhận số tiền (giao dịch `pending`, staff tự đối chiếu sao kê) → coi là đủ;
+ * - order đã `paid` → không đổi gì (giao dịch là tiền thừa, chỉ ghi nhận).
+ */
+export function laundryManualSettlement(order: { total?: string | number; paymentStatus?: string }, receivedAmount?: string | number | null) {
+  const due = Number(order.total ?? 0);
+  const received = receivedAmount === null || receivedAmount === undefined || receivedAmount === '' ? null : Number(receivedAmount);
+  if (order.paymentStatus === 'paid') return { markPaid: false, shortfall: 0, overpaid: received ?? 0 };
+  if (received === null || !Number.isFinite(received)) return { markPaid: true, shortfall: 0, overpaid: 0 };
+  return {
+    markPaid: true,
+    shortfall: Math.max(0, due - received),
+    overpaid: Math.max(0, received - due),
+  };
 }

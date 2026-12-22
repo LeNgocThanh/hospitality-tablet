@@ -272,7 +272,27 @@ export default function LaundryPage() {
 
   async function confirmPaymentTransaction(transaction: PaymentTransaction) {
     const note = prompt('Ghi chú xác nhận thanh toán nếu có') ?? undefined;
-    await laundryApi.confirmPaymentTransaction(hotelSlug, transaction.id, { note });
+    try {
+      await laundryApi.confirmPaymentTransaction(hotelSlug, transaction.id, { note });
+      setToast({ msg: 'Đã xác nhận thanh toán', type: 'success' });
+    } catch (err: any) {
+      const code = err?.response?.data?.message;
+      if (code !== 'PAYMENT_AMOUNT_SHORT') {
+        setToast({ msg: typeof code === 'string' ? `Không xác nhận được: ${code}` : 'Không xác nhận được thanh toán', type: 'error' });
+        return;
+      }
+      // Khách chuyển thiếu: chỉ đánh dấu đã trả khi staff chấp nhận phần thiếu.
+      const received = transaction.receivedAmount ? money(transaction.receivedAmount, transaction.currency) : '?';
+      const ok = confirm(`Khách chuyển thiếu (nhận ${received}, cần ${money(transaction.expectedAmount, transaction.currency)}). Vẫn coi order là đã trả đủ?`);
+      if (!ok) return;
+      try {
+        await laundryApi.confirmPaymentTransaction(hotelSlug, transaction.id, { note, acceptShortfall: true });
+        setToast({ msg: 'Đã xác nhận, chấp nhận khách trả thiếu', type: 'success' });
+      } catch {
+        setToast({ msg: 'Không xác nhận được thanh toán', type: 'error' });
+        return;
+      }
+    }
     await loadData();
   }
 

@@ -1,4 +1,5 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Request, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Request, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { GuestScope, GuestScopeGuard } from '../auth/guest-scope.guard';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import axios from 'axios';
@@ -31,10 +32,12 @@ class DeleteLostFoundMediaDto {
 }
 
 @ApiTags('Lost Found')
+@UseGuards(GuestScopeGuard)
 @Controller('v1/lost-found')
 export class LostFoundController {
   constructor(private readonly lostFound: LostFoundService) {}
 
+  @GuestScope('miniapp:lost_found:read')
   @Get('cases/recent')
   @ApiOperation({ summary: 'Guest recent lost and found cases by API key/session' })
   recentCases(@Query('sessionId') sessionId: string | undefined, @Request() req: any) {
@@ -44,6 +47,7 @@ export class LostFoundController {
     });
   }
 
+  @GuestScope('miniapp:lost_found:read')
   @Get('cases/:id')
   @ApiOperation({ summary: 'Guest get lost and found case status' })
   getCase(@Param('id') id: string, @Query('sessionId') sessionId: string | undefined, @Request() req: any) {
@@ -53,6 +57,7 @@ export class LostFoundController {
     });
   }
 
+  @GuestScope('miniapp:lost_found:create')
   @Patch('cases/:id/cancel')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Guest cancel early lost and found case' })
@@ -64,6 +69,7 @@ export class LostFoundController {
     });
   }
 
+  @GuestScope('miniapp:lost_found:create')
   @Post('cases')
   @ApiOperation({ summary: 'Guest create lost and found case' })
   createCase(@Body() dto: CreateLostFoundCaseDto, @Request() req: any) {
@@ -85,6 +91,7 @@ export class LostFoundController {
     }, req.user?.keyLabel ?? 'guest');
   }
 
+  @GuestScope('miniapp:lost_found:create')
   @Post('media/upload')
   @HttpCode(HttpStatus.OK)
   @UseInterceptors(FileInterceptor('file'))
@@ -116,6 +123,7 @@ export class LostFoundController {
     };
   }
 
+  @GuestScope('miniapp:lost_found:create')
   @Post('media/delete')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Guest delete lost and found image/video from Cloudinary' })

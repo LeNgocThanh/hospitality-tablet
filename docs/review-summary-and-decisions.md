@@ -65,6 +65,7 @@ Các lỗi dưới đây lặp lại ở nhiều nơi, nên sửa **một lần 
 7. **Múi giờ:** giờ phục vụ, SLA và báo cáo theo ngày đang tính theo UTC của server, không theo `settings.timezone` của khách sạn (hotel-service-registry C1, session-analytics `byDay`).
 8. **Seed và cấu hình chạy trong đường đọc:** `ensureDefaultCatalogs` chạy trên mỗi tin nhắn. DTO settings làm mất key một cách im lặng (hotel-service-registry D1, D2).
 9. **Route mini-app khách không kiểm scope** (laundry A1): `ApiKeyGuard` chỉ kiểm key/token hợp lệ, không kiểm `miniapp:<app>:create/read`. Token của app này (ví dụ QR bàn nhà hàng) gọi được API của app khác (laundry, transport, maintenance, lost-found). Cần decorator scope chung cho mọi route khách và test quét route.
+   - **Đã sửa (đợt 1 laundry, 2026-12-22):** `@GuestScope` + `GuestScopeGuard` (`apps/gateway/src/auth/guest-scope.guard.ts`) gắn cho restaurant, laundry, transport, maintenance, lost-found và 3 route huỷ trên tablet trong `voice-chat.controller`. Route quên khai scope bị chặn; test quét mọi route khách. Các route còn lại của `voice-chat.controller` (chat, dịch vụ, phiên…) chưa dùng guard này, để lại cho phần RBAC.
 10. **Thiếu test:** test orchestrator không compile. Chưa có bảng test định tuyến vi/en. Chưa có test phân quyền theo khách sạn.
 
 ## 3. Giai đoạn 0 – Bảo mật chung (làm trước mọi thứ khác)

@@ -2,7 +2,8 @@ import axios from 'axios';
 
 const runtimeParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
 const BASE = runtimeParams.get('apiUrl') || import.meta.env.VITE_API_URL || 'http://localhost:3000';
-const API_KEY = runtimeParams.get('apiKey') || runtimeParams.get('xApiKey') || runtimeParams.get('key') || import.meta.env.VITE_API_KEY || '';
+// Không đọc API key trên URL (link có key là lộ key). Tablet truyền `miniAppToken`; `VITE_API_KEY` chỉ dùng khi dev.
+const API_KEY = import.meta.env.VITE_API_KEY || '';
 const MINI_APP_TOKEN = runtimeParams.get('miniAppToken') || '';
 const MINI_APP_TOKEN_TYPE = runtimeParams.get('miniAppTokenType') || 'Bearer';
 export const RUNTIME_SESSION_ID = runtimeParams.get('sessionId') || '';
@@ -57,6 +58,8 @@ export interface LaundryOrder {
   currency: string;
   createdAt?: string;
   updatedAt?: string;
+  /** Trả về lúc tạo order; gửi lại qua header `X-Guest-Token` để xem/huỷ/thanh toán order này. */
+  guestAccessToken?: string;
   lines?: Array<{
     id: string;
     itemSnapshot?: Record<string, any>;
@@ -81,11 +84,18 @@ export interface LaundryVietqrPayment {
   transactionStatus?: string;
 }
 
+function guestHeaders(guestToken?: string) {
+  return guestToken ? { 'X-Guest-Token': guestToken } : {};
+}
+
 export const laundryApi = {
   catalog: () => api.get<{ categories: LaundryCategory[]; items: LaundryItem[]; prices: LaundryPrice[] }>('/v1/laundry/catalog'),
   createOrder: (data: any) => api.post<LaundryOrder>('/v1/laundry/orders', data),
-  getOrder: (id: string, sessionId?: string) => api.get<LaundryOrder>(`/v1/laundry/orders/${id}`, { params: { sessionId } }),
-  getVietqr: (id: string, sessionId?: string) => api.get<LaundryVietqrPayment>(`/v1/laundry/orders/${id}/vietqr`, { params: { sessionId } }),
-  cancelOrder: (id: string, data: { sessionId?: string; reason?: string }) =>
-    api.patch<LaundryOrder>(`/v1/laundry/orders/${id}/cancel`, data),
+  // Quyền xem/huỷ dựa trên header X-Guest-Token hoặc key gắn phòng, không qua sessionId.
+  getOrder: (id: string, guestToken?: string) =>
+    api.get<LaundryOrder>(`/v1/laundry/orders/${id}`, { headers: guestHeaders(guestToken) }),
+  getVietqr: (id: string, guestToken?: string) =>
+    api.get<LaundryVietqrPayment>(`/v1/laundry/orders/${id}/vietqr`, { headers: guestHeaders(guestToken) }),
+  cancelOrder: (id: string, data: { reason?: string }, guestToken?: string) =>
+    api.patch<LaundryOrder>(`/v1/laundry/orders/${id}/cancel`, data, { headers: guestHeaders(guestToken) }),
 };

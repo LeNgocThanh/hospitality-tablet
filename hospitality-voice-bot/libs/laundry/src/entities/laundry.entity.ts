@@ -124,6 +124,7 @@ export class LaundryPrice {
 }
 
 @Entity('laundry_orders')
+@Index('uq_laundry_order_code', ['hotelId', 'orderCode'], { unique: true })
 export class LaundryOrder {
   @PrimaryGeneratedColumn('uuid')
   id: string;

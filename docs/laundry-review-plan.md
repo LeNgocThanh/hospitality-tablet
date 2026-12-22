@@ -86,7 +86,7 @@ Vấn đề chính:
 
 ## E. Test
 
-Không có test nào cho `LaundryService`; webhook laundry chỉ có mock trong spec webhook.
+Không có test nào cho `LaundryService`; webhook laundry chỉ có mock trong spec webhook. *(Đợt 1 đã thêm test cho tạo order, quyền khách, guest token, xác nhận tay.)*
 
 ## Kế hoạch sửa đề xuất
 
@@ -105,6 +105,35 @@ Không có test nào cho `LaundryService`; webhook laundry chỉ có mock trong 
 8. **Xác nhận tay (C1):** chỉ đánh dấu đã trả khi đủ tiền; thiếu/thừa đi qua luồng tra soát.
 9. **Mini-app (A8):** bỏ đọc `apiKey` trên URL.
 10. **Transaction (B6):** `createOrder` chạy trong transaction, kiểm cùng tiền tệ.
+
+#### Tiến độ đợt 1 (2026-12-22, nhánh `fix/laundry-batch1`) – đã làm xong
+
+| Mục | Đã làm | File chính |
+| --- | --- | --- |
+| A1 | `@GuestScope(...)` + `GuestScopeGuard`, gắn ở cấp controller cho restaurant, laundry, transport, maintenance, lost-found. Route xem cần `miniapp:<app>:read`, route tạo/huỷ/upload cần `miniapp:<app>:create`. Route quên khai scope bị chặn (`GUEST_SCOPE_NOT_DECLARED`). Scope cũ `order:create`/`order:read` vẫn được nhận cho food-order. Ba route huỷ trên tablet (`/v1/hotel/{laundry-orders,transport-requests,maintenance-tickets}/:id/cancel`) cũng kiểm scope. | `auth/guest-scope.guard.ts` |
+| A2 | Key/token gắn phòng: phòng lấy từ key, bỏ qua `roomNumber` client gửi. Key không gắn phòng: khách tự nhập, order ghi `metadata.roomVerified = false`. | `laundry.controller.ts` |
+| A3 | Giá luôn lấy theo item của order; `priceId` không thuộc `itemId` → `LAUNDRY_PRICE_NOT_FOUND`. | `laundry.service.ts` |
+| A4 | DTO dòng lồng nhau: `itemId`/`priceId` là UUID, `serviceType` trong danh sách, số lượng nguyên 1–99, 1–50 dòng, giới hạn độ dài chuỗi. Service kiểm lại (`LAUNDRY_QUANTITY_INVALID`, `LAUNDRY_ORDER_TOO_MANY_LINES`). Client không còn gửi được `orderCode`, `status`, `paymentStatus`, `total`, `metadata`. | `laundry.controller.ts`, `laundry.service.ts` |
+| A5 | Tạo order trả `guestAccessToken` (HMAC, dạng `<orderId>.<sig>`). Xem/huỷ/VietQR dùng header `X-Guest-Token`, hoặc key gắn phòng đã tạo order. Không nhận `sessionId` client gửi; `metadata.sessionId` chỉ lấy từ mini-app token đã ký. Số điện thoại trả cho khách được che. | `laundry-utils.ts`, `laundry.service.ts` |
+| A6 | Mã `LD` + 8 ký tự Crockford base32 ngẫu nhiên, unique index `(hotelId, orderCode)`, trùng thì sinh lại (tối đa 3 lần). Webhook đổi sang `bodyLength: 8`; mã cũ `LD-XXXXXXXX` vẫn khớp (`getOrderByCode` thử thêm dạng có `-`). | `laundry-utils.ts`, entity, `vietqr-payment-webhook.service.ts` |
+| A7 | Không sinh VietQR cho order `cancelled`, thanh toán `refunded`/`voided`, hoặc tổng tiền ≤ 0 (`reason: LAUNDRY_ORDER_NOT_PAYABLE`). | `laundry.controller.ts` |
+| A8 | Mini-app không đọc `apiKey`/`xApiKey`/`key` trên URL nữa (`VITE_API_KEY` chỉ dùng khi dev). Lưu `guestAccessToken` trong lịch sử order ở máy, gửi kèm khi xem/huỷ/lấy QR. Giới hạn số lượng 99 trong giỏ. | `hospitality-laundry/src/api/client.ts`, `App.tsx` |
+| B6 | Lưu order, dòng và log trong một transaction. Các dòng khác tiền tệ → `LAUNDRY_ORDER_MIXED_CURRENCY`. | `laundry.service.ts` |
+| C1 | Route xác nhận tay chỉ nhận giao dịch `laundry_order`. Giao dịch nhận thiếu → `PAYMENT_AMOUNT_SHORT`, trừ khi staff gửi `acceptShortfall: true` (admin hỏi lại bằng hộp xác nhận). Nhận thừa → đánh dấu đã trả, ghi chú phần thừa cần hoàn. Order đã trả thì không đổi trạng thái. | `laundry-admin.controller.ts`, admin `laundry/page.tsx` |
+| Thêm | `listRecentOrdersForSource` không có nguồn lọc thì trả rỗng (trước đây trả mọi order của khách sạn). | `laundry.service.ts` |
+
+Test: `guest-scope.guard.spec.ts` (gồm test quét mọi route khách của 5 controller), `laundry.service.spec.ts`, `laundry-admin.controller.spec.ts`.
+
+Lưu ý khi triển khai:
+- Tablet không gắn phòng (`context.roomNumber` trống) không còn xem/huỷ được order theo key; phải dùng guest token. Theo Q21, tablet đặt cố định trong phòng nên cần gắn phòng cho key.
+- Key/mini-app token bị chỉnh tay bỏ scope `miniapp:<app>:*` sẽ bị chặn ở route của app đó (trước đây vẫn gọi được).
+- Order tạo trước đợt 1 không có guest token: chỉ xem được qua key gắn phòng đã tạo order.
+
+Còn tồn (ngoài phạm vi đợt 1, ghi lại để không quên):
+- `GET /v1/hotel/activities/my-recent` vẫn nhận `sessionId`/`tableCode` từ query để lọc hoạt động gần đây của mọi mini-app (lỗi giống A5, xuyên module).
+- Mini-app food-order, transport, maintenance, lost-found vẫn đọc `apiKey` trên URL (giống A8).
+- Transport, maintenance, lost-found còn lấy phòng từ client (`dto.roomNumber || context.roomNumber`) và xem/huỷ bằng `sessionId` (giống A2, A5): sửa khi review từng module.
+- Webhook vẫn đánh dấu `paid` cho order đã huỷ nếu tiền về đủ: xử lý cùng luồng hoàn tiền ở đợt 2.
 
 ### Đợt 2 – Nghiệp vụ (cần chốt Q31–Q38)
 

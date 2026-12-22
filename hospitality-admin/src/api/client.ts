@@ -360,7 +360,7 @@ export const laundryApi = {
     api.get(`/v1/admin/hotels/${slug}/laundry/bills`, { params }),
   listPaymentTransactions: (slug: string, params?: { status?: string; limit?: number }) =>
     api.get(`/v1/admin/hotels/${slug}/laundry/payment-transactions`, { params }),
-  confirmPaymentTransaction: (slug: string, id: string, data: { note?: string }) =>
+  confirmPaymentTransaction: (slug: string, id: string, data: { note?: string; acceptShortfall?: boolean }) =>
     api.post(`/v1/admin/hotels/${slug}/laundry/payment-transactions/${id}/confirm`, data),
   updatePaymentStatus: (slug: string, id: string, data: { paymentStatus: string; method?: string; reference?: string; note?: string }) =>
     api.patch(`/v1/admin/hotels/${slug}/laundry/orders/${id}/payment-status`, data),

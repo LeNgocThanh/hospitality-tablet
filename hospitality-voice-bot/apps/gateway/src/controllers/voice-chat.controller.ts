@@ -17,6 +17,7 @@ import { AnalyticsService, ConversationRealtimeService } from '@app/analytics';
 import { VoiceChatDto, IngestDocumentDto, IngestFileDto, UpdateRagDocumentDto } from '../dto/voice-chat.dto';
 import { VoiceChatRequest, SupportedLang } from '@app/shared';
 import { Public, JwtAuthGuard } from '../auth/auth.guard';
+import { GuestScope, GuestScopeGuard } from '../auth/guest-scope.guard';
 import { PermissionGuard, RequirePermissions } from '../identity/permission.guard';
 import { ChatThrottle, IngestThrottle, NoThrottle } from '../auth/throttle.decorator';
 import { ServiceRegistry } from '@app/hotel';
@@ -577,6 +578,8 @@ export class VoiceChatController {
   }
 
   @Patch('hotel/transport-requests/:id/cancel')
+  @UseGuards(GuestScopeGuard)
+  @GuestScope('miniapp:transport:create')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Tablet hủy yêu cầu đặt xe khi còn giai đoạn sớm' })
   async cancelOwnTransportRequest(
@@ -593,6 +596,8 @@ export class VoiceChatController {
   }
 
   @Patch('hotel/maintenance-tickets/:id/cancel')
+  @UseGuards(GuestScopeGuard)
+  @GuestScope('miniapp:maintenance:create')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Tablet hủy ticket bảo trì khi còn mới gửi' })
   async cancelOwnMaintenanceTicket(
@@ -609,6 +614,8 @@ export class VoiceChatController {
   }
 
   @Patch('hotel/laundry-orders/:id/cancel')
+  @UseGuards(GuestScopeGuard)
+  @GuestScope('miniapp:laundry:create')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Tablet hủy order giặt là khi còn mới gửi' })
   async cancelOwnLaundryOrder(
@@ -616,9 +623,10 @@ export class VoiceChatController {
     @Body() body: { sessionId?: string; reason?: string },
     @Request() req: any,
   ) {
+    // Tablet gắn phòng huỷ order do chính nó tạo; không nhận sessionId client gửi (laundry A5).
     const order = await this.laundry.cancelGuestOrder(req.user.hotelId, id, {
       apiKeyId: req.user?.keyId,
-      sessionId: body.sessionId,
+      locationBound: req.user?.keyType !== 'table_qr' && Boolean(req.user?.context?.roomNumber),
       reason: body.reason,
     });
     return { success: true, order };

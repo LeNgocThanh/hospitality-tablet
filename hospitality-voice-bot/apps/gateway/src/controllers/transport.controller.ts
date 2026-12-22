@@ -1,4 +1,5 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Request } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Request, UseGuards } from '@nestjs/common';
+import { GuestScope, GuestScopeGuard } from '../auth/guest-scope.guard';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { IsOptional, IsString } from 'class-validator';
 import { TransportRequestType, TransportService } from '@app/transport';
@@ -24,16 +25,19 @@ class CreateTransportRequestDto {
 }
 
 @ApiTags('Transport')
+@UseGuards(GuestScopeGuard)
 @Controller('v1/transport')
 export class TransportController {
   constructor(private readonly transport: TransportService) {}
 
+  @GuestScope('miniapp:transport:read')
   @Get('catalog')
   @ApiOperation({ summary: 'Danh mục đối tác xe cho khách theo API key' })
   getCatalog(@Request() req: any) {
     return this.transport.getCatalog(req.user.hotelId);
   }
 
+  @GuestScope('miniapp:transport:read')
   @Get('requests/:id')
   @ApiOperation({ summary: 'Khách xem trạng thái yêu cầu đặt xe' })
   getRequest(@Param('id') id: string, @Query('sessionId') sessionId: string | undefined, @Request() req: any) {
@@ -43,6 +47,7 @@ export class TransportController {
     });
   }
 
+  @GuestScope('miniapp:transport:create')
   @Patch('requests/:id/cancel')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Khách hủy yêu cầu đặt xe khi còn giai đoạn sớm' })
@@ -54,6 +59,7 @@ export class TransportController {
     });
   }
 
+  @GuestScope('miniapp:transport:create')
   @Post('requests')
   @ApiOperation({ summary: 'Khách tạo yêu cầu đặt xe/đưa đón' })
   createRequest(@Body() dto: CreateTransportRequestDto, @Request() req: any) {

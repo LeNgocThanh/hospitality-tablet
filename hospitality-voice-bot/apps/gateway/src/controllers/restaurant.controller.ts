@@ -1,4 +1,5 @@
-import { BadRequestException, Body, Controller, Get, Headers, Param, Post, Request } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, Param, Post, Request, UseGuards } from '@nestjs/common';
+import { GuestScope, GuestScopeGuard } from '../auth/guest-scope.guard';
 import { JwtService } from '@nestjs/jwt';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
@@ -81,6 +82,7 @@ class CancelFoodOrderDto {
  * Webhook VietQR nằm ở `/v1/vietqr/restaurant/webhook/:hotelId` (route cũ `/v1/restaurant/vietqr/*` đã bỏ).
  */
 @ApiTags('Restaurant')
+@UseGuards(GuestScopeGuard)
 @Controller('v1/restaurant')
 export class RestaurantController {
   constructor(
@@ -131,42 +133,49 @@ export class RestaurantController {
     };
   }
 
+  @GuestScope('miniapp:food_order:read')
   @Get('menu')
   @ApiOperation({ summary: 'Menu đang áp dụng cho hotel theo API key' })
   async getActiveMenu(@Request() req: any) {
     return this.restaurant.getActiveMenu(req.user.hotelId, await this.hotelTimezone(req.user.hotelId));
   }
 
+  @GuestScope('miniapp:food_order:read')
   @Get('menus')
   @ApiOperation({ summary: 'Danh sách menu đang bật cho app đặt món' })
   async listMenus(@Request() req: any) {
     return this.restaurant.listEnabledMenusWithEntries(req.user.hotelId, await this.hotelTimezone(req.user.hotelId));
   }
 
+  @GuestScope('miniapp:food_order:read')
   @Get('promotions')
   @ApiOperation({ summary: 'Danh sách khuyến mãi đang bật cho app đặt món' })
   async listPromotions(@Request() req: any) {
     return this.restaurant.listActivePromotions(req.user.hotelId, await this.hotelTimezone(req.user.hotelId));
   }
 
+  @GuestScope('miniapp:food_order:read')
   @Get('tables/:tableCode')
   @ApiOperation({ summary: 'Thông tin bàn theo mã bàn' })
   getTable(@Param('tableCode') tableCode: string, @Request() req: any) {
     return this.restaurant.findTableByCode(req.user.hotelId, tableCode);
   }
 
+  @GuestScope('miniapp:food_order:read')
   @Get('orders/:id')
   @ApiOperation({ summary: 'Khách xem trạng thái order' })
   getOrder(@Param('id') id: string, @Headers('x-guest-token') guestToken: string | undefined, @Request() req: any) {
     return this.restaurant.getGuestOrder(req.user.hotelId, id, this.guestActor(req, guestToken));
   }
 
+  @GuestScope('miniapp:food_order:read')
   @Get('dining-sessions/:id')
   @ApiOperation({ summary: 'Khách xem bill gồm nhiều order' })
   getDiningSession(@Param('id') id: string, @Headers('x-guest-token') guestToken: string | undefined, @Request() req: any) {
     return this.restaurant.getGuestDiningSession(req.user.hotelId, id, this.guestActor(req, guestToken));
   }
 
+  @GuestScope('miniapp:food_order:read')
   @Get('dining-sessions/:id/vietqr')
   @ApiOperation({ summary: 'Khách lấy mã VietQR cho bill nếu hotel đã bật' })
   async getDiningSessionVietqr(@Param('id') id: string, @Headers('x-guest-token') guestToken: string | undefined, @Request() req: any) {
@@ -177,6 +186,7 @@ export class RestaurantController {
     return diningSessionVietqr(this.vietqr, hotel, session);
   }
 
+  @GuestScope('miniapp:food_order:create')
   @Post('orders/:id/cancel')
   @ApiOperation({ summary: 'Khách huỷ order khi còn mới gửi' })
   async cancelOrder(
@@ -201,6 +211,7 @@ export class RestaurantController {
     return order;
   }
 
+  @GuestScope('miniapp:food_order:create')
   @Post('orders')
   @ApiOperation({ summary: 'Khách tạo order món ăn' })
   async createOrder(@Body() dto: CreateFoodOrderDto, @Headers('x-guest-token') guestToken: string | undefined, @Request() req: any) {

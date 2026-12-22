@@ -13,8 +13,49 @@ import {
   LaundryServiceType,
   LaundryStatusLog,
 } from './entities/laundry.entity';
+import {
+  generateLaundryOrderCode,
+  LAUNDRY_MAX_LINE_QUANTITY,
+  LAUNDRY_MAX_ORDER_LINES,
+  legacyLaundryOrderCode,
+  verifyLaundryGuestToken,
+} from './laundry-utils';
 
 type LaundryOrderLineInput = { itemId: string; priceId?: string; serviceType?: LaundryServiceType; quantity?: number; note?: string };
+
+export type LaundryGuestActor = {
+  apiKeyId?: string;
+  /** Key/token gắn cố định với phòng (context có `roomNumber`). */
+  locationBound?: boolean;
+  /** Token trả về lúc tạo order (header `X-Guest-Token`). */
+  guestToken?: string;
+};
+
+export function canGuestAccessLaundryOrder(order: Pick<LaundryOrder, 'id' | 'metadata'>, actor: LaundryGuestActor) {
+  if (actor.guestToken && verifyLaundryGuestToken(actor.guestToken) === order.id) return true;
+  const sourceApiKeyId = order.metadata?.sourceApiKeyId;
+  return Boolean(actor.locationBound && actor.apiKeyId && sourceApiKeyId && sourceApiKeyId === actor.apiKeyId);
+}
+
+/** Số lượng phải là số nguyên 1–99 (A4). */
+export function normalizeLaundryQuantity(value: unknown) {
+  const quantity = value === undefined || value === null ? 1 : Number(value);
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > LAUNDRY_MAX_LINE_QUANTITY) {
+    throw new BadRequestException('LAUNDRY_QUANTITY_INVALID');
+  }
+  return quantity;
+}
+
+function isUniqueViolation(err: any) {
+  return err?.code === '23505' || err?.driverError?.code === '23505';
+}
+
+function maskPhone(phone?: string | null) {
+  if (!phone) return phone ?? undefined;
+  const digits = String(phone);
+  if (digits.length <= 6) return '*'.repeat(digits.length);
+  return `${digits.slice(0, 3)}${'*'.repeat(digits.length - 6)}${digits.slice(-3)}`;
+}
 
 @Injectable()
 export class LaundryService {
@@ -121,76 +162,101 @@ export class LaundryService {
   async createOrder(hotelId: string, data: Partial<LaundryOrder> & { lines?: LaundryOrderLineInput[] }) {
     const inputLines = data.lines ?? [];
     if (!inputLines.length) throw new BadRequestException('LAUNDRY_ORDER_EMPTY');
+    if (inputLines.length > LAUNDRY_MAX_ORDER_LINES) throw new BadRequestException('LAUNDRY_ORDER_TOO_MANY_LINES');
     const itemIds = Array.from(new Set(inputLines.map(line => line.itemId).filter(Boolean)));
-    const priceIds = Array.from(new Set(inputLines.map(line => line.priceId).filter(Boolean))) as string[];
     const [items, prices] = await Promise.all([
       this.itemRepo.findBy({ hotelId, id: In(itemIds) }),
-      priceIds.length
-        ? this.priceRepo.findBy({ hotelId, id: In(priceIds) })
-        : this.priceRepo.findBy({ hotelId, itemId: In(itemIds), enabled: true }),
+      // Luôn lấy giá theo item của order: `priceId` client gửi phải nằm trong tập này (A3).
+      this.priceRepo.findBy({ hotelId, itemId: In(itemIds), enabled: true }),
     ]);
     const itemsById = new Map(items.filter(item => item.enabled && item.available).map(item => [item.id, item]));
-    const pricesById = new Map(prices.filter(price => price.enabled).map(price => [price.id, price]));
-    const pricesByItemAndType = new Map(prices.filter(price => price.enabled).map(price => [`${price.itemId}:${price.serviceType}`, price]));
+    const pricesById = new Map(prices.map(price => [price.id, price]));
+    const pricesByItemAndType = new Map(prices.map(price => [`${price.itemId}:${price.serviceType}`, price]));
     const builtLines = inputLines.map(line => {
       const item = itemsById.get(line.itemId);
       if (!item) throw new BadRequestException('LAUNDRY_ITEM_UNAVAILABLE');
       const price = line.priceId ? pricesById.get(line.priceId) : pricesByItemAndType.get(`${line.itemId}:${line.serviceType ?? 'wash'}`);
-      if (!price) throw new BadRequestException('LAUNDRY_PRICE_NOT_FOUND');
-      const quantity = Math.max(1, Number(line.quantity ?? 1));
+      if (!price || price.itemId !== item.id) throw new BadRequestException('LAUNDRY_PRICE_NOT_FOUND');
+      const quantity = normalizeLaundryQuantity(line.quantity);
       const serviceType = line.serviceType ?? price.serviceType;
       const unitPrice = serviceType === 'express' && price.expressAvailable && price.expressPrice
         ? Number(price.expressPrice)
         : Number(price.price);
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) throw new BadRequestException('LAUNDRY_PRICE_INVALID');
       const lineTotal = quantity * unitPrice;
       return { input: line, item, price, quantity, serviceType, unitPrice, lineTotal };
     });
+    const currencies = new Set(builtLines.map(line => line.price.currency || 'VND'));
+    if (currencies.size > 1) throw new BadRequestException('LAUNDRY_ORDER_MIXED_CURRENCY');
+    const currency = builtLines[0].price.currency || 'VND';
     const subtotal = builtLines.reduce((sum, line) => sum + line.lineTotal, 0);
-    const order = await this.orderRepo.save(this.orderRepo.create({
-      ...data,
-      hotelId,
-      orderCode: data.orderCode ?? `LD-${Date.now().toString(36).toUpperCase()}`,
-      status: data.status ?? 'submitted',
-      subtotal: subtotal.toFixed(2),
-      total: subtotal.toFixed(2),
-      currency: data.currency ?? builtLines[0]?.price.currency ?? 'VND',
-      paymentStatus: data.paymentStatus ?? 'unpaid',
-      metadata: {
-        ...(data.metadata ?? {}),
-        snapshotVersion: 1,
-        itemCount: builtLines.reduce((sum, line) => sum + line.quantity, 0),
-      },
-    }));
-    await this.lineRepo.save(builtLines.map(line => this.lineRepo.create({
-      hotelId,
-      orderId: order.id,
-      itemId: line.item.id,
-      priceId: line.price.id,
-      serviceType: line.serviceType,
-      itemSnapshot: {
+
+    const persist = (orderCode: string) => this.orderRepo.manager.transaction(async manager => {
+      const orderRepo = manager.getRepository(LaundryOrder);
+      const lineRepo = manager.getRepository(LaundryOrderLine);
+      const logRepo = manager.getRepository(LaundryStatusLog);
+      const order = await orderRepo.save(orderRepo.create({
+        hotelId,
+        orderCode,
+        status: 'submitted',
+        guestName: data.guestName,
+        guestPhone: data.guestPhone,
+        roomNumber: data.roomNumber,
+        pickupTime: data.pickupTime,
+        deliveryTime: data.deliveryTime,
+        note: data.note,
+        subtotal: subtotal.toFixed(2),
+        total: subtotal.toFixed(2),
+        currency,
+        paymentStatus: 'unpaid',
+        metadata: {
+          ...(data.metadata ?? {}),
+          snapshotVersion: 1,
+          itemCount: builtLines.reduce((sum, line) => sum + line.quantity, 0),
+        },
+      }));
+      await lineRepo.save(builtLines.map(line => lineRepo.create({
+        hotelId,
+        orderId: order.id,
         itemId: line.item.id,
-        sku: line.item.sku,
-        name: line.item.name,
-        categoryId: line.item.categoryId,
-        serviceType: line.serviceType,
         priceId: line.price.id,
+        serviceType: line.serviceType,
+        itemSnapshot: {
+          itemId: line.item.id,
+          sku: line.item.sku,
+          name: line.item.name,
+          categoryId: line.item.categoryId,
+          serviceType: line.serviceType,
+          priceId: line.price.id,
+          unitPrice: line.unitPrice.toFixed(2),
+          currency: line.price.currency,
+        },
+        quantity: line.quantity,
         unitPrice: line.unitPrice.toFixed(2),
-        currency: line.price.currency,
-      },
-      quantity: line.quantity,
-      unitPrice: line.unitPrice.toFixed(2),
-      lineTotal: line.lineTotal.toFixed(2),
-      note: line.input.note,
-    })));
-    await this.logRepo.save(this.logRepo.create({
-      hotelId,
-      orderId: order.id,
-      fromStatus: 'none',
-      toStatus: order.status,
-      actor: data.metadata?.actor,
-      note: data.note,
-    }));
-    return this.getOrder(hotelId, order.id);
+        lineTotal: line.lineTotal.toFixed(2),
+        note: line.input.note,
+      })));
+      await logRepo.save(logRepo.create({
+        hotelId,
+        orderId: order.id,
+        fromStatus: 'none',
+        toStatus: order.status,
+        actor: data.metadata?.actor,
+        note: data.note,
+      }));
+      return order;
+    });
+
+    // Mã trùng (rất hiếm) thì sinh mã khác và chạy lại cả transaction.
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const order = await persist(generateLaundryOrderCode());
+        return this.getOrder(hotelId, order.id);
+      } catch (err: any) {
+        if (attempt < 3 && isUniqueViolation(err)) continue;
+        throw err;
+      }
+    }
   }
 
   async getOrder(hotelId: string, id: string) {
@@ -204,28 +270,35 @@ export class LaundryService {
   }
 
   async getOrderByCode(hotelId: string, orderCode: string) {
-    const order = await this.orderRepo.findOne({ where: { hotelId, orderCode } });
+    let order = await this.orderRepo.findOne({ where: { hotelId, orderCode } });
+    // Order cũ lưu mã `LD-XXXX`; nội dung chuyển khoản không có `-`.
+    const legacyCode = order ? null : legacyLaundryOrderCode(orderCode);
+    if (legacyCode) order = await this.orderRepo.findOne({ where: { hotelId, orderCode: legacyCode } });
     if (!order) throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
     return this.getOrder(hotelId, order.id);
   }
 
-  async getGuestOrder(hotelId: string, id: string, context: { apiKeyId?: string; sessionId?: string }) {
+  /**
+   * Khách chỉ xem được order khi:
+   * - có guest token của đúng order (trả về lúc tạo order), hoặc
+   * - gọi bằng key/token gắn cố định với phòng và chính key đó đã tạo order.
+   * Không nhận `sessionId` client gửi làm bằng chứng (A5). Không tìm thấy và không có quyền đều trả 404.
+   */
+  async getGuestOrder(hotelId: string, id: string, actor: LaundryGuestActor = {}) {
     const order = await this.getOrder(hotelId, id);
-    const metadata = order.metadata ?? {};
-    if (metadata.sourceApiKeyId && context.apiKeyId && metadata.sourceApiKeyId === context.apiKeyId) return order;
-    if (metadata.sessionId && context.sessionId && metadata.sessionId === context.sessionId) return order;
-    throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
+    if (!canGuestAccessLaundryOrder(order, actor)) throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
+    return { ...order, guestPhone: maskPhone(order.guestPhone) };
   }
 
   async listRecentOrdersForSource(hotelId: string, query: { sourceApiKeyId?: string; sessionId?: string; endedSinceDays?: number } = {}) {
     const endedSince = new Date(Date.now() - Math.max(1, Number(query.endedSinceDays ?? 2)) * 24 * 60 * 60 * 1000);
+    // Không có nguồn để lọc thì không trả gì (tránh trả mọi order của khách sạn).
+    if (!query.sourceApiKeyId && !query.sessionId) return [];
     const qb = this.orderRepo.createQueryBuilder('order').where('order.hotelId = :hotelId', { hotelId });
-    if (query.sourceApiKeyId || query.sessionId) {
-      qb.andWhere(`((order.metadata ->> 'sourceApiKeyId') = :sourceApiKeyId OR (order.metadata ->> 'sessionId') = :sessionId)`, {
-        sourceApiKeyId: query.sourceApiKeyId ?? '',
-        sessionId: query.sessionId ?? '',
-      });
-    }
+    qb.andWhere(`((order.metadata ->> 'sourceApiKeyId') = :sourceApiKeyId OR (order.metadata ->> 'sessionId') = :sessionId)`, {
+      sourceApiKeyId: query.sourceApiKeyId ?? '',
+      sessionId: query.sessionId ?? '',
+    });
     qb.andWhere('(order.status NOT IN (:...endedStatuses) OR order.updatedAt >= :endedSince)', {
       endedStatuses: ['completed', 'cancelled'],
       endedSince,
@@ -242,10 +315,10 @@ export class LaundryService {
     return orders.map(order => ({ ...order, lines: linesByOrderId.get(order.id) ?? [] }));
   }
 
-  async cancelGuestOrder(hotelId: string, id: string, context: { apiKeyId?: string; sessionId?: string; reason?: string }) {
-    const order = await this.getGuestOrder(hotelId, id, context);
+  async cancelGuestOrder(hotelId: string, id: string, actor: LaundryGuestActor & { reason?: string } = {}) {
+    const order = await this.getGuestOrder(hotelId, id, actor);
     if (order.status !== 'submitted') throw new BadRequestException('LAUNDRY_ORDER_CANNOT_CANCEL');
-    return this.updateOrderStatus(hotelId, id, 'cancelled', context.reason, 'guest');
+    return this.updateOrderStatus(hotelId, id, 'cancelled', actor.reason, 'guest');
   }
 
   listOrders(hotelId: string, query: { status?: LaundryOrderStatus; from?: string; to?: string } = {}) {

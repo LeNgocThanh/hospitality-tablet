@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { HotelService } from '@app/hotel';
-import { LaundryService } from '@app/laundry';
+import { LAUNDRY_CODE_BODY_LENGTH, LAUNDRY_CODE_PREFIX, LaundryService } from '@app/laundry';
 import { RESTAURANT_CODE_BODY_LENGTH, RestaurantService } from '@app/restaurant';
 import { classifyReceivedAmount, ParsedVietqrWebhook, VietqrConfig, VietqrReferencePattern, VietqrService, VietqrWebhookHeaders, VietqrWebhookLogStatus } from '@app/vietqr';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -14,8 +14,8 @@ export type VietqrWebhookResponse = { ok: true; success: true; total: number; re
 
 const REFERENCE_PATTERNS: Record<VietqrWebhookScope, VietqrReferencePattern> = {
   restaurant: { codePrefix: 'DS', bodyLength: RESTAURANT_CODE_BODY_LENGTH },
-  // Mã laundry hiện dạng `LD-XXXX` (theo thời gian); sẽ đổi ở đợt review laundry.
-  laundry: { codePrefix: 'LD', storedWithHyphen: true },
+  // Mã laundry ngẫu nhiên `LDXXXXXXXX` (đợt 1 laundry). Order cũ `LD-XXXXXXXX` vẫn khớp nhờ getOrderByCode.
+  laundry: { codePrefix: LAUNDRY_CODE_PREFIX, bodyLength: LAUNDRY_CODE_BODY_LENGTH },
 };
 
 @Injectable()

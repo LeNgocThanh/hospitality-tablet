@@ -1,4 +1,5 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Request, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Request, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { GuestScope, GuestScopeGuard } from '../auth/guest-scope.guard';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import axios from 'axios';
@@ -30,6 +31,7 @@ class DeleteMaintenanceMediaDto {
 }
 
 @ApiTags('Maintenance')
+@UseGuards(GuestScopeGuard)
 @Controller('v1/maintenance')
 export class MaintenanceController {
   constructor(
@@ -37,12 +39,14 @@ export class MaintenanceController {
     private readonly notifications: NotificationsService,
   ) {}
 
+  @GuestScope('miniapp:maintenance:read')
   @Get('catalog')
   @ApiOperation({ summary: 'Danh mục lỗi/bảo trì cho khách theo API key' })
   getCatalog(@Request() req: any) {
     return this.maintenance.getCatalog(req.user.hotelId);
   }
 
+  @GuestScope('miniapp:maintenance:read')
   @Get('tickets/:id')
   @ApiOperation({ summary: 'Khách xem trạng thái ticket bảo trì' })
   getTicket(@Param('id') id: string, @Query('sessionId') sessionId: string | undefined, @Request() req: any) {
@@ -52,6 +56,7 @@ export class MaintenanceController {
     });
   }
 
+  @GuestScope('miniapp:maintenance:create')
   @Patch('tickets/:id/cancel')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Khách hủy ticket bảo trì khi còn mới gửi' })
@@ -63,6 +68,7 @@ export class MaintenanceController {
     });
   }
 
+  @GuestScope('miniapp:maintenance:create')
   @Post('tickets')
   @ApiOperation({ summary: 'Khách tạo ticket bảo trì' })
   async createTicket(@Body() dto: CreateMaintenanceTicketDto, @Request() req: any) {
@@ -90,6 +96,7 @@ export class MaintenanceController {
     return ticket;
   }
 
+  @GuestScope('miniapp:maintenance:create')
   @Post('media/upload')
   @HttpCode(HttpStatus.OK)
   @UseInterceptors(FileInterceptor('file'))
@@ -121,6 +128,7 @@ export class MaintenanceController {
     };
   }
 
+  @GuestScope('miniapp:maintenance:create')
   @Post('media/delete')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Khách xóa ảnh/video sự cố bảo trì trên Cloudinary' })

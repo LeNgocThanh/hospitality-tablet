@@ -37,6 +37,8 @@ type Toast = { type: 'success' | 'error'; message: string };
 type ViewMode = 'catalog' | 'history';
 type VietqrState = { loading?: boolean; error?: string; data?: LaundryVietqrPayment };
 
+/** Backend nhận số lượng nguyên 1–99 mỗi dòng. */
+const MAX_LINE_QUANTITY = 99;
 const HISTORY_KEY = `hospitality_laundry_history:${RUNTIME_SESSION_ID || 'default'}`;
 const APP_KEY = 'laundry';
 
@@ -176,7 +178,10 @@ export default function App() {
   }
 
   function upsertHistory(order: LaundryOrder) {
-    saveHistory([order, ...history.filter(item => item.id !== order.id)]);
+    // Response xem/huỷ không có guest token: giữ token đã lưu lúc tạo order.
+    const previous = history.find(item => item.id === order.id);
+    const guestAccessToken = order.guestAccessToken || previous?.guestAccessToken;
+    saveHistory([{ ...order, guestAccessToken }, ...history.filter(item => item.id !== order.id)]);
   }
 
   async function refreshHistory(showLoading = true) {
@@ -185,7 +190,9 @@ export default function App() {
     if (showLoading) setRefreshingHistory(true);
     try {
       const rows = await Promise.all(source.map(order =>
-        laundryApi.getOrder(order.id, RUNTIME_SESSION_ID).then(res => res.data).catch(() => order),
+        laundryApi.getOrder(order.id, order.guestAccessToken)
+          .then(res => ({ ...res.data, guestAccessToken: order.guestAccessToken }))
+          .catch(() => order),
       ));
       saveHistory(rows.sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? 0).getTime() - new Date(a.updatedAt ?? a.createdAt ?? 0).getTime()));
     } finally {
@@ -214,14 +221,14 @@ export default function App() {
     const key = `${item.id}:${price.id}`;
     setCart(prev => {
       const existing = prev.find(line => line.key === key);
-      if (existing) return prev.map(line => line.key === key ? { ...line, quantity: line.quantity + 1 } : line);
+      if (existing) return prev.map(line => line.key === key ? { ...line, quantity: Math.min(MAX_LINE_QUANTITY, line.quantity + 1) } : line);
       return [...prev, { key, item, price, quantity: 1 }];
     });
   }
 
   function changeQty(key: string, delta: number) {
     setCart(prev => prev
-      .map(line => line.key === key ? { ...line, quantity: Math.max(0, line.quantity + delta) } : line)
+      .map(line => line.key === key ? { ...line, quantity: Math.min(MAX_LINE_QUANTITY, Math.max(0, line.quantity + delta)) } : line)
       .filter(line => line.quantity > 0));
   }
 
@@ -238,7 +245,6 @@ export default function App() {
         guestPhone,
         roomNumber,
         note,
-        sessionId: RUNTIME_SESSION_ID,
         lines: cart.map(line => ({
           itemId: line.item.id,
           priceId: line.price.id,
@@ -277,7 +283,7 @@ export default function App() {
     if (reason === null) return;
     setCancellingId(order.id);
     try {
-      const res = await laundryApi.cancelOrder(order.id, { sessionId: RUNTIME_SESSION_ID, reason: reason.trim() || undefined });
+      const res = await laundryApi.cancelOrder(order.id, { reason: reason.trim() || undefined }, order.guestAccessToken);
       upsertHistory(res.data);
       setToast({ type: 'success', message: `Đã hủy yêu cầu ${res.data.orderCode}.` });
       postMiniAppEvent('laundry_order.cancelled', {
@@ -301,7 +307,7 @@ export default function App() {
   async function loadVietqr(order: LaundryOrder) {
     setVietqrByOrderId(current => ({ ...current, [order.id]: { loading: true } }));
     try {
-      const res = await laundryApi.getVietqr(order.id, RUNTIME_SESSION_ID);
+      const res = await laundryApi.getVietqr(order.id, order.guestAccessToken);
       setVietqrByOrderId(current => ({ ...current, [order.id]: { data: res.data } }));
       postMiniAppEvent('laundry_order.payment.updated', {
         orderId: order.id,
