@@ -410,3 +410,20 @@ describe('Đóng / huỷ bill', () => {
     expect(repos.diningSession.save).toHaveBeenCalledWith(expect.objectContaining({ status: 'completed' }));
   });
 });
+
+describe('Thu tiền tại bàn (staff app)', () => {
+  it('thu tay vượt số còn phải trả thì bị từ chối, không ghi dòng thu', async () => {
+    const session = { id: 'ds-1', hotelId: 'h', status: 'open', total: '300000.00', paidTotal: '100000.00', currency: 'VND' };
+    const { service, repos } = createService({ session });
+    await expect(service.recordDiningPayment('h', 'ds-1', { amount: 250000, method: 'cash', rejectOverBalance: true })).rejects.toThrow('PAYMENT_EXCEEDS_BALANCE');
+    expect(repos.diningPayment.save).not.toHaveBeenCalled();
+  });
+
+  it('thu tay đúng số còn lại được ghi', async () => {
+    const session = { id: 'ds-1', hotelId: 'h', status: 'open', total: '300000.00', paidTotal: '100000.00', currency: 'VND' };
+    const { service, repos } = createService({ session });
+    const result = await service.recordDiningPayment('h', 'ds-1', { amount: 200000, method: 'cash', rejectOverBalance: true });
+    expect(result).toEqual(expect.objectContaining({ status: 'recorded', remainingBefore: 200000 }));
+    expect(repos.diningPayment.save).toHaveBeenCalledWith(expect.objectContaining({ kind: 'payment', method: 'cash', amount: '200000.00' }));
+  });
+});

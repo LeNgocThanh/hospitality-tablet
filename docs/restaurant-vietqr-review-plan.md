@@ -256,7 +256,17 @@ Kiểm tra mọi app có phần nhà hàng theo luồng mới (order `draft`, tr
 | Tablet | Nhãn `draft` của order = "Chờ xác nhận" (5 ngôn ngữ). |
 | Mini-app đặt món | Kiểm nhóm option bắt buộc trước khi gửi, đánh dấu "bắt buộc" trên giỏ; báo lỗi rõ cho `OPTION_*`, `DINING_SESSION_CLOSED`, `PROMOTION_UNAVAILABLE`. |
 
-Chưa làm (đề xuất): staff app chưa ghi được tiền vào bill (thu tiền mặt/thẻ tại bàn), hiện chỉ admin làm được; staff mobile chưa có màn Bàn.
+Chưa làm (đề xuất): staff mobile chưa có màn Bàn và thu tiền.
+
+### Thu tiền tại bàn trên staff app (2026-12-22)
+
+- Màn **Bàn** → **Thu tiền / xem bill**: món đã xác nhận, tiền món, giảm giá, phí phục vụ, VAT, làm tròn, tổng, đã thu, còn phải thu (hoặc thu thừa cần tra soát), lịch sử các khoản.
+- Ghi thu: tiền mặt (nhập "khách đưa" để tính tiền thối, tiền thối không ghi vào bill), thẻ (mã POS), chuyển khoản đã kiểm tra (mã giao dịch), khác. Không cho thu tay vượt số còn phải trả (`PAYMENT_EXCEEDS_BALANCE`, kiểm trong transaction đã khoá bill nên hai người thu cùng lúc không thu trùng). Không có "ghi nợ phòng" (chờ PMS); VietQR không nhập tay.
+- **VietQR cho khách**: staff hiện QR số còn lại trên máy, khách quét; tiền về thì webhook ghi vào bill, màn hình tự cập nhật (hỏi lại mỗi 5 giây).
+- **Huỷ khoản thu nhập nhầm**: bắt buộc lý do, ghi dòng âm, giữ lịch sử; khoản QR không huỷ ở đây (tra soát ở admin).
+- **Đóng bàn** khi đã thu đủ: phục vụ (`status:update`) hoặc thu ngân (`payment:update`) đều làm được.
+- Quyền: xem bill cần `miniapp:food_order:read`; ghi/huỷ khoản thu cần `miniapp:food_order:payment:update` (vai trò Thu ngân có sẵn).
+- API: `GET /v1/staff/me/restaurant/dining-sessions/:id`, `GET …/:id/vietqr`, `POST …/:id/payments`, `POST …/:id/payments/:paymentId/void`, `POST …/:id/close`.
 
 ### Còn lại
 

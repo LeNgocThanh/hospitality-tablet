@@ -331,6 +331,60 @@ export const hotelApi = {
   list: () => api.get<Hotel[]>('/v1/admin/hotels'),
 };
 
+export interface DiningBillPayment {
+  id: string;
+  kind: 'payment' | 'refund' | 'adjustment';
+  amount: string;
+  method: string;
+  reference?: string;
+  note?: string;
+  actor?: string;
+  createdAt: string;
+  metadata?: Record<string, any>;
+}
+
+export interface DiningBillOrderItem {
+  id: string;
+  quantity: number;
+  unitPrice?: string;
+  lineTotal?: string;
+  itemSnapshot?: { name?: string | Record<string, string> } & Record<string, any>;
+  options?: Record<string, any>;
+}
+
+export interface DiningBill {
+  id: string;
+  sessionCode: string;
+  status: string;
+  paymentStatus: string;
+  tableCode?: string;
+  currency: string;
+  subtotal: string;
+  discountTotal: string;
+  serviceChargeTotal: string;
+  vatTotal: string;
+  roundingTotal: string;
+  total: string;
+  paidTotal: string;
+  billingSnapshot?: { serviceChargePercent?: number; vatPercent?: number; pricesIncludeVat?: boolean } | null;
+  balance: { remaining: number; overpaid: number };
+  orders: Array<{ id: string; orderCode: string; status: string; total: string; items: DiningBillOrderItem[] }>;
+  payments: DiningBillPayment[];
+}
+
+export interface DiningBillVietqr {
+  enabled: boolean;
+  paid?: boolean;
+  qrPayload?: string;
+  qrImageUrl?: string;
+  amount?: number;
+  transferContent?: string;
+  bankCode?: string;
+  accountNo?: string;
+  accountName?: string;
+  transactionStatus?: string;
+}
+
 export interface RestaurantTableBoardRow {
   id: string;
   tableCode: string;
@@ -407,6 +461,14 @@ export const staffApi = {
     api.get<{ hotelId: string; tables: RestaurantTableBoardRow[] }>('/v1/staff/me/restaurant/tables', { params }),
   openRestaurantTable: (id: string, data: { hotelSlug?: string }) =>
     api.post(`/v1/staff/me/restaurant/tables/${id}/open`, data),
+  diningBill: (id: string, params: { hotelSlug?: string }) =>
+    api.get<DiningBill>(`/v1/staff/me/restaurant/dining-sessions/${id}`, { params }),
+  diningBillVietqr: (id: string, params: { hotelSlug?: string }) =>
+    api.get<DiningBillVietqr>(`/v1/staff/me/restaurant/dining-sessions/${id}/vietqr`, { params }),
+  recordDiningPayment: (id: string, data: { hotelSlug?: string; amount: number; method: 'cash' | 'card' | 'bank_transfer' | 'other'; reference?: string; note?: string }) =>
+    api.post<{ success: boolean; session: DiningBill }>(`/v1/staff/me/restaurant/dining-sessions/${id}/payments`, data),
+  voidDiningPayment: (id: string, paymentId: string, data: { hotelSlug?: string; reason: string }) =>
+    api.post<{ success: boolean; session: DiningBill }>(`/v1/staff/me/restaurant/dining-sessions/${id}/payments/${paymentId}/void`, data),
   closeDiningSession: (id: string, data: { hotelSlug?: string; note?: string }) =>
     api.post(`/v1/staff/me/restaurant/dining-sessions/${id}/close`, data),
   updateLaundryOrderStatus: (id: string, data: { hotelSlug?: string; status: string; note?: string }) =>

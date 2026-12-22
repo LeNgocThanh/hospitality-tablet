@@ -7,6 +7,8 @@ import FormData from 'form-data';
 import { HotelService } from '@app/hotel';
 import { AnalyticsService, ConversationRealtimeService } from '@app/analytics';
 import { RestaurantService } from '@app/restaurant';
+import { VietqrService } from '@app/vietqr';
+import { diningSessionVietqr } from './dining-session-vietqr';
 import { FoodOrderPaymentMethod, FoodOrderPaymentStatus, FoodOrderStatus } from '@app/restaurant/entities/food-order.entity';
 import { LaundryOrderStatus, LaundryService } from '@app/laundry';
 import { TransportRequestStatus, TransportService } from '@app/transport';
@@ -43,6 +45,7 @@ export class StaffController {
     private readonly attendance: StaffAttendanceService,
     private readonly analytics: AnalyticsService,
     private readonly conversationRealtime: ConversationRealtimeService,
+    private readonly vietqr: VietqrService,
   ) {}
 
   @Get('me/inbox')
@@ -751,9 +754,82 @@ export class StaffController {
     return { success: true, session };
   }
 
-  @Post('me/restaurant/dining-sessions/:id/close')
+  @Get('me/restaurant/dining-sessions/:id')
   @UseGuards(JwtAuthGuard, PermissionGuard)
-  @RequirePermissions('miniapp:food_order:status:update')
+  @RequirePermissions('miniapp:food_order:read')
+  @ApiOperation({ summary: 'Logged-in staff xem bill: order, món, phí phục vụ/VAT, các khoản đã thu, còn phải thu' })
+  async getMyDiningSession(@Param('id') id: string, @Query('hotelSlug') hotelSlug: string | undefined, @Request() req: any) {
+    const hotelId = this.resolveUserHotel(req.user, hotelSlug);
+    return this.restaurant.getDiningSession(hotelId, id);
+  }
+
+  @Get('me/restaurant/dining-sessions/:id/vietqr')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermissions('miniapp:food_order:read')
+  @ApiOperation({ summary: 'Logged-in staff lấy VietQR số còn phải trả của bill để khách quét; tiền về thì webhook tự ghi vào bill' })
+  async getMyDiningSessionVietqr(@Param('id') id: string, @Query('hotelSlug') hotelSlug: string | undefined, @Request() req: any) {
+    const hotelId = this.resolveUserHotel(req.user, hotelSlug);
+    const [hotel, session] = await Promise.all([
+      this.hotels.findBySlug(hotelId),
+      this.restaurant.getDiningSession(hotelId, id),
+    ]);
+    return diningSessionVietqr(this.vietqr, hotel, session);
+  }
+
+  @Post('me/restaurant/dining-sessions/:id/payments')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermissions('miniapp:food_order:payment:update')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Logged-in staff thu tiền tại bàn (tiền mặt, thẻ, chuyển khoản đã kiểm tra, khác)' })
+  async recordMyDiningPayment(
+    @Param('id') id: string,
+    @Body() body: { hotelSlug?: string; amount?: number | string; method?: string; reference?: string; note?: string },
+    @Request() req: any,
+  ) {
+    const hotelId = this.resolveUserHotel(req.user, body?.hotelSlug);
+    // Ghi nợ phòng (room_charge) chờ module PMS; QR do webhook ghi tự động, không nhập tay ở đây.
+    if (!['cash', 'card', 'bank_transfer', 'other'].includes(String(body?.method))) {
+      throw new BadRequestException('PAYMENT_METHOD_NOT_ALLOWED');
+    }
+    const amount = Number(body?.amount);
+    if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
+    const actor = buildAuditActorLabel(req.user);
+    await this.restaurant.recordDiningPayment(hotelId, id, {
+      amount,
+      method: body.method as any,
+      reference: body.reference?.trim() || undefined,
+      note: body.note?.trim() || undefined,
+      actor,
+      // Thu tay vượt số còn phải trả gần như luôn là gõ nhầm (tiền thối tính ở app, không ghi vào bill).
+      rejectOverBalance: true,
+      metadata: { source: 'staff_app' },
+    });
+    const session = await this.restaurant.getDiningSession(hotelId, id);
+    return { success: true, session };
+  }
+
+  @Post('me/restaurant/dining-sessions/:id/payments/:paymentId/void')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermissions('miniapp:food_order:payment:update')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Logged-in staff huỷ khoản thu nhập nhầm (ghi dòng âm, bắt buộc lý do, giữ lịch sử)' })
+  async voidMyDiningPayment(
+    @Param('id') id: string,
+    @Param('paymentId') paymentId: string,
+    @Body() body: { hotelSlug?: string; reason?: string },
+    @Request() req: any,
+  ) {
+    const hotelId = this.resolveUserHotel(req.user, body?.hotelSlug);
+    const session = await this.restaurant.refundDiningPayment(hotelId, id, {
+      voidPaymentId: paymentId,
+      reason: body?.reason,
+      actor: buildAuditActorLabel(req.user),
+    });
+    return { success: true, session };
+  }
+
+  @Post('me/restaurant/dining-sessions/:id/close')
+  @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Logged-in staff đóng bàn: hoàn tất bill đã thu đủ (order chờ xác nhận còn lại bị huỷ)' })
   async closeMyDiningSession(
@@ -761,6 +837,8 @@ export class StaffController {
     @Body() body: { hotelSlug?: string; note?: string },
     @Request() req: any,
   ) {
+    // Phục vụ (đổi trạng thái order) hoặc thu ngân (thu tiền) đều đóng được bàn đã thu đủ.
+    this.assertAnyPermission(req.user, ['miniapp:food_order:status:update', 'miniapp:food_order:payment:update']);
     const hotelId = this.resolveUserHotel(req.user, body?.hotelSlug);
     const session = await this.restaurant.updateDiningSessionStatus(hotelId, id, 'completed', buildAuditActorLabel(req.user), body?.note);
     return { success: true, session };

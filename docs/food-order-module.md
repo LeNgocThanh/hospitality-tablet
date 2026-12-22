@@ -227,6 +227,8 @@ Staff app (màn **Bàn** và Hộp việc):
 - `POST /v1/staff/me/restaurant/tables/:id/open` – Mở bàn / Xác nhận bàn.
 - Order `draft` trong Hộp việc có nút **Xác nhận order** (`PATCH /v1/staff/me/food-orders/:id/status` với `submitted`).
 
+Thu tiền tại bàn (staff app): `GET /v1/staff/me/restaurant/dining-sessions/:id` (bill), `GET …/:id/vietqr` (QR số còn lại), `POST …/:id/payments` (`cash`/`card`/`bank_transfer`/`other`, không vượt số còn phải trả), `POST …/:id/payments/:paymentId/void` (huỷ khoản nhập nhầm, bắt buộc `reason`).
+
 Đóng bàn: `POST /v1/staff/me/restaurant/dining-sessions/:id/close` (bill phải đã thu đủ). Đóng bill thì order `draft` còn lại bị huỷ; huỷ bill thì mọi order chưa kết thúc bị huỷ, và bill đã thu tiền không huỷ được (`DINING_SESSION_HAS_PAYMENTS`, hoàn tiền trước).
 
 Option món: nhóm có `required: true` (admin tick **Bắt buộc**) phải được chọn, mini-app kiểm trước khi gửi, backend trả `OPTION_REQUIRED` nếu thiếu.

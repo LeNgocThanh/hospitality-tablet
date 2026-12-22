@@ -76,6 +76,8 @@ export type RecordDiningPaymentInput = {
    * ghi thêm một dòng `adjustment` cho phần thiếu để bill thành đã trả.
    */
   writeOffShortfallUpTo?: number;
+  /** Thu tay (staff): từ chối nếu số tiền vượt số còn phải trả lúc đã khoá bill → `PAYMENT_EXCEEDS_BALANCE`. */
+  rejectOverBalance?: boolean;
   metadata?: Record<string, any>;
 };
 
@@ -1505,6 +1507,7 @@ export class RestaurantService {
         const remainingBefore = this.sessionBalance(session).remaining;
         const amount = roundMoney(Number(data.amount ?? remainingBefore), session.currency);
         if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
+        if (data.rejectOverBalance && amount > remainingBefore) throw new BadRequestException('PAYMENT_EXCEEDS_BALANCE');
         const payment = await this.savePaymentRow(manager, session, {
           kind: 'payment',
           amount,

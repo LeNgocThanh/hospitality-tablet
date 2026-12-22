@@ -37,6 +37,7 @@ import { InboxCard, type StatusCatalogMap, type TransportDispatchDraft } from '.
 import { MediaPreviewModal } from './components/MediaPreviewModal';
 import { QuickReportPanel } from './components/QuickReportPanel';
 import { TableBoardCard } from './components/TableBoardCard';
+import { BillPaymentModal } from './components/BillPaymentModal';
 
 // Constants & Shared Utils
 import { TEXT } from './lib/constants';
@@ -77,6 +78,7 @@ function App() {
   const [tableBoard, setTableBoard] = useState<RestaurantTableBoardRow[]>([]);
   const [tableBoardLoading, setTableBoardLoading] = useState(false);
   const [openingTableId, setOpeningTableId] = useState('');
+  const [billTable, setBillTable] = useState<RestaurantTableBoardRow | null>(null);
   const [assigningId, setAssigningId] = useState('');
   const [focusedSourceId, setFocusedSourceId] = useState('');
   const [noteDraft, setNoteDraft] = useState<Record<string, string>>({});
@@ -124,6 +126,7 @@ function App() {
   const canApproveOffwork = Boolean(actor?.permissions?.includes('staff_handover:approve') || actor?.permissions?.includes('platform:manage'));
   const canAssistConversation = Boolean(actor?.permissions?.includes('conversation:assist') || actor?.permissions?.includes('platform:manage'));
   const canSeeTables = Boolean(actor?.permissions?.includes('miniapp:food_order:read') || actor?.permissions?.includes('platform:manage'));
+  const canCollectPayment = Boolean(actor?.permissions?.includes('miniapp:food_order:payment:update') || actor?.permissions?.includes('platform:manage'));
   const canOpenTables = Boolean(actor?.permissions?.includes('miniapp:food_order:status:update') || actor?.permissions?.includes('platform:manage'));
 
   useEffect(() => {
@@ -1142,9 +1145,11 @@ function App() {
             loading={tableBoardLoading}
             openingId={openingTableId}
             canOpen={canOpenTables}
+            canClose={canOpenTables || canCollectPayment}
             onRefresh={loadTableBoard}
             onOpen={openTable}
             onClose={closeTable}
+            onCollect={setBillTable}
           />
         ) : screen === 'chat' ? (
           <GuestChatPanel
@@ -1320,6 +1325,17 @@ function App() {
           </>
         )}
       </main>
+
+      {billTable?.session && (
+        <BillPaymentModal
+          sessionId={billTable.session.id}
+          hotelSlug={hotelSlug}
+          title={billTable.label || billTable.tableCode}
+          canCollect={canCollectPayment}
+          onClose={() => setBillTable(null)}
+          onChanged={loadTableBoard}
+        />
+      )}
 
       {showProfile && (
         <ProfileModal

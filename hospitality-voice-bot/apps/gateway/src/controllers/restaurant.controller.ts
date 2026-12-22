@@ -22,6 +22,7 @@ import { Public } from '../auth/auth.guard';
 import { TableQrThrottle } from '../auth/throttle.decorator';
 import { HotelService } from '@app/hotel';
 import { VietqrService } from '@app/vietqr';
+import { diningSessionVietqr } from './dining-session-vietqr';
 import { NotificationsService } from '../notifications/notifications.service';
 
 const GUEST_ORDER_SOURCES = ['table', 'online', 'tablet', 'voicebot'] as const;
@@ -173,28 +174,7 @@ export class RestaurantController {
       this.hotels.findBySlug(req.user.hotelId),
       this.restaurant.getGuestDiningSession(req.user.hotelId, id, this.guestActor(req, guestToken)),
     ]);
-    const remaining = session.balance.remaining;
-    if (remaining <= 0) return { enabled: false, paid: true, overpaid: session.balance.overpaid };
-    const paymentRequest = this.vietqr.createPaymentRequest(hotel.settings?.restaurant?.vietqr, {
-      amount: remaining,
-      currency: session.currency,
-      reference: session.sessionCode,
-    });
-    if (paymentRequest.enabled) {
-      const transaction = await this.vietqr.createOrUpdatePendingTransaction({
-        hotelId: hotel.slug,
-        targetType: 'dining_session',
-        targetId: session.id,
-        reference: session.sessionCode,
-        expectedAmount: remaining,
-        currency: session.currency,
-        transferContent: paymentRequest.transferContent,
-        source: 'vietqr',
-        metadata: { tableCode: session.tableCode, roomNumber: session.roomNumber },
-      });
-      return { ...paymentRequest, transactionId: transaction.id, transactionStatus: transaction.status };
-    }
-    return paymentRequest;
+    return diningSessionVietqr(this.vietqr, hotel, session);
   }
 
   @Post('orders/:id/cancel')

@@ -7,9 +7,11 @@ interface TableBoardCardProps {
   loading: boolean;
   openingId: string;
   canOpen: boolean;
+  canClose: boolean;
   onRefresh: () => void;
   onOpen: (table: RestaurantTableBoardRow) => void;
   onClose: (table: RestaurantTableBoardRow) => void;
+  onCollect: (table: RestaurantTableBoardRow) => void;
 }
 
 function formatMoney(value: number | string, currency = 'VND') {
@@ -28,7 +30,7 @@ function idleText(lastActivityAt?: string) {
  * Bảng bàn cho staff nhà hàng: bàn trống/đang mở, order chờ xác nhận, tiền còn phải thu.
  * "Mở bàn" tạo/xác nhận bill bàn; sau đó order khách quét QR gửi vào thẳng bếp.
  */
-export function TableBoardCard({ tables, loading, openingId, canOpen, onRefresh, onOpen, onClose }: TableBoardCardProps) {
+export function TableBoardCard({ tables, loading, openingId, canOpen, canClose, onRefresh, onOpen, onClose, onCollect }: TableBoardCardProps) {
   return (
     <Card className="premium-card glass-panel p-6 shadow-xl">
       <div className="mb-5 flex items-start justify-between gap-4">
@@ -118,7 +120,19 @@ export function TableBoardCard({ tables, loading, openingId, canOpen, onRefresh,
                   </Button>
                 )}
 
-                {canOpen && session && session.paymentStatus === 'paid' && (
+                {session && (
+                  <Button
+                    onClick={() => onCollect(table)}
+                    className={[
+                      'mt-2 w-full cursor-pointer rounded-xl text-xs font-extrabold',
+                      session.balance.remaining > 0 ? 'bg-indigo-600 text-white hover:bg-indigo-700' : 'bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50',
+                    ].join(' ')}
+                  >
+                    {session.balance.remaining > 0 ? 'Thu tiền / xem bill' : 'Xem bill'}
+                  </Button>
+                )}
+
+                {canClose && session && session.paymentStatus === 'paid' && (
                   <Button
                     onClick={() => onClose(table)}
                     loading={openingId === table.id}
