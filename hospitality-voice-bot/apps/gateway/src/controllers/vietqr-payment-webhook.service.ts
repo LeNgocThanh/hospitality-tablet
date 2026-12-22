@@ -2,7 +2,8 @@ import { BadRequestException, Injectable, Logger, UnauthorizedException } from '
 import { HotelService } from '@app/hotel';
 import { LaundryService } from '@app/laundry';
 import { RESTAURANT_CODE_BODY_LENGTH, RestaurantService } from '@app/restaurant';
-import { ParsedVietqrWebhook, VietqrConfig, VietqrReferencePattern, VietqrService, VietqrWebhookHeaders, VietqrWebhookLogStatus } from '@app/vietqr';
+import { classifyReceivedAmount, ParsedVietqrWebhook, VietqrConfig, VietqrReferencePattern, VietqrService, VietqrWebhookHeaders, VietqrWebhookLogStatus } from '@app/vietqr';
+import { NotificationsService } from '../notifications/notifications.service';
 
 export type VietqrWebhookScope = 'restaurant' | 'laundry';
 
@@ -26,6 +27,7 @@ export class VietqrPaymentWebhookService {
     private readonly restaurant: RestaurantService,
     private readonly laundry: LaundryService,
     private readonly vietqr: VietqrService,
+    private readonly notifications: NotificationsService,
   ) {}
 
   /** Webhook một request (SePay: 1 giao dịch; Casso: có thể nhiều giao dịch). */
@@ -83,12 +85,13 @@ export class VietqrPaymentWebhookService {
     if (alreadySeen) return log('duplicate', { reference: alreadySeen.reference });
 
     const reference = this.vietqr.extractReference(config, `${parsed.content ?? ''} ${parsed.reference ?? ''}`, REFERENCE_PATTERNS[scope]);
-    if (!reference) return log('unmatched', { error: 'REFERENCE_NOT_FOUND' });
+    const tolerance = this.vietqr.normalizeConfig(config).toleranceAmount ?? 0;
 
     try {
+      if (!reference) return await this.recordUnmatched(scope, hotelId, parsed, providerTransactionId, undefined, 'REFERENCE_NOT_FOUND', log);
       return scope === 'restaurant'
-        ? await this.processRestaurant(hotelId, parsed, providerTransactionId, reference, log)
-        : await this.processLaundry(hotelId, parsed, providerTransactionId, reference, log);
+        ? await this.processRestaurant(hotelId, parsed, providerTransactionId, reference, tolerance, log)
+        : await this.processLaundry(hotelId, parsed, providerTransactionId, reference, tolerance, log);
     } catch (error: any) {
       // Giao dịch trùng đến cùng lúc: unique index trên providerTransactionId chặn bản sau.
       if (error?.code === '23505') return log('duplicate', { reference });
@@ -97,37 +100,51 @@ export class VietqrPaymentWebhookService {
     }
   }
 
+  /** Tiền về nhưng không tìm thấy bill/order: lưu giao dịch `unmatched` để tra soát và báo staff (Q28). */
+  private async recordUnmatched(
+    scope: VietqrWebhookScope,
+    hotelId: string,
+    parsed: ParsedVietqrWebhook,
+    providerTransactionId: string,
+    reference: string | undefined,
+    reason: string,
+    log: LogFn,
+  ) {
+    const transaction = await this.vietqr.recordUnmatchedIncoming({ hotelId, scope, parsed, providerTransactionId, reference, reason });
+    if (scope === 'restaurant') {
+      this.notifications.notifyDiningPaymentEvent({
+        hotelId,
+        eventType: 'dining_payment.needs_review',
+        amount: parsed.amount,
+        status: 'unmatched',
+        transactionId: transaction.id,
+        transferContent: parsed.content,
+        actor: { source: `vietqr:${parsed.provider}` },
+      }).catch(err => this.logger.warn(`Notify failed: ${err?.message}`));
+    }
+    return log('unmatched', { reference, error: reason });
+  }
+
+  /**
+   * Q28: tiền về luôn được ghi vào bill đúng số thực nhận.
+   * - đủ → `matched`;
+   * - lệch trong `toleranceAmount` → `within_tolerance` (thiếu thì ghi thêm dòng điều chỉnh cho phần thiếu);
+   * - thiếu → `partial` (bill trả một phần); thừa → `overpaid` (bill hiện tiền thừa).
+   * Mọi trạng thái khác `matched` đều cần tra soát và gửi thông báo ưu tiên cao.
+   */
   private async processRestaurant(
     hotelId: string,
     parsed: ParsedVietqrWebhook,
     providerTransactionId: string,
     reference: string,
-    log: (status: VietqrWebhookLogStatus, extra?: { reference?: string; diningSessionId?: string; error?: string }) => Promise<VietqrItemResult>,
+    tolerance: number,
+    log: LogFn,
   ) {
     const session = await this.restaurant.findDiningSessionByCode(hotelId, reference);
-    if (!session) return log('unmatched', { reference, error: 'DINING_SESSION_NOT_FOUND' });
+    if (!session) return this.recordUnmatched('restaurant', hotelId, parsed, providerTransactionId, reference, 'DINING_SESSION_NOT_FOUND', log);
 
-    // Luôn dùng transaction đang pending; không dùng lại transaction đã matched cho giao dịch mới.
-    let transaction = await this.vietqr.findPendingForTarget(hotelId, 'dining_session', session.id);
-    if (!transaction) {
-      const remaining = Math.max(0, Number(session.total ?? 0) - Number(session.paidTotal ?? 0));
-      transaction = await this.vietqr.createOrUpdatePendingTransaction({
-        hotelId,
-        targetType: 'dining_session',
-        targetId: session.id,
-        reference,
-        expectedAmount: remaining,
-        currency: session.currency,
-        transferContent: parsed.content,
-        source: parsed.provider === 'generic' ? 'vietqr' : parsed.provider,
-        metadata: { createdFrom: 'incoming_webhook' },
-        allowZeroExpected: true,
-      });
-    }
-    const applied = await this.vietqr.applyIncomingToTransaction(transaction, { parsed, providerTransactionId });
-    if (applied.status === 'amount_mismatch') {
-      return log('amount_mismatch', { reference, diningSessionId: session.id, error: 'AMOUNT_MISMATCH' });
-    }
+    const remainingNow = Math.max(0, Number(session.total ?? 0) - Number(session.paidTotal ?? 0));
+    const preliminary = classifyReceivedAmount(Number(parsed.amount), remainingNow, tolerance);
     const recorded = await this.restaurant.recordDiningPayment(hotelId, session.id, {
       amount: parsed.amount,
       method: 'qr',
@@ -135,20 +152,67 @@ export class VietqrPaymentWebhookService {
       note: parsed.content,
       actor: `vietqr:${parsed.provider}`,
       allowClosedSession: true,
+      writeOffShortfallUpTo: preliminary === 'within_tolerance' ? tolerance : 0,
+      metadata: { provider: parsed.provider, transferContent: parsed.content, bankReference: parsed.reference, transactionDate: parsed.transactionDate },
     });
-    return log(recorded.status === 'duplicate' ? 'duplicate' : 'matched', { reference, diningSessionId: session.id });
+    if (recorded.status === 'duplicate') return log('duplicate', { reference, diningSessionId: session.id });
+
+    // Số còn phải trả đọc trong transaction có khoá bill, chính xác hơn số đọc trước đó.
+    const expectedAmount = recorded.remainingBefore ?? remainingNow;
+    let transaction = await this.vietqr.findPendingForTarget(hotelId, 'dining_session', session.id);
+    if (!transaction) {
+      transaction = await this.vietqr.createOrUpdatePendingTransaction({
+        hotelId,
+        targetType: 'dining_session',
+        targetId: session.id,
+        reference,
+        expectedAmount,
+        currency: session.currency,
+        transferContent: parsed.content,
+        source: parsed.provider === 'generic' ? 'vietqr' : parsed.provider,
+        metadata: { createdFrom: 'incoming_webhook' },
+        allowZeroExpected: true,
+      });
+    }
+    const applied = await this.vietqr.applyIncomingToTransaction(transaction, {
+      parsed,
+      providerTransactionId,
+      expectedAmount,
+      tolerance,
+      extraMetadata: { diningPaymentId: recorded.paymentId, writtenOff: recorded.writtenOff ?? 0 },
+    });
+    const status = applied.status as VietqrWebhookLogStatus;
+    const fresh = await this.restaurant.findDiningSessionByCode(hotelId, reference);
+    this.notifications.notifyDiningPaymentEvent({
+      hotelId,
+      eventType: applied.needsReview ? 'dining_payment.needs_review' : 'dining_payment.received',
+      session: fresh ?? session,
+      amount: parsed.amount,
+      status,
+      transactionId: applied.id,
+      transferContent: parsed.content,
+      actor: { source: `vietqr:${parsed.provider}` },
+    }).catch(err => this.logger.warn(`Notify failed: ${err?.message}`));
+    return log(status, { reference, diningSessionId: session.id, error: applied.needsReview ? applied.reviewReason : undefined });
   }
 
+  /**
+   * Laundry: giao dịch được ghi và phân loại như nhà hàng. Order chỉ chuyển `paid` khi đủ tiền
+   * (hoặc thiếu trong ngưỡng); thiếu/thừa thì chờ staff tra soát.
+   */
   private async processLaundry(
     hotelId: string,
     parsed: ParsedVietqrWebhook,
     providerTransactionId: string,
     reference: string,
-    log: (status: VietqrWebhookLogStatus, extra?: { reference?: string; error?: string }) => Promise<VietqrItemResult>,
+    tolerance: number,
+    log: LogFn,
   ) {
     const order = await this.laundry.getOrderByCode(hotelId, reference).catch(() => null);
-    if (!order) return log('unmatched', { reference, error: 'LAUNDRY_ORDER_NOT_FOUND' });
+    if (!order) return this.recordUnmatched('laundry', hotelId, parsed, providerTransactionId, reference, 'LAUNDRY_ORDER_NOT_FOUND', log);
 
+    // Order đã trả thì mọi khoản tiền mới là tiền thừa, cần tra soát.
+    const expectedAmount = order.paymentStatus === 'paid' ? 0 : Number(order.total ?? 0);
     let transaction = await this.vietqr.findPendingForTarget(hotelId, 'laundry_order', order.id);
     if (!transaction) {
       transaction = await this.vietqr.createOrUpdatePendingTransaction({
@@ -156,8 +220,7 @@ export class VietqrPaymentWebhookService {
         targetType: 'laundry_order',
         targetId: order.id,
         reference,
-        // Order đã trả thì mọi khoản tiền mới là tiền thừa, cần tra soát.
-        expectedAmount: order.paymentStatus === 'paid' ? 0 : order.total,
+        expectedAmount,
         currency: order.currency,
         transferContent: parsed.content,
         source: parsed.provider === 'generic' ? 'vietqr' : parsed.provider,
@@ -165,13 +228,16 @@ export class VietqrPaymentWebhookService {
         allowZeroExpected: true,
       });
     }
-    const applied = await this.vietqr.applyIncomingToTransaction(transaction, { parsed, providerTransactionId });
-    if (applied.status === 'amount_mismatch') return log('amount_mismatch', { reference, error: 'AMOUNT_MISMATCH' });
-    await this.laundry.updatePaymentStatus(hotelId, order.id, 'paid', {
-      method: 'qr',
-      reference: providerTransactionId,
-      note: parsed.content,
-    }, `vietqr:${parsed.provider}`);
-    return log('matched', { reference });
+    const applied = await this.vietqr.applyIncomingToTransaction(transaction, { parsed, providerTransactionId, expectedAmount, tolerance });
+    if (applied.status === 'matched' || applied.status === 'within_tolerance') {
+      await this.laundry.updatePaymentStatus(hotelId, order.id, 'paid', {
+        method: 'qr',
+        reference: providerTransactionId,
+        note: parsed.content,
+      }, `vietqr:${parsed.provider}`);
+    }
+    return log(applied.status as VietqrWebhookLogStatus, { reference, error: applied.needsReview ? applied.reviewReason : undefined });
   }
 }
+
+type LogFn = (status: VietqrWebhookLogStatus, extra?: { reference?: string; diningSessionId?: string; error?: string }) => Promise<VietqrItemResult>;

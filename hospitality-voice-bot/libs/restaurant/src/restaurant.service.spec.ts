@@ -1,4 +1,7 @@
-import { RestaurantService } from './restaurant.service';
+import { canTransitionOrderStatus, RestaurantService } from './restaurant.service';
+import { computeBill, normalizeBillingSettings, zonedRange } from './restaurant-billing';
+import { DiningPayment, DiningSession, DiningSessionEvent } from './entities/dining-session.entity';
+import { FoodOrder, FoodOrderStatusLog } from './entities/food-order.entity';
 import { createDiningGuestToken, generateRestaurantCode, maskPhone, verifyDiningGuestToken, zonedClock } from './restaurant-utils';
 
 process.env.GUEST_TOKEN_SECRET = 'test-guest-secret';
@@ -14,6 +17,7 @@ function repo(overrides: Record<string, jest.Mock> = {}) {
     save: jest.fn(async v => v),
     create: jest.fn(v => v),
     count: jest.fn().mockResolvedValue(0),
+    update: jest.fn().mockResolvedValue({ affected: 1 }),
     ...overrides,
   };
 }
@@ -36,9 +40,22 @@ function createService(opts: { items?: any[]; menus?: any[]; entries?: any[]; se
   const service = new RestaurantService(
     repos.category as any, repos.item as any, repos.menu as any, repos.menuEntry as any, repos.table as any,
     repos.order as any, repos.orderItem as any, repos.statusLog as any, repos.promotion as any,
-    repos.diningSession as any, repos.diningPayment as any, repos.diningEvent as any, {} as any,
+    repos.diningSession as any, repos.diningPayment as any, repos.diningEvent as any, dataSourceFor(repos) as any,
   );
   return { service, repos };
+}
+
+/** DataSource giả: transaction chạy callback với manager trả đúng repo giả theo entity. */
+function dataSourceFor(repos: Record<string, any>) {
+  const byEntity = new Map<any, any>([
+    [DiningSession, repos.diningSession],
+    [DiningPayment, repos.diningPayment],
+    [DiningSessionEvent, repos.diningEvent],
+    [FoodOrder, repos.order],
+    [FoodOrderStatusLog, repos.statusLog],
+  ]);
+  const manager = { getRepository: (entity: any) => byEntity.get(entity) };
+  return { transaction: jest.fn(async (work: any) => work(manager)) };
 }
 
 const sellableItem = { id: ITEM_ID, hotelId: 'h', enabled: true, available: true, price: '50000', type: 'item', options: {} };
@@ -133,5 +150,140 @@ describe('RestaurantService – quyền xem bill phía khách', () => {
   it('key gắn phòng và bill do chính key đó tạo: xem được', async () => {
     const { service } = createService({ session });
     await expect(service.getGuestDiningSession('h', 'ds-1', { apiKeyId: 'key-room-101', locationBound: true })).resolves.toBeTruthy();
+  });
+});
+
+describe('Bill: phí phục vụ, VAT, làm tròn (Q29)', () => {
+  it('giá chưa gồm VAT: VAT cộng thêm, tính trên cả phí phục vụ, làm tròn 1.000đ', () => {
+    const snapshot = normalizeBillingSettings({ serviceChargePercent: 5, vatPercent: 8, pricesIncludeVat: false, roundingUnit: 1000 });
+    const bill = computeBill({ subtotal: 100000, discountTotal: 0, snapshot, currency: 'VND' });
+    // net 100.000, phí 5.000, VAT 8% × 105.000 = 8.400, cộng 113.400 → làm tròn 113.000.
+    expect(bill).toEqual(expect.objectContaining({ netTotal: 100000, serviceChargeTotal: 5000, vatTotal: 8400, roundingTotal: -400, total: 113000, vatIncluded: false }));
+  });
+
+  it('giá đã gồm VAT: VAT là phần nằm trong giá, không cộng thêm', () => {
+    const snapshot = normalizeBillingSettings({ serviceChargePercent: 0, vatPercent: 10, pricesIncludeVat: true });
+    const bill = computeBill({ subtotal: 110000, discountTotal: 0, snapshot, currency: 'VND' });
+    expect(bill).toEqual(expect.objectContaining({ vatTotal: 10000, total: 110000, vatIncluded: true }));
+  });
+
+  it('VAT không tính trên phí phục vụ khi tắt vatOnServiceCharge; giảm giá trừ trước', () => {
+    const snapshot = normalizeBillingSettings({ serviceChargePercent: 10, vatPercent: 10, vatOnServiceCharge: false });
+    const bill = computeBill({ subtotal: 120000, discountTotal: 20000, snapshot, currency: 'VND' });
+    expect(bill).toEqual(expect.objectContaining({ netTotal: 100000, serviceChargeTotal: 10000, vatTotal: 10000, total: 120000 }));
+  });
+
+  it('bill cũ không có snapshot: không có phí; settings sai thì về 0', () => {
+    expect(computeBill({ subtotal: 50000, discountTotal: 0, snapshot: null }).total).toBe(50000);
+    expect(normalizeBillingSettings({ serviceChargePercent: -5 as any, vatPercent: 'abc' as any })).toEqual(expect.objectContaining({ serviceChargePercent: 0, vatPercent: 0, vatOnServiceCharge: true }));
+  });
+});
+
+describe('Khoảng ngày báo cáo theo giờ khách sạn (C9)', () => {
+  it('YYYY-MM-DD hiểu theo ngày ở Việt Nam', () => {
+    const range = zonedRange('2026-12-18', '2026-12-18', 'Asia/Ho_Chi_Minh');
+    expect(range.from?.toISOString()).toBe('2026-12-17T17:00:00.000Z');
+    expect(range.to?.toISOString()).toBe('2026-12-18T16:59:59.999Z');
+  });
+});
+
+describe('Trạng thái order (C7)', () => {
+  it('chỉ đi tới, huỷ được khi chưa kết thúc, không đổi từ trạng thái cuối', () => {
+    expect(canTransitionOrderStatus('submitted', 'preparing')).toBe(true);
+    expect(canTransitionOrderStatus('ready', 'submitted')).toBe(false);
+    expect(canTransitionOrderStatus('served', 'cancelled')).toBe(true);
+    expect(canTransitionOrderStatus('completed', 'cancelled')).toBe(false);
+    expect(canTransitionOrderStatus('cancelled', 'submitted')).toBe(false);
+  });
+
+  it('chuyển lùi bị từ chối', async () => {
+    const { service, repos } = createService();
+    repos.order.findOne.mockResolvedValue({ id: 'o1', hotelId: 'h', status: 'ready', paymentStatus: 'unpaid' });
+    await expect(service.updateOrderStatus('h', 'o1', 'submitted')).rejects.toThrow('INVALID_ORDER_STATUS_TRANSITION');
+  });
+
+  it('hai người đổi cùng lúc: cập nhật có điều kiện không còn dòng nào thì báo xung đột', async () => {
+    const { service, repos } = createService();
+    repos.order.findOne.mockResolvedValue({ id: 'o1', hotelId: 'h', status: 'submitted', paymentStatus: 'unpaid' });
+    repos.order.update.mockResolvedValue({ affected: 0 });
+    await expect(service.updateOrderStatus('h', 'o1', 'accepted')).rejects.toThrow('ORDER_STATUS_CONFLICT');
+  });
+
+  it('order thuộc bill: không sửa tay trạng thái thanh toán từng order (C8)', async () => {
+    const { service, repos } = createService();
+    repos.order.findOne.mockResolvedValue({ id: 'o1', hotelId: 'h', status: 'served', diningSessionId: 'ds-1' });
+    await expect(service.updateOrderPaymentStatus('h', 'o1', 'paid')).rejects.toThrow('ORDER_PAYMENT_MANAGED_BY_BILL');
+  });
+});
+
+describe('Hoàn tiền / huỷ khoản thu (C8)', () => {
+  const paidSession = { id: 'ds-1', hotelId: 'h', status: 'paid', total: '100000.00', paidTotal: '100000.00', currency: 'VND' };
+
+  it('bắt buộc lý do', async () => {
+    const { service } = createService({ session: paidSession });
+    await expect(service.refundDiningPayment('h', 'ds-1', { amount: 10000, reason: ' ' })).rejects.toThrow('REFUND_REASON_REQUIRED');
+  });
+
+  it('không hoàn quá số đã thu', async () => {
+    const { service } = createService({ session: paidSession });
+    await expect(service.refundDiningPayment('h', 'ds-1', { amount: 200000, reason: 'khách trả món' })).rejects.toThrow('REFUND_EXCEEDS_PAID');
+  });
+
+  it('hoàn tiền ghi dòng âm kind=refund, không sửa dòng cũ', async () => {
+    const { service, repos } = createService({ session: paidSession });
+    await service.refundDiningPayment('h', 'ds-1', { amount: 20000, reason: 'món lỗi', actor: 'cashier' });
+    expect(repos.diningPayment.save).toHaveBeenCalledWith(expect.objectContaining({ kind: 'refund', amount: '-20000.00', note: 'món lỗi' }));
+  });
+
+  it('mỗi khoản chỉ huỷ được một lần', async () => {
+    const { service, repos } = createService({ session: paidSession });
+    repos.diningPayment.findOne.mockResolvedValue({ id: 'p1', kind: 'payment', amount: '50000.00', method: 'cash', metadata: { voidedByPaymentId: 'r1' } });
+    await expect(service.refundDiningPayment('h', 'ds-1', { voidPaymentId: 'p1', reason: 'nhập nhầm' })).rejects.toThrow('DINING_PAYMENT_ALREADY_VOIDED');
+  });
+});
+
+describe('Ghi tiền vào bill (Q28)', () => {
+  it('thiếu trong ngưỡng: ghi khoản thu đúng số nhận và một dòng điều chỉnh cho phần thiếu', async () => {
+    const session = { id: 'ds-1', hotelId: 'h', status: 'open', total: '100000.00', paidTotal: '0.00', currency: 'VND' };
+    const { service, repos } = createService({ session });
+    const result = await service.recordDiningPayment('h', 'ds-1', { amount: 99500, method: 'qr', reference: 'sepay:1', writeOffShortfallUpTo: 1000 });
+    expect(result).toEqual(expect.objectContaining({ status: 'recorded', remainingBefore: 100000, writtenOff: 500 }));
+    expect(repos.diningPayment.save).toHaveBeenCalledWith(expect.objectContaining({ kind: 'payment', amount: '99500.00' }));
+    expect(repos.diningPayment.save).toHaveBeenCalledWith(expect.objectContaining({ kind: 'adjustment', amount: '500.00' }));
+  });
+});
+
+describe('Option món (C4)', () => {
+  const itemWithOptions = {
+    ...sellableItem,
+    options: { groups: [{ key: 'size', type: 'single', required: true, options: [{ value: 'M', priceDelta: 0 }, { value: 'L', priceDelta: 10000 }] }] },
+  };
+
+  it('nhóm bắt buộc để trống → OPTION_REQUIRED', async () => {
+    const { service } = createService({ items: [itemWithOptions] });
+    await expect(service.createOrder('h', { items: [{ itemId: ITEM_ID, quantity: 1 }] })).rejects.toThrow('OPTION_REQUIRED');
+  });
+
+  it('nhóm single chọn hai giá trị → OPTION_SINGLE_ONLY', async () => {
+    const { service } = createService({ items: [itemWithOptions] });
+    await expect(service.createOrder('h', { items: [{ itemId: ITEM_ID, quantity: 1, options: { size: ['M', 'L'] } }] })).rejects.toThrow('OPTION_SINGLE_ONLY');
+  });
+
+  it('giá trị không có trong nhóm → OPTION_INVALID', async () => {
+    const { service } = createService({ items: [itemWithOptions] });
+    await expect(service.createOrder('h', { items: [{ itemId: ITEM_ID, quantity: 1, options: { size: 'XXL' } }] })).rejects.toThrow('OPTION_INVALID');
+  });
+
+  it('admin không lưu được priceDelta âm', () => {
+    const { service } = createService();
+    expect(() => service.saveItem('h', { options: { toppings: [{ value: 'x', priceDelta: -5000 }] } } as any)).toThrow('INVALID_OPTION_PRICE');
+  });
+
+  it('combo có món con hết hàng → ITEMS_UNAVAILABLE', async () => {
+    const childId = '33333333-3333-4333-8333-333333333333';
+    const combo = { ...sellableItem, type: 'combo', comboItems: [{ itemId: childId, quantity: 1 }] };
+    const { service, repos } = createService({ items: [combo] });
+    repos.item.findBy.mockResolvedValueOnce([combo]).mockResolvedValueOnce([{ id: childId, hotelId: 'h', enabled: true, available: false }]);
+    await expect(service.createOrder('h', { items: [{ itemId: ITEM_ID, quantity: 1 }] })).rejects.toThrow('ITEMS_UNAVAILABLE');
   });
 });

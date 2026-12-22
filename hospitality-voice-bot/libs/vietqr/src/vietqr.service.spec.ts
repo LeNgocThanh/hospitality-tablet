@@ -1,4 +1,5 @@
-import { VietqrService } from './vietqr.service';
+import { classifyReceivedAmount, VietqrService } from './vietqr.service';
+import { buildVietqrPayload, crc16Ccitt, resolveBankBin } from './vietqr-payload';
 
 function createService(overrides: { transactionRepo?: Record<string, jest.Mock> } = {}) {
   const webhookLogRepo = { save: jest.fn(async v => v), create: jest.fn(v => v) };
@@ -137,13 +138,23 @@ describe('VietqrService', () => {
   });
 
   describe('applyIncomingToTransaction', () => {
-    it('khớp số tiền thì matched, lệch thì amount_mismatch', async () => {
+    it('khớp số tiền thì matched; thiếu → partial, cần tra soát', async () => {
       const { service } = createService();
       const [parsed] = service.parseWebhook(config, { id: 7, transferAmount: 100000, content: 'FOOD DS7K3QX9AB' });
       const matched = await service.applyIncomingToTransaction({ status: 'pending', expectedAmount: '100000.00', metadata: {} } as any, { parsed, providerTransactionId: 'sepay:7' });
-      expect(matched.status).toBe('matched');
-      const mismatch = await service.applyIncomingToTransaction({ status: 'pending', expectedAmount: '120000.00', metadata: {} } as any, { parsed, providerTransactionId: 'sepay:7' });
-      expect(mismatch.status).toBe('amount_mismatch');
+      expect(matched).toEqual(expect.objectContaining({ status: 'matched', needsReview: false }));
+      const partial = await service.applyIncomingToTransaction({ status: 'pending', expectedAmount: '120000.00', metadata: {} } as any, { parsed, providerTransactionId: 'sepay:7' });
+      expect(partial).toEqual(expect.objectContaining({ status: 'partial', needsReview: true, reviewReason: 'PARTIAL' }));
+    });
+
+    it('classifyReceivedAmount: matched / within_tolerance / partial / overpaid', () => {
+      expect(classifyReceivedAmount(100000, 100000, 0)).toBe('matched');
+      expect(classifyReceivedAmount(99500, 100000, 1000)).toBe('within_tolerance');
+      expect(classifyReceivedAmount(100800, 100000, 1000)).toBe('within_tolerance');
+      expect(classifyReceivedAmount(90000, 100000, 1000)).toBe('partial');
+      expect(classifyReceivedAmount(110000, 100000, 1000)).toBe('overpaid');
+      // Bill đã trả đủ (còn 0đ): mọi khoản mới đều là tiền thừa, kể cả số nhỏ.
+      expect(classifyReceivedAmount(500, 0, 1000)).toBe('overpaid');
     });
 
     it('không dùng lại transaction đã matched', () => {
@@ -170,6 +181,67 @@ describe('VietqrService', () => {
         },
       });
       await expect(service.confirmTransactionManually('h', 't1', 'admin')).rejects.toThrow('PAYMENT_TRANSACTION_ALREADY_CONFIRMED');
+    });
+  });
+
+  describe('resolveReview', () => {
+    it('chỉ tra soát được một lần; lý do bắt buộc trừ khi chấp nhận', async () => {
+      const { service } = createService({
+        transactionRepo: {
+          findOne: jest.fn().mockResolvedValue({ id: 't1', hotelId: 'h', status: 'overpaid', needsReview: true }),
+          update: jest.fn().mockResolvedValue({ affected: 0 }),
+        },
+      });
+      await expect(service.resolveReview('h', 't1', { resolution: 'kept_as_tip' })).rejects.toThrow('REVIEW_NOTE_REQUIRED');
+      await expect(service.resolveReview('h', 't1', { resolution: 'accepted' })).rejects.toThrow('PAYMENT_TRANSACTION_ALREADY_REVIEWED');
+    });
+
+    it('không gán được giao dịch đã khớp bill', async () => {
+      const { service } = createService({
+        transactionRepo: { findOne: jest.fn().mockResolvedValue({ id: 't1', hotelId: 'h', status: 'partial', needsReview: true }) },
+      });
+      await expect(service.resolveReview('h', 't1', {
+        resolution: 'assigned', note: 'x', assignTo: { targetType: 'dining_session', targetId: 'ds', reference: 'DS1' },
+      })).rejects.toThrow('PAYMENT_TRANSACTION_CANNOT_ASSIGN');
+    });
+  });
+
+  describe('createOrUpdatePendingTransaction', () => {
+    it('không ghi DB khi số tiền và nội dung không đổi (app poll)', async () => {
+      const existing = { id: 't1', status: 'pending', expectedAmount: '150000.00', reference: 'DS1', transferContent: 'FOOD DS1', currency: 'VND', metadata: {} };
+      const { service, transactionRepo } = createService({ transactionRepo: { findOne: jest.fn().mockResolvedValue(existing) } });
+      const result = await service.createOrUpdatePendingTransaction({
+        hotelId: 'h', targetType: 'dining_session', targetId: 'ds', reference: 'DS1', expectedAmount: 150000, transferContent: 'FOOD DS1',
+      });
+      expect(result).toBe(existing);
+      expect(transactionRepo.save).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('VietQR payload (EMVCo)', () => {
+    it('CRC16-CCITT đúng chuẩn (vector "123456789" = 29B1)', () => {
+      expect(crc16Ccitt('123456789')).toBe('29B1');
+    });
+
+    it('sinh payload có BIN, tài khoản, số tiền, nội dung và CRC', () => {
+      const payload = buildVietqrPayload({ bankBin: 'VCB', accountNo: '0123456789', amount: 150000, addInfo: 'FOOD DS7K3QX9AB' })!;
+      expect(payload.startsWith('000201010212')).toBe(true);
+      expect(payload).toContain('0010A000000727');
+      expect(payload).toContain('0006970436');
+      expect(payload).toContain('01100123456789');
+      expect(payload).toContain('5303704');
+      expect(payload).toContain('5406150000');
+      expect(payload).toContain('5802VN');
+      expect(payload).toContain('0815FOOD DS7K3QX9AB');
+      const body = payload.slice(0, -4);
+      expect(body.endsWith('6304')).toBe(true);
+      expect(payload.slice(-4)).toBe(crc16Ccitt(body));
+    });
+
+    it('không biết BIN thì không sinh payload (app dùng ảnh như cũ)', () => {
+      expect(resolveBankBin('UNKNOWNBANK')).toBeUndefined();
+      expect(buildVietqrPayload({ bankBin: 'UNKNOWNBANK', accountNo: '1', amount: 1000 })).toBeUndefined();
+      expect(resolveBankBin('970436')).toBe('970436');
     });
   });
 });

@@ -204,6 +204,8 @@ Việc cần làm theo quyết định này:
 - Validate `items`, từ chối order rỗng, chỉ nhận món thuộc menu đang mở (C1–C3).
 - Chung cho mọi mini-app có thanh toán: laundry dùng cùng webhook nên cũng được vá theo.
 
+**Đợt 2 (2026-12-18, cùng nhánh, chưa commit):** tra soát tiền vào theo Q28 (ghi đúng số nhận, thiếu/thừa/lệch nhỏ/không khớp, danh sách cần tra soát, thông báo), phí phục vụ và VAT theo Q29, tiền chỉ ghi ở bill kèm hoàn tiền có lý do, chuyển trạng thái order có kiểm soát, promotion nguyên tử, `createOrder` trong transaction, báo cáo từ dòng thanh toán theo ngày khách sạn, payload VietQR tự sinh và app khách tự vẽ QR, kiểm option. Còn lại: phiên bàn T2 và công nợ phòng R1 (đợt 3).
+
 ### 0.9 Lưới an toàn trước khi sửa tiếp
 
 - Sửa để test orchestrator compile được (LLM C3).

@@ -930,12 +930,13 @@ export default function HotelDetailPage() {
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   {[
-                    ['bankCode', 'Mã ngân hàng', 'VD: VCB, BIDV, TCB'],
+                    ['bankCode', 'Mã ngân hàng', 'Nên nhập BIN 6 số (VD: 970436); hoặc VCB, BIDV, TCB'],
                     ['accountNo', 'Số tài khoản', 'Số tài khoản nhận tiền'],
                     ['accountName', 'Tên tài khoản', 'Tên chủ tài khoản'],
                     ['template', 'Template QR', 'compact2'],
                     ['descriptionPrefix', 'Tiền tố nội dung CK', 'FOOD'],
                     ['webhookSecret', 'Webhook secret (bắt buộc)', 'Secret dài, ngẫu nhiên; dùng làm API Key ở SePay'],
+                    ['toleranceAmount', 'Ngưỡng lệch chấp nhận (VND)', 'VD: 1000; để trống = phải khớp đúng'],
                   ].map(([key, label, placeholder]) => (
                     <div key={key} className="space-y-1.5">
                       <Label>{label}</Label>
@@ -970,7 +971,57 @@ export default function HotelDetailPage() {
                   </div>
                   <FieldHint text="URL này được backend tạo theo khách sạn và nghiệp vụ. Bắt buộc nhập Webhook secret: chưa có secret thì webhook bị từ chối. SePay: chọn xác thực API Key và dán secret (gửi qua header Authorization: Apikey ...). Generic: gửi header x-vietqr-secret. Không đưa secret lên URL." />
                 </div>
-                <FieldHint text="QR sẽ dùng mã bill làm nội dung chuyển khoản. Khi webhook xác nhận thành công, hệ thống tự ghi nhận thanh toán QR; admin vẫn có thể ghi nhận tay nếu cần." />
+                <FieldHint text="QR dùng mã bill làm nội dung chuyển khoản. Tiền về luôn được ghi đúng số thực nhận; thiếu, thừa, lệch nhỏ hoặc không tìm thấy bill sẽ hiện trong mục Cần tra soát ở tab Bills và gửi thông báo cho bộ phận nhà hàng. Lệch trong ngưỡng: phần thiếu được ghi điều chỉnh để bill thành đã trả." />
+                <div className="space-y-3 rounded-lg border border-emerald-100 bg-white/70 p-3">
+                  <Label>Phí phục vụ &amp; VAT của bill nhà hàng</Label>
+                  <div className="grid grid-cols-2 gap-3">
+                    {([
+                      ['serviceChargePercent', 'Phí phục vụ (%)', 'VD: 5'],
+                      ['vatPercent', 'VAT (%)', 'VD: 8 hoặc 10'],
+                      ['roundingUnit', 'Làm tròn tổng bill tới (VND)', 'VD: 1000; trống = không làm tròn'],
+                    ] as const).map(([key, label, placeholder]) => (
+                      <div key={key} className="space-y-1.5">
+                        <Label>{label}</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          value={settings.restaurant?.billing?.[key] ?? ''}
+                          onChange={e => setSettings(s => ({
+                            ...s,
+                            restaurant: {
+                              ...(s.restaurant ?? {}),
+                              billing: {
+                                ...(s.restaurant?.billing ?? {}),
+                                [key]: e.target.value === '' ? undefined : Number(e.target.value),
+                              },
+                            },
+                          }))}
+                          placeholder={placeholder}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  {([
+                    ['pricesIncludeVat', 'Giá menu đã gồm VAT', false],
+                    ['vatOnServiceCharge', 'Tính VAT trên cả phí phục vụ', true],
+                  ] as const).map(([key, label, fallback]) => (
+                    <label key={key} className="flex items-center gap-2 text-sm text-gray-700">
+                      <input
+                        type="checkbox"
+                        checked={settings.restaurant?.billing?.[key] ?? fallback}
+                        onChange={e => setSettings(s => ({
+                          ...s,
+                          restaurant: {
+                            ...(s.restaurant ?? {}),
+                            billing: { ...(s.restaurant?.billing ?? {}), [key]: e.target.checked },
+                          },
+                        }))}
+                      />
+                      {label}
+                    </label>
+                  ))}
+                  <FieldHint text="Tỷ lệ được chụp vào bill lúc bill được tạo: đổi ở đây chỉ áp dụng cho bill mới, không đổi bill đang mở. Giá đã gồm VAT thì VAT chỉ hiển thị phần nằm trong giá, không cộng thêm." />
+                </div>
               </div>
 
               <div className="rounded-xl border border-cyan-200 bg-cyan-50/60 p-4 space-y-4">

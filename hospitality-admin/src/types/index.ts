@@ -383,16 +383,33 @@ export interface DiningSession {
   sourceSessionId?: string;
   subtotal: string;
   discountTotal: string;
+  /** Phí phục vụ, VAT, làm tròn ở cấp bill (Q29). */
+  serviceChargeTotal?: string;
+  vatTotal?: string;
+  roundingTotal?: string;
   total: string;
+  /** Thu + điều chỉnh − hoàn. */
   paidTotal: string;
   currency: string;
+  billingSnapshot?: {
+    serviceChargePercent: number;
+    vatPercent: number;
+    pricesIncludeVat: boolean;
+    vatOnServiceCharge: boolean;
+    roundingUnit: number;
+  } | null;
+  /** Còn phải trả / tiền thừa (chỉ có ở API chi tiết bill). */
+  balance?: { remaining: number; overpaid: number };
   metadata?: Record<string, any>;
   orders?: FoodOrder[];
   payments?: Array<{
     id: string;
+    /** payment: thu; refund: hoàn (số âm); adjustment: điều chỉnh tolerance. */
+    kind?: 'payment' | 'refund' | 'adjustment';
     amount: string;
     currency: string;
     method: FoodOrderPaymentMethod;
+    metadata?: Record<string, any>;
     reference?: string;
     note?: string;
     actor?: string;

@@ -200,6 +200,12 @@ export interface DiningSession {
   guestPhone?: string;
   subtotal?: string;
   discountTotal?: string;
+  /** Phí phục vụ / VAT / làm tròn của bill (cấu hình theo khách sạn). */
+  serviceChargeTotal?: string;
+  vatTotal?: string;
+  roundingTotal?: string;
+  billingSnapshot?: { serviceChargePercent: number; vatPercent: number; pricesIncludeVat: boolean } | null;
+  balance?: { remaining: number; overpaid: number };
   total: string;
   paidTotal?: string;
   currency: string;
@@ -227,6 +233,8 @@ export interface VietqrPaymentRequest {
   reference?: string;
   transferContent?: string;
   qrImageUrl?: string;
+  /** Chuỗi VietQR (EMVCo); app tự vẽ QR từ chuỗi này, không có thì dùng `qrImageUrl`. */
+  qrPayload?: string;
   provider?: string;
   transactionId?: string;
   transactionStatus?: string;

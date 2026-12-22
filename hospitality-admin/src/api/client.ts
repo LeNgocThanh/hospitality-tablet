@@ -314,10 +314,14 @@ export const restaurantApi = {
     api.get(`/v1/admin/hotels/${slug}/restaurant/dining-sessions/${id}`),
   addDiningPayment: (slug: string, id: string, data: { amount?: string | number; method?: string; reference?: string; note?: string }) =>
     api.post(`/v1/admin/hotels/${slug}/restaurant/dining-sessions/${id}/payments`, data),
-  listPaymentTransactions: (slug: string, params?: { status?: string; limit?: number }) =>
+  refundDiningPayment: (slug: string, id: string, data: { amount?: string | number; method?: string; reason: string; voidPaymentId?: string }) =>
+    api.post(`/v1/admin/hotels/${slug}/restaurant/dining-sessions/${id}/refunds`, data),
+  listPaymentTransactions: (slug: string, params?: { status?: string; needsReview?: boolean; limit?: number }) =>
     api.get(`/v1/admin/hotels/${slug}/restaurant/payment-transactions`, { params }),
   confirmPaymentTransaction: (slug: string, id: string, data: { note?: string }) =>
     api.post(`/v1/admin/hotels/${slug}/restaurant/payment-transactions/${id}/confirm`, data),
+  resolvePaymentReview: (slug: string, id: string, data: { resolution: 'accepted' | 'refunded_outside' | 'kept_as_tip' | 'assigned' | 'other'; note?: string; diningSessionId?: string }) =>
+    api.post(`/v1/admin/hotels/${slug}/restaurant/payment-transactions/${id}/resolve`, data),
   updateDiningSessionStatus: (slug: string, id: string, data: { status: string; note?: string }) =>
     api.patch(`/v1/admin/hotels/${slug}/restaurant/dining-sessions/${id}/status`, data),
   getOrder:       (slug: string, id: string) => api.get(`/v1/admin/hotels/${slug}/restaurant/orders/${id}`),

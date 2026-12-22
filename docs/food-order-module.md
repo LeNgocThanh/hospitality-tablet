@@ -160,7 +160,14 @@ submitted -> accepted -> preparing -> ready -> served -> completed
                          └────────────────────────────> cancelled
 ```
 
-`completed` và `cancelled` là trạng thái cuối ở UI.
+`completed` và `cancelled` là trạng thái cuối.
+
+Quy tắc chuyển (C7, đợt 2):
+- Chỉ đi tới theo thứ tự trên (được bỏ bước, ví dụ `submitted → ready`), không quay lui → `400 INVALID_ORDER_STATUS_TRANSITION`.
+- `cancelled` được từ mọi trạng thái chưa kết thúc (khách chỉ huỷ được khi `draft`/`submitted`).
+- Cập nhật có điều kiện theo trạng thái cũ trong transaction có khoá bill: hai người bấm cùng lúc thì người sau nhận `ORDER_STATUS_CONFLICT`.
+- `completed` cần bill đã trả đủ (`ORDER_PAYMENT_REQUIRED`).
+- Huỷ order thì hoàn lượt dùng và ngân sách promotion (một lần). Huỷ order của bill đã thu tiền làm bill thừa tiền: ghi sự kiện `bill.overpaid`, staff hoàn tiền trong chi tiết bill.
 
 Thanh toán là field riêng `paymentStatus`:
 
@@ -172,7 +179,42 @@ unpaid -> partially_paid -> paid
 - `paid` không phải trạng thái phục vụ cuối.
 - Order/bill có thể đã thanh toán nhưng vẫn đang phục vụ.
 - Muốn hoàn tất order/bill ở UI cần đảm bảo payment đã phù hợp.
-- Báo cáo doanh thu dựa trên `paymentStatus` của order (chỉ order `paid`), không dựa trên service status. Hiện chưa tính từ `dining_payments`, nên bill trả một phần không vào doanh thu.
+
+Một nguồn sự thật cho thanh toán (C8, đợt 2):
+- Tiền ghi ở **bill** (`dining_payments`); `paymentStatus` của order thuộc bill được tính lại từ bill.
+- `PATCH orders/:id/payment-status` (admin và staff) trả `400 ORDER_PAYMENT_MANAGED_BY_BILL` cho order có bill; chỉ còn dùng cho order cũ không gắn bill.
+- Mỗi dòng thanh toán có `kind`: `payment` (thu), `refund` (hoàn, số âm, bắt buộc lý do), `adjustment` (bỏ qua phần thiếu trong ngưỡng tolerance). `paidTotal = thu + điều chỉnh − hoàn`. Không sửa/xoá dòng cũ.
+- Hoàn tiền: `POST dining-sessions/:id/refunds` với `amount` (không vượt số đã thu, `REFUND_EXCEEDS_PAID`) hoặc `voidPaymentId` (huỷ đúng một khoản, mỗi khoản một lần, `DINING_PAYMENT_ALREADY_VOIDED`).
+- Bill hoàn hết tiền: `paymentStatus = refunded`.
+
+## Phí phục vụ và VAT (Q29, đợt 2)
+
+Cấu hình trong `hotel.settings.restaurant.billing` (admin: trang khách sạn, khối VietQR nhà hàng):
+
+| Field | Ý nghĩa | Mặc định |
+|---|---|---|
+| `serviceChargePercent` | Phí phục vụ (%) | 0 |
+| `vatPercent` | VAT (%) | 0 |
+| `pricesIncludeVat` | Giá menu đã gồm VAT | `false` |
+| `vatOnServiceCharge` | Tính VAT trên cả phí phục vụ | `true` |
+| `roundingUnit` | Làm tròn tổng bill tới (ví dụ 1.000đ) | 0 = không làm tròn |
+
+Tính ở cấp bill:
+1. `net = subtotal − discount` (cộng các order chưa huỷ);
+2. `serviceChargeTotal = net × serviceChargePercent`;
+3. giá chưa gồm VAT: `vatTotal = (net + phí phục vụ nếu vatOnServiceCharge) × vatPercent`, cộng vào tổng; giá đã gồm VAT: `vatTotal` là phần VAT nằm trong giá, không cộng thêm;
+4. làm tròn tổng, chênh lệch ghi ở `roundingTotal`.
+
+Tỷ lệ được chụp vào `dining_sessions.billingSnapshot` khi bill được tạo: đổi settings chỉ áp dụng cho bill mới. Bill cũ không có snapshot thì không có phí. Từng order vẫn chỉ giữ `subtotal`/`discount` của nó. Tiền VND làm tròn tới đồng.
+
+## Báo cáo (C9, đợt 2)
+
+`GET /reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD`:
+- `from`/`to` hiểu theo ngày của khách sạn (`hotel.settings.timezone`), `to` tính hết ngày.
+- `totalRevenue` = tiền thực thu trong kỳ từ `dining_payments` (thu − hoàn, không gồm điều chỉnh), theo thời điểm ghi tiền. Bill trả một phần cũng được tính phần đã thu.
+- `payments`: `collected`, `refunded`, `adjustments`, `net`, `byMethod`.
+- `billing`: các bill tạo trong kỳ (trừ bill huỷ): tiền món sau giảm giá, phí phục vụ, VAT, làm tròn, tổng bill.
+- `itemSales`, `byStatus` vẫn tính từ order.
 
 ## Mini App Catalog và SLA
 
@@ -209,7 +251,9 @@ Nhóm API chính:
 - `GET /dining-sessions`
 - `GET /dining-sessions/:id`
 - `POST /dining-sessions/:id/payments`
+- `POST /dining-sessions/:id/refunds`
 - `PATCH /dining-sessions/:id/status`
+- `GET /payment-transactions?needsReview=true`, `POST /payment-transactions/:id/confirm`, `POST /payment-transactions/:id/resolve` (xem [vietqr-payment.md](vietqr-payment.md))
 - `GET /reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD`
 
 ## API Khách/App
@@ -236,6 +280,12 @@ Kiểm tra khi tạo order:
 - `tableCode` không tồn tại hoặc bàn không `active` → `400 TABLE_NOT_FOUND`.
 - `source` chỉ nhận `table`, `online`, `tablet`, `voicebot`. `metadata` chỉ nhận `fulfillmentType`, `menuIds`.
 - Mã order `FO` + 8 ký tự ngẫu nhiên, mã bill `DS` + 8 ký tự ngẫu nhiên, unique theo khách sạn.
+- Option (C4): nhóm `required` bỏ trống → `OPTION_REQUIRED`; nhóm `single` chọn nhiều giá trị → `OPTION_SINGLE_ONLY`; giá trị không có trong nhóm → `OPTION_INVALID`. Admin không lưu được `priceDelta` âm (`INVALID_OPTION_PRICE`).
+- Combo có món con bắt buộc đang hết hàng/tắt → `ITEMS_UNAVAILABLE`.
+- Order, món, log, sự kiện, lượt dùng promotion và tổng bill ghi trong **một transaction DB**, có khoá dòng bill (C10).
+- Promotion (C6): lượt dùng và ngân sách cộng bằng một câu UPDATE có điều kiện, không vượt `usageLimit`/`budgetLimit` khi nhiều order cùng lúc. Promotion vừa hết thì order được tính lại không có promotion đó.
+
+Bill phía khách (`GET /dining-sessions/:id`) có thêm `serviceChargeTotal`, `vatTotal`, `roundingTotal`, `billingSnapshot` và `balance { remaining, overpaid }`.
 
 ## Liên kết với tablet/voice-bot
 
@@ -245,19 +295,18 @@ Kiểm tra khi tạo order:
 - Bot trả lời menu từ Restaurant API.
 - Bot có thể gợi ý khách bấm nút `Đặt món` nếu muốn mở app food-order, nhưng không tự ép mở app.
 
-## Hạn chế đã biết (cập nhật 2026-12-18 sau đợt sửa 1)
+## Hạn chế đã biết (cập nhật 2026-12-18 sau đợt sửa 2)
 
 Chi tiết và kế hoạch sửa: [restaurant-vietqr-review-plan.md](restaurant-vietqr-review-plan.md).
 
 Đã sửa trong đợt 1: phòng/bàn/bill lấy từ key hoặc guest token thay vì client; bỏ quyền xem/hủy bằng `tableCode`/`sessionId` trên query; validate `items`, từ chối order rỗng hoặc có món không bán được; giá override chỉ từ menu đang mở; menu và promotion theo múi giờ khách sạn; mã bill/order ngẫu nhiên và unique; ghi thanh toán trong transaction có khoá dòng bill; `media/delete` chỉ xoá media của khách sạn mình, upload giới hạn loại file và dung lượng; tablet không gắn API key lên URL; mini-app token tự làm mới.
 
+Đã sửa trong đợt 2: phí phục vụ/VAT/làm tròn; tiền chỉ ghi ở bill, hoàn tiền/huỷ khoản thu có lý do; chuyển trạng thái order có kiểm soát; promotion nguyên tử và hoàn khi huỷ; `createOrder` trong transaction; kiểm option và combo; báo cáo từ dòng thanh toán theo ngày khách sạn; tra soát giao dịch QR.
+
 Còn lại:
-- QR bàn in sẵn vẫn chứa API key dùng chung, và order theo `tableCode` vẫn gộp vào bill đang mở của bàn đó (khách khác cùng bàn hoặc người có ảnh QR nhận được guest token của bill). Sẽ thay bằng phiên bàn T2 (Q25) ở đợt 3.
+- QR bàn in sẵn vẫn chứa API key dùng chung, và order theo `tableCode` vẫn gộp vào bill đang mở của bàn đó. Sẽ thay bằng phiên bàn T2 (Q25) ở đợt 3.
 - Key gắn phòng thấy mọi bill do key đó tạo, kể cả của khách trước. Sẽ tách theo `stayId` (Q21/Q24).
-- Promotion: lượt dùng/ngân sách không khoá khi nhiều order cùng lúc và không được hoàn khi hủy order.
-- Không kiểm chuyển trạng thái order; staff hủy order đã thanh toán làm bill dư tiền, chưa có luồng hoàn tiền.
-- `PATCH orders/:id/payment-status` sửa trạng thái thanh toán từng order nhưng bị ghi đè ở lần tính lại bill tiếp theo.
-- `createOrder` ghi nhiều bảng không có transaction.
-- Nhóm option `required`/`single` chưa được kiểm.
-- Danh sách order admin và báo cáo không phân trang; báo cáo doanh thu chỉ tính order `paid`.
-- Chưa có phí phục vụ, VAT (Q29, đợt 2) và hóa đơn.
+- "Tính vào phòng" (`room_charge`) chưa tạo công nợ phòng (R1, Q30) – đợt 3.
+- Promotion chưa giới hạn theo khách/lượt lưu trú.
+- Hai order đầu tiên cùng lúc của cùng một bàn/phòng có thể tạo hai bill (chưa có khoá khi tạo bill mới); phiên bàn ở đợt 3 sẽ xử lý.
+- Hoá đơn điện tử chưa làm (Q29).

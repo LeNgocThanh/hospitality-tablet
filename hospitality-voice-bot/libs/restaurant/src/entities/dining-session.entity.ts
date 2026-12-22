@@ -3,6 +3,22 @@ import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, Update
 export type DiningSessionStatus = 'open' | 'payment_pending' | 'paid' | 'completed' | 'cancelled';
 export type DiningPaymentStatus = 'unpaid' | 'partially_paid' | 'paid' | 'refunded' | 'voided';
 export type DiningPaymentMethod = 'cash' | 'bank_transfer' | 'card' | 'room_charge' | 'qr' | 'other';
+/**
+ * Loại dòng thanh toán của bill:
+ * - `payment`: tiền thu (số dương);
+ * - `refund`: hoàn tiền / huỷ khoản thu nhập nhầm (số âm, bắt buộc lý do);
+ * - `adjustment`: điều chỉnh, ví dụ bỏ qua phần thiếu nhỏ trong ngưỡng tolerance (số dương, không phải tiền thật).
+ */
+export type DiningPaymentKind = 'payment' | 'refund' | 'adjustment';
+
+/** Tỷ lệ phí phục vụ/VAT chụp vào bill lúc tạo bill, để đổi settings không làm đổi bill đang mở. */
+export type DiningBillingSnapshot = {
+  serviceChargePercent: number;
+  vatPercent: number;
+  pricesIncludeVat: boolean;
+  vatOnServiceCharge: boolean;
+  roundingUnit: number;
+};
 
 @Index('uq_dining_session_code', ['hotelId', 'sessionCode'], { unique: true })
 @Entity('dining_sessions')
@@ -54,11 +70,27 @@ export class DiningSession {
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   discountTotal: string;
 
+  /** Phí phục vụ tính trên (subtotal − discount). */
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  serviceChargeTotal: string;
+
+  /** VAT. Nếu giá đã gồm VAT (`billingSnapshot.pricesIncludeVat`) thì đây là phần VAT nằm trong giá, không cộng thêm. */
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  vatTotal: string;
+
+  /** Chênh lệch do làm tròn tổng bill (có thể âm). */
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  roundingTotal: string;
+
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   total: string;
 
+  /** Tổng các dòng thanh toán (thu + điều chỉnh − hoàn). */
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   paidTotal: string;
+
+  @Column({ type: 'jsonb', nullable: true })
+  billingSnapshot?: DiningBillingSnapshot | null;
 
   @Column({ type: 'varchar', default: 'VND' })
   currency: string;
@@ -96,6 +128,9 @@ export class DiningPayment {
 
   @Column({ type: 'varchar', default: 'cash' })
   method: DiningPaymentMethod;
+
+  @Column({ type: 'varchar', default: 'payment' })
+  kind: DiningPaymentKind;
 
   @Column({ type: 'varchar', nullable: true })
   reference?: string;

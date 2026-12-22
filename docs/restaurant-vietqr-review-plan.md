@@ -198,9 +198,30 @@ Lưu ý khi triển khai:
 - Hai hotel trên DB dev đang bật VietQR mà **chưa có `webhookSecret`**, nên webhook của chúng giờ bị từ chối. Cần nhập secret trong admin.
 - Dữ liệu dev cũ có mã `DS-...`/`FO-...` vẫn đọc được, nhưng webhook chỉ khớp mã định dạng mới.
 
-### Còn lại cho đợt 2–3
+### Đợt 2 – đã code (2026-12-18, cùng nhánh `fix/restaurant-vietqr-batch1`)
 
-- Đợt 2: Q28 tra soát (ghi số tiền thực nhận, cảnh báo); Q29 phí phục vụ/VAT; thanh toán một nguồn sự thật (C8, C9); chuyển trạng thái order (C7); promotion nguyên tử (C6); `createOrder` trong transaction (C10); poll không ghi DB (A12); thông báo tiền vào (A13); tự sinh QR (A10); option `required`/`single` (C4).
+| Mục | Đã làm |
+|---|---|
+| Q28, A13 | Tiền về luôn ghi vào bill đúng số thực nhận. Giao dịch phân loại `matched` / `within_tolerance` / `partial` / `overpaid` / `unmatched` (không tìm thấy bill thì lưu `targetType = unassigned`). Lưu số cần thu lúc tiền về, chênh lệch, nội dung, raw payload, `needsReview`, `reviewReason`. `vietqr.toleranceAmount`: lệch trong ngưỡng, nếu thiếu thì ghi dòng `adjustment`. Admin: danh sách cần tra soát, đánh dấu cách xử lý (có người xử lý, thời điểm, ghi chú), gán giao dịch chưa khớp vào bill. Thông báo `dining_payment.received` / `needs_review` (ưu tiên cao) / `refunded` cho bộ phận nhà hàng. |
+| Q29 | `restaurant.billing` (phí phục vụ %, VAT %, giá đã gồm VAT, VAT trên phí phục vụ, làm tròn). Tính ở cấp bill, tỷ lệ chụp vào `billingSnapshot` khi tạo bill. Cột mới `serviceChargeTotal`, `vatTotal`, `roundingTotal`. Admin: form settings, dòng phí trên chi tiết bill và hoá đơn in. Food-order: hiện dòng phí, số đã trả, tiền thừa. |
+| C8 | `dining_payments.kind` (`payment`/`refund`/`adjustment`). Hoàn tiền và huỷ khoản thu bằng dòng âm, bắt buộc lý do, không vượt số đã thu, mỗi khoản huỷ một lần. `PATCH orders/:id/payment-status` trả `ORDER_PAYMENT_MANAGED_BY_BILL` cho order có bill. |
+| C9 | Báo cáo: tiền thực thu từ `dining_payments` (thu − hoàn) theo ngày khách sạn; tách tiền món, phí phục vụ, VAT, làm tròn; theo hình thức thanh toán. |
+| C7 | Chỉ đi tới, huỷ khi chưa kết thúc; cập nhật có điều kiện trong transaction có khoá bill (`ORDER_STATUS_CONFLICT`). Huỷ order của bill đã thu tiền ghi sự kiện `bill.overpaid`. |
+| C6 | Cộng lượt dùng/ngân sách bằng UPDATE có điều kiện; promotion vừa hết thì tính lại order không có nó. Huỷ order hoàn lượt dùng và ngân sách (một lần). |
+| C10 | `createOrder` ghi order, món, log, sự kiện, promotion, tổng bill trong một transaction; khoá dòng bill khi gộp order. Tính lại tổng bill luôn trong transaction có khoá. |
+| A10 | Payload VietQR EMVCo/NAPAS (`qrPayload`, CRC16). `bankCode` nên là BIN 6 số; có bảng mã ngắn cho ngân hàng phổ biến. App food-order tự vẽ QR bằng thư viện `qrcode` (thêm 2026-12-22); không có payload thì dùng ảnh `img.vietqr.io`. |
+| A12 | Endpoint QR không ghi DB khi số tiền/nội dung không đổi. Food-order chỉ gọi lại khi số còn phải trả đổi. |
+| C4 | `OPTION_REQUIRED`, `OPTION_SINGLE_ONLY`, `OPTION_INVALID`; admin chặn `priceDelta` âm; combo có món con hết hàng thì không bán. |
+
+Kiểm thử: type-check backend, admin, food-order, tablet sạch (trừ các spec lỗi từ trước). Jest: 3 suite liên quan 66/66 test qua; toàn bộ 227/228, 3 suite lỗi đều có từ trước. Jest dùng mapper chung `@app/<lib>` cho mọi lib. Chạy gateway với DB dev: schema tự thêm 11 cột mới; webhook SePay với mã bill không tồn tại và nội dung không có mã đều thành mục `unmatched` cần tra soát, gửi lại cùng giao dịch trả `duplicate`. Dữ liệu test và secret tạm đã xoá.
+
+Lưu ý khi triển khai:
+- Bill đang mở trước đợt 2 không có `billingSnapshot` nên không có phí phục vụ/VAT; chỉ bill mới có.
+- Trước khi bật phí phục vụ/VAT cho khách sạn, kiểm lại giá menu đã gồm VAT hay chưa.
+- `qrPayload` cần quét thử bằng app ngân hàng thật trước go-live.
+
+### Còn lại cho đợt 3
+
 - Đợt 3: phiên bàn T2 (Q25) và QR bàn không chứa key; công nợ phòng R1 (Q30) sau `stayId`.
 
 ## Câu hỏi cho anh/chị

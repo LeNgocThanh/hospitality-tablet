@@ -2,7 +2,8 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { createHash, timingSafeEqual } from 'crypto';
 import { In, Repository } from 'typeorm';
-import { PaymentTransaction, PaymentTransactionSource, PaymentTransactionStatus, PaymentTransactionTargetType } from './entities/payment-transaction.entity';
+import { PaymentReviewResolution, PaymentTransaction, PaymentTransactionSource, PaymentTransactionStatus, PaymentTransactionTargetType } from './entities/payment-transaction.entity';
+import { buildVietqrPayload } from './vietqr-payload';
 import { VietqrWebhookLog, VietqrWebhookLogStatus } from './entities/vietqr-webhook-log.entity';
 
 export type VietqrProvider = 'generic' | 'casso' | 'sepay';
@@ -15,6 +16,26 @@ export type VietqrConfig = {
   template?: string;
   descriptionPrefix?: string;
   webhookSecret?: string;
+  /** Mức lệch số tiền chấp nhận được (Q28), ví dụ 1000 = lệch ≤ 1.000đ vẫn coi là đã trả đủ. Mặc định 0. */
+  toleranceAmount?: number;
+};
+
+/** Kết quả so số tiền nhận với số còn phải trả. */
+export type ReceivedAmountStatus = 'matched' | 'within_tolerance' | 'partial' | 'overpaid';
+
+export function classifyReceivedAmount(received: number, expected: number, tolerance = 0): ReceivedAmountStatus {
+  const diff = Math.round((received - expected) * 100) / 100;
+  if (diff === 0) return 'matched';
+  if (expected > 0 && Math.abs(diff) <= Math.max(0, tolerance)) return 'within_tolerance';
+  return diff < 0 ? 'partial' : 'overpaid';
+}
+
+/** Lý do tra soát tương ứng với từng trạng thái. */
+export const REVIEW_REASON: Record<Exclude<ReceivedAmountStatus, 'matched'> | 'unmatched', string> = {
+  within_tolerance: 'WITHIN_TOLERANCE',
+  partial: 'PARTIAL',
+  overpaid: 'OVERPAID',
+  unmatched: 'REFERENCE_NOT_FOUND',
 };
 
 export type VietqrPaymentInput = {
@@ -82,6 +103,9 @@ export class VietqrService {
     });
     if (safeConfig.accountName) params.set('accountName', safeConfig.accountName);
 
+    // Payload VietQR (EMVCo/NAPAS) để app tự vẽ QR, không cần gửi dữ liệu sang img.vietqr.io (A10).
+    // Chỉ sinh được khi `bankCode` là mã BIN 6 số của ngân hàng.
+    const qrPayload = buildVietqrPayload({ bankBin: safeConfig.bankCode, accountNo: safeConfig.accountNo, amount, addInfo: transferContent });
     return {
       enabled: true as const,
       bankCode: safeConfig.bankCode,
@@ -91,6 +115,7 @@ export class VietqrService {
       currency,
       reference: input.reference,
       transferContent,
+      qrPayload,
       qrImageUrl: `https://img.vietqr.io/image/${encodeURIComponent(safeConfig.bankCode)}-${encodeURIComponent(safeConfig.accountNo)}-${encodeURIComponent(template)}.png?${params.toString()}`,
       provider: 'vietqr.io',
     };
@@ -113,6 +138,13 @@ export class VietqrService {
     const invalid = !Number.isFinite(expectedAmount) || expectedAmount < 0 || (expectedAmount === 0 && !input.allowZeroExpected);
     if (invalid) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
     const existing = await this.findPendingForTarget(input.hotelId, input.targetType, input.targetId);
+    // Không ghi DB khi không có gì đổi (app khách gọi lại endpoint QR nhiều lần) (A12).
+    const unchanged = existing
+      && Number(existing.expectedAmount) === Number(expectedAmount.toFixed(2))
+      && existing.reference === input.reference
+      && (existing.transferContent ?? undefined) === (input.transferContent ?? undefined)
+      && (existing.currency ?? 'VND') === (input.currency ?? 'VND');
+    if (existing && unchanged) return existing;
     const data = {
       hotelId: input.hotelId,
       targetType: input.targetType,
@@ -128,10 +160,14 @@ export class VietqrService {
     return this.transactionRepo.save(existing ? { ...existing, ...data } : this.transactionRepo.create(data));
   }
 
-  listTransactions(hotelId: string, query: { status?: PaymentTransactionStatus; targetType?: string; limit?: number } = {}) {
+  listTransactions(
+    hotelId: string,
+    query: { status?: PaymentTransactionStatus; targetType?: string | string[]; needsReview?: boolean; limit?: number } = {},
+  ) {
     const where: any = { hotelId };
     if (query.status) where.status = query.status;
-    if (query.targetType) where.targetType = query.targetType;
+    if (query.targetType) where.targetType = Array.isArray(query.targetType) ? In(query.targetType) : query.targetType;
+    if (query.needsReview !== undefined) where.needsReview = query.needsReview;
     return this.transactionRepo.find({
       where,
       order: { updatedAt: 'DESC', createdAt: 'DESC' },
@@ -147,38 +183,116 @@ export class VietqrService {
     });
   }
 
+  findTransaction(hotelId: string, id: string) {
+    return this.transactionRepo.findOne({ where: { id, hotelId } });
+  }
+
   findByProviderTransactionId(hotelId: string, providerTransactionId: string) {
     return this.transactionRepo.findOne({ where: { hotelId, providerTransactionId } });
   }
 
   /**
-   * Ghi giao dịch ngân hàng vào một transaction đang pending.
-   * Số tiền khớp (trong tolerance) → `matched`, ngược lại `amount_mismatch` để staff tra soát.
+   * Ghi giao dịch ngân hàng vào transaction đang pending của bill/order (Q28).
+   * `expectedAmount` là số còn phải trả lúc tiền về. Mọi trạng thái khác `matched` đều cần tra soát.
    */
   applyIncomingToTransaction(transaction: PaymentTransaction, input: {
     parsed: ParsedVietqrWebhook;
     providerTransactionId: string;
+    expectedAmount?: number;
     tolerance?: number;
+    extraMetadata?: Record<string, any>;
   }) {
     if (transaction.status !== 'pending') throw new BadRequestException('PAYMENT_TRANSACTION_NOT_PENDING');
     const receivedAmount = Number(input.parsed.amount ?? 0);
     if (!Number.isFinite(receivedAmount) || receivedAmount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
-    const expectedAmount = Number(transaction.expectedAmount ?? 0);
-    const tolerance = Math.max(0, Number(input.tolerance ?? 0));
-    const amountOk = expectedAmount > 0 && Math.abs(receivedAmount - expectedAmount) <= tolerance;
+    const expectedAmount = Number(input.expectedAmount ?? transaction.expectedAmount ?? 0);
+    const status = classifyReceivedAmount(receivedAmount, expectedAmount, input.tolerance);
+    transaction.expectedAmount = expectedAmount.toFixed(2);
     transaction.receivedAmount = receivedAmount.toFixed(2);
     transaction.providerTransactionId = input.providerTransactionId;
     transaction.transferContent = input.parsed.content?.trim() || transaction.transferContent;
-    transaction.source = input.parsed.provider === 'generic' ? 'vietqr' : input.parsed.provider;
-    transaction.status = amountOk ? 'matched' : 'amount_mismatch';
+    transaction.source = this.sourceOf(input.parsed);
+    transaction.status = status;
     transaction.matchedAt = new Date();
+    transaction.needsReview = status !== 'matched';
+    transaction.reviewReason = status === 'matched' ? undefined : REVIEW_REASON[status];
     transaction.metadata = {
       ...(transaction.metadata ?? {}),
+      ...(input.extraMetadata ?? {}),
       amountDiff: (receivedAmount - expectedAmount).toFixed(2),
+      tolerance: Math.max(0, Number(input.tolerance ?? 0)),
       bankReference: input.parsed.reference,
       transactionDate: input.parsed.transactionDate,
+      raw: input.parsed.raw ?? {},
     };
     return this.transactionRepo.save(transaction);
+  }
+
+  /** Tiền về nhưng không tìm thấy bill/order: lưu lại để staff tra soát và gán tay (Q28). */
+  recordUnmatchedIncoming(input: { hotelId: string; scope: string; parsed: ParsedVietqrWebhook; providerTransactionId: string; reference?: string; reason?: string }) {
+    return this.transactionRepo.save(this.transactionRepo.create({
+      hotelId: input.hotelId,
+      targetType: 'unassigned',
+      targetId: '',
+      reference: input.reference ?? '',
+      expectedAmount: '0',
+      receivedAmount: Number(input.parsed.amount ?? 0).toFixed(2),
+      currency: input.parsed.currency ?? 'VND',
+      status: 'unmatched',
+      source: this.sourceOf(input.parsed),
+      providerTransactionId: input.providerTransactionId,
+      transferContent: input.parsed.content?.trim() || undefined,
+      matchedAt: new Date(),
+      needsReview: true,
+      reviewReason: input.reason ?? REVIEW_REASON.unmatched,
+      metadata: {
+        scope: input.scope,
+        bankReference: input.parsed.reference,
+        transactionDate: input.parsed.transactionDate,
+        raw: input.parsed.raw ?? {},
+      },
+    }));
+  }
+
+  /**
+   * Staff đánh dấu đã tra soát. Chỉ chạy một lần (cập nhật có điều kiện `needsReview = true`).
+   * Gán giao dịch chưa khớp vào bill: truyền `assignTo` (nơi gọi tự ghi tiền vào bill).
+   */
+  async resolveReview(
+    hotelId: string,
+    id: string,
+    input: { resolution: PaymentReviewResolution; note?: string; actor?: string; assignTo?: { targetType: PaymentTransactionTargetType; targetId: string; reference: string } },
+  ) {
+    const transaction = await this.transactionRepo.findOne({ where: { id, hotelId } });
+    if (!transaction) throw new BadRequestException('PAYMENT_TRANSACTION_NOT_FOUND');
+    if (!transaction.needsReview) throw new BadRequestException('PAYMENT_TRANSACTION_ALREADY_REVIEWED');
+    if (input.resolution === 'assigned' && (!input.assignTo || transaction.status !== 'unmatched')) {
+      throw new BadRequestException('PAYMENT_TRANSACTION_CANNOT_ASSIGN');
+    }
+    const note = input.note?.trim();
+    if (!note && input.resolution !== 'accepted') throw new BadRequestException('REVIEW_NOTE_REQUIRED');
+    const patch: Partial<PaymentTransaction> = {
+      needsReview: false,
+      reviewResolution: input.resolution,
+      reviewedAt: new Date(),
+      reviewedBy: input.actor,
+      reviewNote: note || undefined,
+    };
+    if (input.assignTo) {
+      patch.targetType = input.assignTo.targetType;
+      patch.targetId = input.assignTo.targetId;
+      patch.reference = input.assignTo.reference;
+      patch.status = 'manual_confirmed';
+      patch.confirmedAt = new Date();
+      patch.confirmedBy = input.actor;
+    }
+    const result = await this.transactionRepo.update({ id, hotelId, needsReview: true }, patch as any);
+    if (!result.affected) throw new BadRequestException('PAYMENT_TRANSACTION_ALREADY_REVIEWED');
+    return { ...transaction, ...patch };
+  }
+
+  private sourceOf(parsed: ParsedVietqrWebhook): PaymentTransactionSource {
+    return parsed.provider === 'generic' ? 'vietqr' : parsed.provider;
   }
 
   /**
@@ -188,13 +302,14 @@ export class VietqrService {
   async confirmTransactionManually(hotelId: string, id: string, actor?: string, note?: string) {
     const transaction = await this.transactionRepo.findOne({ where: { id, hotelId } });
     if (!transaction) throw new BadRequestException('PAYMENT_TRANSACTION_NOT_FOUND');
-    const confirmable: PaymentTransactionStatus[] = ['pending', 'amount_mismatch'];
+    // partial/overpaid: dùng cho laundry (order chưa được đánh dấu paid). Bill nhà hàng đã ghi tiền thì đi qua resolveReview.
+    const confirmable: PaymentTransactionStatus[] = ['pending', 'amount_mismatch', 'partial', 'overpaid'];
     if (!confirmable.includes(transaction.status)) throw new BadRequestException('PAYMENT_TRANSACTION_ALREADY_CONFIRMED');
     const mergedNote = [transaction.note?.trim(), note?.trim()].filter(Boolean).join('\n') || null;
     const confirmedAt = new Date();
     const result = await this.transactionRepo.update(
       { id, hotelId, status: In(confirmable) },
-      { status: 'manual_confirmed', confirmedAt, confirmedBy: actor, note: mergedNote as any },
+      { status: 'manual_confirmed', confirmedAt, confirmedBy: actor, note: mergedNote as any, needsReview: false, reviewedAt: confirmedAt, reviewedBy: actor, reviewResolution: 'accepted' },
     );
     if (!result.affected) throw new BadRequestException('PAYMENT_TRANSACTION_ALREADY_CONFIRMED');
     return { ...transaction, status: 'manual_confirmed' as const, confirmedAt, confirmedBy: actor, note: mergedNote ?? undefined };
@@ -210,6 +325,7 @@ export class VietqrService {
       template: config?.template?.trim() || 'compact2',
       descriptionPrefix: this.normalizePrefix(config?.descriptionPrefix),
       webhookSecret: config?.webhookSecret?.trim(),
+      toleranceAmount: this.normalizeTolerance(config?.toleranceAmount),
     };
   }
 
@@ -355,6 +471,11 @@ export class VietqrService {
 
   private normalizeProvider(value?: string): VietqrProvider {
     return value === 'casso' || value === 'sepay' ? value : 'generic';
+  }
+
+  private normalizeTolerance(value?: number | string) {
+    const numberValue = Number(value ?? 0);
+    return Number.isFinite(numberValue) && numberValue > 0 ? numberValue : 0;
   }
 
   private normalizePrefix(value?: string) {

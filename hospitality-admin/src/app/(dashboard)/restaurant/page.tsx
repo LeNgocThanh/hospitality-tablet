@@ -20,11 +20,16 @@ type PaymentTransaction = {
   expectedAmount: string;
   receivedAmount?: string;
   currency: string;
-  status: 'pending' | 'matched' | 'amount_mismatch' | 'manual_confirmed' | 'cancelled' | 'expired';
+  status: 'pending' | 'matched' | 'within_tolerance' | 'partial' | 'overpaid' | 'unmatched' | 'amount_mismatch' | 'manual_confirmed' | 'cancelled' | 'expired';
   source: string;
   providerTransactionId?: string;
   transferContent?: string;
   note?: string;
+  needsReview?: boolean;
+  reviewReason?: string;
+  reviewResolution?: string;
+  reviewNote?: string;
+  metadata?: Record<string, any>;
   createdAt: string;
   updatedAt: string;
 };
@@ -65,6 +70,23 @@ type ItemForm = {
 
 const ORDER_STATUSES: FoodOrderStatus[] = ['submitted', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'];
 const FINAL_ORDER_STATUSES: FoodOrderStatus[] = ['completed', 'cancelled'];
+const TRANSACTION_STATUS_LABEL: Record<string, string> = {
+  pending: 'Chờ tiền về',
+  matched: 'Đủ tiền',
+  within_tolerance: 'Lệch nhỏ (trong ngưỡng)',
+  partial: 'Chuyển thiếu',
+  overpaid: 'Chuyển thừa',
+  unmatched: 'Không tìm thấy bill',
+  amount_mismatch: 'Lệch tiền (cũ)',
+  manual_confirmed: 'Xác nhận tay',
+};
+const REVIEW_RESOLUTIONS: Array<{ value: 'accepted' | 'refunded_outside' | 'kept_as_tip' | 'other'; label: string }> = [
+  { value: 'accepted', label: 'Chấp nhận (không cần xử lý thêm)' },
+  { value: 'refunded_outside', label: 'Đã hoàn tiền cho khách ngoài hệ thống' },
+  { value: 'kept_as_tip', label: 'Giữ làm tiền tip' },
+  { value: 'other', label: 'Khác (ghi rõ)' },
+];
+const PAYMENT_KIND_LABEL: Record<string, string> = { payment: 'Thu', refund: 'Hoàn', adjustment: 'Điều chỉnh' };
 const PAYMENT_STATUSES: FoodOrderPaymentStatus[] = ['unpaid', 'partially_paid', 'paid', 'refunded', 'voided'];
 const PAYMENT_METHODS: FoodOrderPaymentMethod[] = ['cash', 'bank_transfer', 'card', 'qr', 'room_charge', 'other'];
 const STATUS_LABEL: Record<FoodOrderStatus, string> = {
@@ -344,6 +366,8 @@ export default function RestaurantPage() {
     totalOrders: number;
     totalRevenue: number;
     byStatus: Record<string, number>;
+    payments?: { collected: number; refunded: number; adjustments: number; net: number; byMethod: Record<string, number> };
+    billing?: { billCount: number; foodNet: number; discountTotal: number; serviceChargeTotal: number; vatTotal: number; vatAddedTotal: number; roundingTotal: number; billedTotal: number };
     itemSales?: Array<{ itemId: string; name: string | Record<string, string>; sku?: string; quantity: number; revenue: number; orderCount: number }>;
   } | null>(null);
 
@@ -650,6 +674,9 @@ export default function RestaurantPage() {
             <div class="total">
               <div class="total-row"><span>Tạm tính</span><strong>${escapeHtml(money(session.subtotal, session.currency))}</strong></div>
               <div class="total-row"><span>Giảm giá</span><strong>${escapeHtml(money(session.discountTotal, session.currency))}</strong></div>
+              ${Number(session.serviceChargeTotal ?? 0) > 0 ? `<div class="total-row"><span>Phí phục vụ (${escapeHtml(String(session.billingSnapshot?.serviceChargePercent ?? 0))}%)</span><strong>${escapeHtml(money(session.serviceChargeTotal ?? 0, session.currency))}</strong></div>` : ''}
+              ${Number(session.vatTotal ?? 0) > 0 ? `<div class="total-row"><span>VAT (${escapeHtml(String(session.billingSnapshot?.vatPercent ?? 0))}%)${session.billingSnapshot?.pricesIncludeVat ? ' – đã gồm trong giá' : ''}</span><strong>${escapeHtml(money(session.vatTotal ?? 0, session.currency))}</strong></div>` : ''}
+              ${Number(session.roundingTotal ?? 0) !== 0 ? `<div class="total-row"><span>Làm tròn</span><strong>${escapeHtml(money(session.roundingTotal ?? 0, session.currency))}</strong></div>` : ''}
               <div class="total-row"><span>Đã thanh toán</span><strong>${escapeHtml(money(session.paidTotal, session.currency))}</strong></div>
               <div class="total-row grand"><span>Tổng cộng</span><span>${escapeHtml(money(session.total, session.currency))}</span></div>
             </div>
@@ -722,7 +749,7 @@ export default function RestaurantPage() {
           from: billFilter.from || undefined,
           to: billFilter.to || undefined,
         }),
-        restaurantApi.listPaymentTransactions(hotelSlug, { limit: 80 }).catch(() => ({ data: [] })),
+        restaurantApi.listPaymentTransactions(hotelSlug, { limit: 100 }).catch(() => ({ data: [] })),
         restaurantApi.reportSummary(hotelSlug, { from: orderFilter.from || undefined, to: orderFilter.to || undefined }),
         apiKeyApi.list(hotelSlug).catch(() => ({ data: [] })),
       ]);
@@ -1284,6 +1311,68 @@ export default function RestaurantPage() {
       setToast({ msg: 'Đã xác nhận giao dịch và ghi nhận thanh toán', type: 'success' });
     } catch (error: any) {
       setToast({ msg: error.response?.data?.message ?? 'Không xác nhận được giao dịch', type: 'error' });
+    }
+  }
+
+  async function resolvePaymentReview(transaction: PaymentTransaction) {
+    if (transaction.status === 'unmatched') {
+      const code = window.prompt('Gán giao dịch vào bill nào? Nhập mã bill (DS...). Để trống nếu muốn đánh dấu cách xử lý khác.', '');
+      if (code === null) return;
+      if (code.trim()) {
+        const session = diningSessions.find(item => item.sessionCode.toUpperCase() === code.trim().toUpperCase());
+        if (!session) {
+          setToast({ msg: 'Không thấy bill này trong danh sách đang lọc', type: 'error' });
+          return;
+        }
+        const note = window.prompt('Ghi chú gán giao dịch', `Gán vào bill ${session.sessionCode}`);
+        if (note === null) return;
+        try {
+          await restaurantApi.resolvePaymentReview(hotelSlug, transaction.id, { resolution: 'assigned', diningSessionId: session.id, note: note.trim() || undefined });
+          await loadRestaurantData({ silent: true });
+          setToast({ msg: `Đã gán và ghi tiền vào bill ${session.sessionCode}`, type: 'success' });
+        } catch (error: any) {
+          setToast({ msg: error.response?.data?.message ?? 'Không gán được giao dịch', type: 'error' });
+        }
+        return;
+      }
+    }
+    const choice = window.prompt(
+      `Cách xử lý (nhập số):\n${REVIEW_RESOLUTIONS.map((item, index) => `${index + 1}. ${item.label}`).join('\n')}`,
+      '1',
+    );
+    if (choice === null) return;
+    const resolution = REVIEW_RESOLUTIONS[Number(choice) - 1];
+    if (!resolution) {
+      setToast({ msg: 'Lựa chọn không hợp lệ', type: 'error' });
+      return;
+    }
+    const note = window.prompt(resolution.value === 'accepted' ? 'Ghi chú (có thể để trống)' : 'Ghi chú cách xử lý (bắt buộc)', '');
+    if (note === null) return;
+    try {
+      await restaurantApi.resolvePaymentReview(hotelSlug, transaction.id, { resolution: resolution.value, note: note.trim() || undefined });
+      await loadRestaurantData({ silent: true });
+      setToast({ msg: 'Đã đánh dấu tra soát', type: 'success' });
+    } catch (error: any) {
+      setToast({ msg: error.response?.data?.message ?? 'Không lưu được tra soát', type: 'error' });
+    }
+  }
+
+  async function refundBill(session: DiningSession, payment?: NonNullable<DiningSession['payments']>[number]) {
+    const amount = payment
+      ? Math.abs(Number(payment.amount))
+      : Number(window.prompt('Số tiền hoàn', String(session.balance?.overpaid || '')) ?? NaN);
+    if (!payment && (!Number.isFinite(amount) || amount <= 0)) return;
+    const reason = window.prompt(payment ? `Lý do huỷ khoản ${money(payment.amount, payment.currency)} (bắt buộc)` : 'Lý do hoàn tiền (bắt buộc)', '');
+    if (!reason?.trim()) return;
+    try {
+      const res = await restaurantApi.refundDiningPayment(hotelSlug, session.id, payment
+        ? { voidPaymentId: payment.id, reason: reason.trim() }
+        : { amount, method: 'cash', reason: reason.trim() });
+      setBillSession(res.data);
+      await loadRestaurantData({ silent: true });
+      setToast({ msg: payment ? 'Đã huỷ khoản thu' : 'Đã ghi hoàn tiền', type: 'success' });
+    } catch (error: any) {
+      setToast({ msg: error.response?.data?.message ?? 'Không hoàn được tiền', type: 'error' });
     }
   }
 
@@ -2138,41 +2227,46 @@ export default function RestaurantPage() {
               <Button variant="outline" onClick={() => loadRestaurantData()}><RefreshCw className="w-4 h-4" /> Lọc bill</Button>
             </div>
 
-            {paymentTransactions.some(transaction => ['pending', 'amount_mismatch'].includes(transaction.status)) && (
+            {paymentTransactions.some(transaction => transaction.needsReview || ['pending', 'amount_mismatch'].includes(transaction.status)) && (
               <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-4">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <p className="font-semibold text-amber-900">Đối soát QR cần chú ý</p>
-                    <p className="text-xs text-amber-700">Pending chờ hệ thống đối soát; lệch tiền cần nhân viên xác nhận tay nếu thực tế hợp lệ.</p>
+                    <p className="font-semibold text-amber-900">Giao dịch QR cần tra soát</p>
+                    <p className="text-xs text-amber-700">Tiền về luôn được ghi đúng số thực nhận. Thiếu, thừa, lệch nhỏ hoặc không tìm thấy bill cần nhân viên kiểm tra và ghi cách xử lý.</p>
                   </div>
-                  <Badge variant="warning">{paymentTransactions.filter(transaction => ['pending', 'amount_mismatch'].includes(transaction.status)).length} giao dịch</Badge>
+                  <Badge variant="warning">{paymentTransactions.filter(transaction => transaction.needsReview).length} cần tra soát</Badge>
                 </div>
                 <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
                   {paymentTransactions
-                    .filter(transaction => ['pending', 'amount_mismatch'].includes(transaction.status))
-                    .slice(0, 9)
+                    .filter(transaction => transaction.needsReview || ['pending', 'amount_mismatch'].includes(transaction.status))
+                    .sort((left, right) => Number(Boolean(right.needsReview)) - Number(Boolean(left.needsReview)))
+                    .slice(0, 12)
                     .map(transaction => (
                       <div key={transaction.id} className="rounded-xl border border-amber-200 bg-white p-3 text-sm">
                         <div className="flex items-start justify-between gap-2">
                           <div>
-                            <p className="font-semibold text-gray-900">{transaction.reference}</p>
-                            <p className="mt-1 text-xs text-gray-500">{transaction.transferContent || transaction.providerTransactionId || '—'}</p>
+                            <p className="font-semibold text-gray-900">{transaction.reference || 'Chưa gắn bill'}</p>
+                            <p className="mt-1 break-all text-xs text-gray-500">{transaction.transferContent || transaction.providerTransactionId || '—'}</p>
                           </div>
-                          <Badge variant={transaction.status === 'amount_mismatch' ? 'danger' : 'warning'}>{transaction.status}</Badge>
+                          <Badge variant={transaction.needsReview ? 'danger' : 'warning'}>{TRANSACTION_STATUS_LABEL[transaction.status] ?? transaction.status}</Badge>
                         </div>
                         <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
                           <div className="rounded-lg bg-gray-50 p-2">
-                            <p className="text-gray-500">Cần thu</p>
-                            <p className="font-bold text-gray-900">{money(transaction.expectedAmount, transaction.currency)}</p>
+                            <p className="text-gray-500">Cần thu lúc tiền về</p>
+                            <p className="font-bold text-gray-900">{transaction.status === 'unmatched' ? '—' : money(transaction.expectedAmount, transaction.currency)}</p>
                           </div>
                           <div className="rounded-lg bg-gray-50 p-2">
                             <p className="text-gray-500">Đã nhận</p>
                             <p className="font-bold text-gray-900">{transaction.receivedAmount ? money(transaction.receivedAmount, transaction.currency) : '—'}</p>
                           </div>
                         </div>
-                        {transaction.status === 'amount_mismatch' && (
-                          <Button className="mt-3 w-full" size="sm" onClick={() => confirmPaymentTransaction(transaction)}>
-                            Xác nhận tay
+                        {transaction.needsReview ? (
+                          <Button className="mt-3 w-full" size="sm" onClick={() => resolvePaymentReview(transaction)}>
+                            {transaction.status === 'unmatched' ? 'Gán bill / tra soát' : 'Đánh dấu đã tra soát'}
+                          </Button>
+                        ) : (
+                          <Button className="mt-3 w-full" size="sm" variant="outline" onClick={() => confirmPaymentTransaction(transaction)}>
+                            Xác nhận tay (đã thấy tiền trong tài khoản)
                           </Button>
                         )}
                       </div>
@@ -2199,6 +2293,7 @@ export default function RestaurantPage() {
                   <tbody>
                     {diningSessions.map(session => {
                       const remaining = Math.max(0, Number(session.total ?? 0) - Number(session.paidTotal ?? 0));
+                      const overpaid = Math.max(0, Number(session.paidTotal ?? 0) - Number(session.total ?? 0));
                       return (
                         <tr key={session.id} className="border-b last:border-0">
                           <td className="py-3 font-semibold text-gray-900">{session.sessionCode}</td>
@@ -2214,7 +2309,9 @@ export default function RestaurantPage() {
                           </td>
                           <td>{money(session.total, session.currency)}</td>
                           <td>{money(session.paidTotal, session.currency)}</td>
-                          <td className={remaining > 0 ? 'font-semibold text-amber-700' : 'font-semibold text-emerald-700'}>{money(remaining, session.currency)}</td>
+                          <td className={overpaid > 0 ? 'font-semibold text-rose-700' : remaining > 0 ? 'font-semibold text-amber-700' : 'font-semibold text-emerald-700'}>
+                            {overpaid > 0 ? `Thừa ${money(overpaid, session.currency)}` : money(remaining, session.currency)}
+                          </td>
                           <td>{formatDate(session.updatedAt)}</td>
                           <td className="text-right">
                             <Button variant="outline" size="sm" onClick={() => openBillSession(session)}>
@@ -2342,6 +2439,7 @@ export default function RestaurantPage() {
                               </button>
                             ) : (
                               <div className="space-y-1">
+                                {/* Chỉ order cũ không gắn bill mới sửa tay được; order thuộc bill thanh toán ở tab Bills. */}
                                 <Select value={order.paymentStatus ?? 'unpaid'} onChange={e => updateOrderPaymentStatus(order, e.target.value as FoodOrderPaymentStatus)} className="w-40">
                                   {PAYMENT_STATUSES.map(status => <option key={status} value={status}>{PAYMENT_STATUS_LABEL[status]}</option>)}
                                 </Select>
@@ -2395,7 +2493,29 @@ export default function RestaurantPage() {
             </CardContent>
           </Card>
           <Card><CardHeader><CardTitle>Tổng order</CardTitle></CardHeader><CardContent><p className="text-3xl font-bold text-gray-900">{report?.totalOrders ?? 0}</p></CardContent></Card>
-          <Card><CardHeader><CardTitle>Doanh thu</CardTitle></CardHeader><CardContent><p className="text-3xl font-bold text-emerald-600">{money(report?.totalRevenue ?? 0)}</p></CardContent></Card>
+          <Card>
+            <CardHeader><CardTitle>Tiền thực thu</CardTitle></CardHeader>
+            <CardContent className="space-y-1 text-sm">
+              <p className="text-3xl font-bold text-emerald-600">{money(report?.totalRevenue ?? 0)}</p>
+              <div className="flex justify-between"><span className="text-gray-500">Đã thu</span><span>{money(report?.payments?.collected ?? 0)}</span></div>
+              <div className="flex justify-between"><span className="text-gray-500">Đã hoàn</span><span>{money(report?.payments?.refunded ?? 0)}</span></div>
+              <div className="flex justify-between"><span className="text-gray-500">Điều chỉnh tolerance</span><span>{money(report?.payments?.adjustments ?? 0)}</span></div>
+              {Object.entries(report?.payments?.byMethod ?? {}).map(([method, amount]) => (
+                <div key={method} className="flex justify-between text-xs"><span className="text-gray-500">{PAYMENT_METHOD_LABEL[method as FoodOrderPaymentMethod] ?? method}</span><span>{money(amount)}</span></div>
+              ))}
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader><CardTitle>Doanh thu theo bill</CardTitle></CardHeader>
+            <CardContent className="space-y-1 text-sm">
+              <div className="flex justify-between"><span className="text-gray-500">Số bill</span><span>{report?.billing?.billCount ?? 0}</span></div>
+              <div className="flex justify-between"><span className="text-gray-500">Tiền món (sau giảm giá)</span><span>{money(report?.billing?.foodNet ?? 0)}</span></div>
+              <div className="flex justify-between"><span className="text-gray-500">Phí phục vụ</span><span>{money(report?.billing?.serviceChargeTotal ?? 0)}</span></div>
+              <div className="flex justify-between"><span className="text-gray-500">VAT</span><span>{money(report?.billing?.vatTotal ?? 0)}</span></div>
+              <div className="flex justify-between"><span className="text-gray-500">Làm tròn</span><span>{money(report?.billing?.roundingTotal ?? 0)}</span></div>
+              <div className="flex justify-between font-semibold"><span>Tổng bill</span><span>{money(report?.billing?.billedTotal ?? 0)}</span></div>
+            </CardContent>
+          </Card>
           <Card>
             <CardHeader><CardTitle>Theo trạng thái</CardTitle></CardHeader>
             <CardContent className="space-y-2">
@@ -2470,12 +2590,37 @@ export default function RestaurantPage() {
                   <div><span className="text-gray-500">Trạng thái:</span><p className="font-bold">{DINING_SESSION_LABEL[billSession.status]}</p></div>
                   <div><span className="text-gray-500">Thanh toán:</span><p className="font-bold">{PAYMENT_STATUS_LABEL[billSession.paymentStatus] ?? billSession.paymentStatus}</p></div>
                   <div><span className="text-gray-500">Tổng bill:</span><p className="font-bold">{money(billSession.total, billSession.currency)}</p></div>
-                  <div><span className="text-gray-500">Còn lại:</span><p className="font-bold text-amber-700">{money(Math.max(0, Number(billSession.total ?? 0) - Number(billSession.paidTotal ?? 0)), billSession.currency)}</p></div>
+                  <div>
+                    <span className="text-gray-500">{(billSession.balance?.overpaid ?? 0) > 0 ? 'Thừa:' : 'Còn lại:'}</span>
+                    <p className={`font-bold ${(billSession.balance?.overpaid ?? 0) > 0 ? 'text-rose-700' : 'text-amber-700'}`}>
+                      {money((billSession.balance?.overpaid ?? 0) > 0 ? billSession.balance!.overpaid : Math.max(0, Number(billSession.total ?? 0) - Number(billSession.paidTotal ?? 0)), billSession.currency)}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-gray-200 p-4 text-sm">
+                  <div className="flex justify-between py-0.5"><span className="text-gray-500">Tiền món</span><span>{money(billSession.subtotal, billSession.currency)}</span></div>
+                  {Number(billSession.discountTotal ?? 0) > 0 && <div className="flex justify-between py-0.5"><span className="text-gray-500">Giảm giá</span><span>-{money(billSession.discountTotal, billSession.currency)}</span></div>}
+                  {Number(billSession.serviceChargeTotal ?? 0) > 0 && (
+                    <div className="flex justify-between py-0.5"><span className="text-gray-500">Phí phục vụ ({billSession.billingSnapshot?.serviceChargePercent ?? 0}%)</span><span>{money(billSession.serviceChargeTotal ?? 0, billSession.currency)}</span></div>
+                  )}
+                  {Number(billSession.vatTotal ?? 0) > 0 && (
+                    <div className="flex justify-between py-0.5">
+                      <span className="text-gray-500">VAT ({billSession.billingSnapshot?.vatPercent ?? 0}%){billSession.billingSnapshot?.pricesIncludeVat ? ' – đã gồm trong giá' : ''}</span>
+                      <span>{money(billSession.vatTotal ?? 0, billSession.currency)}</span>
+                    </div>
+                  )}
+                  {Number(billSession.roundingTotal ?? 0) !== 0 && <div className="flex justify-between py-0.5"><span className="text-gray-500">Làm tròn</span><span>{money(billSession.roundingTotal ?? 0, billSession.currency)}</span></div>}
+                  <div className="flex justify-between border-t pt-1 font-semibold"><span>Tổng bill</span><span>{money(billSession.total, billSession.currency)}</span></div>
+                  <div className="flex justify-between py-0.5"><span className="text-gray-500">Đã thanh toán</span><span>{money(billSession.paidTotal, billSession.currency)}</span></div>
                 </div>
 
                 <div className="flex flex-wrap justify-end gap-2">
                   {!['completed', 'cancelled'].includes(billSession.status) && (
                     <Button variant="outline" onClick={() => addBillPayment(billSession)}>Thêm thanh toán</Button>
+                  )}
+                  {Number(billSession.paidTotal ?? 0) > 0 && (
+                    <Button variant="outline" onClick={() => refundBill(billSession)}>Hoàn tiền</Button>
                   )}
                   {billSession.paymentStatus === 'paid' && !['completed', 'cancelled'].includes(billSession.status) && (
                     <Button onClick={() => completeBillSession(billSession)}>Hoàn thành bill</Button>
@@ -2518,10 +2663,19 @@ export default function RestaurantPage() {
                         {billSession.payments.map(payment => (
                           <div key={payment.id} className="rounded-xl border border-gray-200 px-3 py-2 text-sm">
                             <div className="flex justify-between gap-2">
-                              <span>{PAYMENT_METHOD_LABEL[payment.method] ?? payment.method}{payment.reference ? ` · ${payment.reference}` : ''}</span>
-                              <strong>{money(payment.amount, payment.currency)}</strong>
+                              <span>
+                                <Badge variant={payment.kind === 'refund' ? 'danger' : payment.kind === 'adjustment' ? 'gray' : 'success'}>{PAYMENT_KIND_LABEL[payment.kind ?? 'payment']}</Badge>{' '}
+                                {PAYMENT_METHOD_LABEL[payment.method] ?? payment.method}{payment.reference ? ` · ${payment.reference}` : ''}
+                              </span>
+                              <strong className={Number(payment.amount) < 0 ? 'text-rose-700' : ''}>{money(payment.amount, payment.currency)}</strong>
                             </div>
                             <p className="text-xs text-gray-500">{formatDate(payment.createdAt)} · {payment.actor || '—'}{payment.note ? ` · ${payment.note}` : ''}</p>
+                            {payment.kind !== 'refund' && !payment.metadata?.voidedByPaymentId && (
+                              <button type="button" className="mt-1 text-xs font-medium text-rose-600 hover:underline" onClick={() => refundBill(billSession, payment)}>
+                                Huỷ khoản này
+                              </button>
+                            )}
+                            {payment.metadata?.voidedByPaymentId && <p className="mt-1 text-xs text-rose-600">Đã huỷ</p>}
                           </div>
                         ))}
                       </div>
@@ -2801,6 +2955,9 @@ export default function RestaurantPage() {
             <div className="ml-auto mt-4 w-full max-w-xs rounded-2xl bg-gray-50 p-4 text-sm">
               <div className="flex justify-between py-1"><span>Tạm tính</span><strong>{money(billInvoiceSession.subtotal, billInvoiceSession.currency)}</strong></div>
               <div className="flex justify-between py-1"><span>Giảm giá</span><strong>{money(billInvoiceSession.discountTotal, billInvoiceSession.currency)}</strong></div>
+              {Number(billInvoiceSession.serviceChargeTotal ?? 0) > 0 && <div className="flex justify-between py-1"><span>Phí phục vụ ({billInvoiceSession.billingSnapshot?.serviceChargePercent ?? 0}%)</span><strong>{money(billInvoiceSession.serviceChargeTotal ?? 0, billInvoiceSession.currency)}</strong></div>}
+              {Number(billInvoiceSession.vatTotal ?? 0) > 0 && <div className="flex justify-between py-1"><span>VAT ({billInvoiceSession.billingSnapshot?.vatPercent ?? 0}%){billInvoiceSession.billingSnapshot?.pricesIncludeVat ? ' – đã gồm' : ''}</span><strong>{money(billInvoiceSession.vatTotal ?? 0, billInvoiceSession.currency)}</strong></div>}
+              {Number(billInvoiceSession.roundingTotal ?? 0) !== 0 && <div className="flex justify-between py-1"><span>Làm tròn</span><strong>{money(billInvoiceSession.roundingTotal ?? 0, billInvoiceSession.currency)}</strong></div>}
               <div className="flex justify-between py-1"><span>Đã thanh toán</span><strong>{money(billInvoiceSession.paidTotal, billInvoiceSession.currency)}</strong></div>
               <div className="mt-2 flex justify-between border-t border-gray-200 pt-3 text-base font-bold text-gray-900"><span>Tổng cộng</span><span>{money(billInvoiceSession.total, billInvoiceSession.currency)}</span></div>
             </div>

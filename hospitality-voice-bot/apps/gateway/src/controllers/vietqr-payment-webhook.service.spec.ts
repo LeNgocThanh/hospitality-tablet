@@ -31,11 +31,12 @@ function setup(hotel = restaurantSettings({ webhookSecret: 'secret' })) {
   const hotels = { findBySlug: jest.fn().mockResolvedValue(hotel) };
   const restaurant = {
     findDiningSessionByCode: jest.fn().mockResolvedValue({ id: 'ds-1', total: '150000', paidTotal: '0', currency: 'VND', guestPhone: '0901234567' }),
-    recordDiningPayment: jest.fn().mockResolvedValue({ status: 'recorded', paymentId: 'p1' }),
+    recordDiningPayment: jest.fn().mockResolvedValue({ status: 'recorded', paymentId: 'p1', remainingBefore: 150000, writtenOff: 0 }),
   };
   const laundry = { getOrderByCode: jest.fn(), updatePaymentStatus: jest.fn() };
-  const service = new VietqrPaymentWebhookService(hotels as any, restaurant as any, laundry as any, vietqr);
-  return { service, restaurant, transactionRepo, logRepo };
+  const notifications = { notifyDiningPaymentEvent: jest.fn().mockResolvedValue([]) };
+  const service = new VietqrPaymentWebhookService(hotels as any, restaurant as any, laundry as any, vietqr, notifications as any);
+  return { service, restaurant, transactionRepo, logRepo, notifications };
 }
 
 describe('VietqrPaymentWebhookService', () => {
@@ -77,18 +78,46 @@ describe('VietqrPaymentWebhookService', () => {
     expect(restaurant.recordDiningPayment).not.toHaveBeenCalled();
   });
 
-  it('lệch tiền: amount_mismatch, không ghi payment', async () => {
-    const { service, restaurant } = setup();
+  it('chuyển thiếu: vẫn ghi đúng số tiền nhận, giao dịch partial cần tra soát và có thông báo', async () => {
+    const { service, restaurant, transactionRepo, notifications } = setup();
     const result = await service.confirmPayment('restaurant', 'demo-hotel', sepayPayload({ transferAmount: 100000 }), { 'x-vietqr-secret': 'secret' });
-    expect(result.results).toEqual([{ status: 'amount_mismatch' }]);
-    expect(restaurant.recordDiningPayment).not.toHaveBeenCalled();
+    expect(result.results).toEqual([{ status: 'partial' }]);
+    expect(restaurant.recordDiningPayment).toHaveBeenCalledWith('demo-hotel', 'ds-1', expect.objectContaining({ amount: 100000, writeOffShortfallUpTo: 0 }));
+    const saved = transactionRepo.save.mock.calls[transactionRepo.save.mock.calls.length - 1][0];
+    expect(saved).toEqual(expect.objectContaining({ status: 'partial', needsReview: true, reviewReason: 'PARTIAL', receivedAmount: '100000.00', expectedAmount: '150000.00' }));
+    expect(saved.metadata.raw).toEqual(expect.objectContaining({ id: 92704 }));
+    expect(notifications.notifyDiningPaymentEvent).toHaveBeenCalledWith(expect.objectContaining({ eventType: 'dining_payment.needs_review', status: 'partial' }));
   });
 
-  it('không tìm thấy mã bill: unmatched', async () => {
-    const { service, restaurant } = setup();
+  it('chuyển thừa: overpaid, cần tra soát', async () => {
+    const { service, transactionRepo } = setup();
+    const result = await service.confirmPayment('restaurant', 'demo-hotel', sepayPayload({ transferAmount: 200000 }), { 'x-vietqr-secret': 'secret' });
+    expect(result.results).toEqual([{ status: 'overpaid' }]);
+    expect(transactionRepo.save.mock.calls[transactionRepo.save.mock.calls.length - 1][0]).toEqual(expect.objectContaining({ status: 'overpaid', needsReview: true }));
+  });
+
+  it('thiếu trong ngưỡng tolerance: within_tolerance, ghi điều chỉnh phần thiếu', async () => {
+    const { service, restaurant } = setup(restaurantSettings({ webhookSecret: 'secret', toleranceAmount: 1000 }));
+    const result = await service.confirmPayment('restaurant', 'demo-hotel', sepayPayload({ transferAmount: 149500 }), { 'x-vietqr-secret': 'secret' });
+    expect(result.results).toEqual([{ status: 'within_tolerance' }]);
+    expect(restaurant.recordDiningPayment).toHaveBeenCalledWith('demo-hotel', 'ds-1', expect.objectContaining({ amount: 149500, writeOffShortfallUpTo: 1000 }));
+  });
+
+  it('đủ tiền: thông báo đã nhận tiền, không cần tra soát', async () => {
+    const { service, notifications, transactionRepo } = setup();
+    await service.confirmPayment('restaurant', 'demo-hotel', sepayPayload(), { 'x-vietqr-secret': 'secret' });
+    expect(transactionRepo.save.mock.calls[transactionRepo.save.mock.calls.length - 1][0]).toEqual(expect.objectContaining({ status: 'matched', needsReview: false }));
+    expect(notifications.notifyDiningPaymentEvent).toHaveBeenCalledWith(expect.objectContaining({ eventType: 'dining_payment.received' }));
+  });
+
+  it('không tìm thấy mã bill: lưu giao dịch unmatched để tra soát', async () => {
+    const { service, restaurant, transactionRepo } = setup();
     const result = await service.confirmPayment('restaurant', 'demo-hotel', sepayPayload({ content: 'chuyen tien' }), { 'x-vietqr-secret': 'secret' });
     expect(result.results).toEqual([{ status: 'unmatched' }]);
     expect(restaurant.findDiningSessionByCode).not.toHaveBeenCalled();
+    expect(transactionRepo.save).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'unmatched', targetType: 'unassigned', needsReview: true, providerTransactionId: 'sepay:92704', receivedAmount: '150000.00',
+    }));
   });
 });
 

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import { AlertTriangle, CheckCircle2, ChefHat, ChevronLeft, ChevronRight, Clock, Minus, Plus, RefreshCw, Search, ShoppingCart, Sparkles, Table2, Tag, Trash2, Utensils } from 'lucide-react';
 import { Badge, Button, Card, Input, Textarea, cn } from '@hospitality/ui';
 import {
@@ -118,6 +119,12 @@ const UI_TEXT = {
     minBill: 'Đơn từ',
     maxDiscount: 'Giảm tối đa',
     promotionLower: 'khuyến mãi',
+    serviceCharge: 'Phí phục vụ',
+    vat: 'VAT',
+    vatIncluded: 'đã gồm trong giá',
+    rounding: 'Làm tròn',
+    paidAmount: 'Đã trả',
+    overpaid: 'Trả dư, nhân viên sẽ hoàn lại',
     all: 'Tất cả',
     noActiveMenu: 'Chưa có menu đang áp dụng cho khách sạn này.',
     soldOut: 'Hết món',
@@ -205,6 +212,12 @@ const UI_TEXT = {
     minBill: 'Min. bill',
     maxDiscount: 'Max discount',
     promotionLower: 'promotion',
+    serviceCharge: 'Service charge',
+    vat: 'VAT',
+    vatIncluded: 'included in prices',
+    rounding: 'Rounding',
+    paidAmount: 'Paid',
+    overpaid: 'Overpaid, staff will refund you',
     all: 'All',
     noActiveMenu: 'No active menu is available for this hotel.',
     soldOut: 'Sold out',
@@ -682,6 +695,23 @@ export default function App() {
   const [trackedOrder, setTrackedOrder] = useState<FoodOrder | null>(null);
   const [trackedBill, setTrackedBill] = useState<DiningSession | null>(null);
   const [vietqrPayment, setVietqrPayment] = useState<VietqrPaymentRequest | null>(null);
+  // Bill + số còn phải trả của lần lấy QR gần nhất: chỉ gọi lại endpoint QR khi số tiền đổi (A12).
+  const vietqrRequestKeyRef = useRef('');
+  // QR vẽ ngay trên máy từ `qrPayload` (chuẩn EMVCo), không gửi số tài khoản/số tiền sang dịch vụ ngoài (A10).
+  const [vietqrDataUrl, setVietqrDataUrl] = useState('');
+  useEffect(() => {
+    const payload = vietqrPayment?.qrPayload;
+    if (!payload) {
+      setVietqrDataUrl('');
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(payload, { errorCorrectionLevel: 'M', margin: 1, width: 320 })
+      .then(url => { if (!cancelled) setVietqrDataUrl(url); })
+      .catch(() => { if (!cancelled) setVietqrDataUrl(''); });
+    return () => { cancelled = true; };
+  }, [vietqrPayment?.qrPayload]);
+
   const [trackingLoading, setTrackingLoading] = useState(false);
   const [cancellingOrder, setCancellingOrder] = useState(false);
   const [toast, setToast] = useState<Toast | null>(null);
@@ -841,9 +871,13 @@ export default function App() {
     try {
       const res = await restaurantApi.diningSession(diningSessionId);
       setTrackedBill(res.data);
-      if (res.data.paymentStatus === 'paid') {
+      const remaining = Math.max(0, Number(res.data.total ?? 0) - Number(res.data.paidTotal ?? 0));
+      const requestKey = `${res.data.id}:${remaining}`;
+      if (res.data.paymentStatus === 'paid' || remaining <= 0) {
+        vietqrRequestKeyRef.current = requestKey;
         setVietqrPayment(null);
-      } else {
+      } else if (vietqrRequestKeyRef.current !== requestKey) {
+        vietqrRequestKeyRef.current = requestKey;
         refreshVietqrPayment(res.data.id);
       }
       return res.data;
@@ -867,6 +901,8 @@ export default function App() {
       const res = await restaurantApi.diningSessionVietqr(diningSessionId);
       setVietqrPayment(res.data.enabled ? res.data : null);
     } catch {
+      // Lỗi thì cho phép thử lại ở lần poll sau.
+      vietqrRequestKeyRef.current = '';
       setVietqrPayment(null);
     }
   }
@@ -1439,6 +1475,27 @@ export default function App() {
                           )}
                         </p>
                       )}
+                      {trackedBill && (Number(trackedBill.serviceChargeTotal ?? 0) > 0 || Number(trackedBill.vatTotal ?? 0) > 0 || Number(trackedBill.roundingTotal ?? 0) !== 0) && (
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          {[
+                            Number(trackedBill.serviceChargeTotal ?? 0) > 0
+                              ? `${text.serviceCharge} ${trackedBill.billingSnapshot?.serviceChargePercent ?? ''}%: ${formatMoney(trackedBill.serviceChargeTotal ?? 0, trackedBill.currency)}`
+                              : '',
+                            Number(trackedBill.vatTotal ?? 0) > 0
+                              ? `${text.vat} ${trackedBill.billingSnapshot?.vatPercent ?? ''}%: ${formatMoney(trackedBill.vatTotal ?? 0, trackedBill.currency)}${trackedBill.billingSnapshot?.pricesIncludeVat ? ` (${text.vatIncluded})` : ''}`
+                              : '',
+                            Number(trackedBill.roundingTotal ?? 0) !== 0 ? `${text.rounding}: ${formatMoney(trackedBill.roundingTotal ?? 0, trackedBill.currency)}` : '',
+                          ].filter(Boolean).join(' · ')}
+                        </p>
+                      )}
+                      {trackedBill && Number(trackedBill.paidTotal ?? 0) > 0 && (
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          {text.paidAmount}: {formatMoney(trackedBill.paidTotal ?? 0, trackedBill.currency)}
+                          {(trackedBill.balance?.overpaid ?? 0) > 0 && (
+                            <span className="font-semibold text-rose-600"> · {text.overpaid}: {formatMoney(trackedBill.balance!.overpaid, trackedBill.currency)}</span>
+                          )}
+                        </p>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -1458,10 +1515,10 @@ export default function App() {
                       <p className="mt-1 font-bold text-slate-900">{paymentStatusLabel(trackedBill?.paymentStatus ?? activeTrackedOrder.paymentStatus ?? 'unpaid', lang)}</p>
                     </div>
                   </div>
-                  {trackedBill && trackedBill.paymentStatus !== 'paid' && vietqrPayment?.enabled && vietqrPayment.qrImageUrl && (
+                  {trackedBill && trackedBill.paymentStatus !== 'paid' && vietqrPayment?.enabled && (vietqrDataUrl || vietqrPayment.qrImageUrl) && (
                     <div className="mt-3 rounded-2xl border border-emerald-100 bg-white p-3">
                       <div className="flex gap-3">
-                        <img src={vietqrPayment.qrImageUrl} alt="VietQR" className="h-28 w-28 rounded-xl border border-slate-100 object-contain" />
+                        <img src={vietqrDataUrl || vietqrPayment.qrImageUrl} alt="VietQR" className="h-28 w-28 rounded-xl border border-slate-100 object-contain" />
                         <div className="min-w-0 flex-1 text-xs">
                           <p className="font-bold text-emerald-700">{text.vietqrTitle}</p>
                           <p className="mt-1 text-slate-500">{text.vietqrHint}</p>

@@ -118,8 +118,8 @@ export class RestaurantController {
       this.hotels.findBySlug(req.user.hotelId),
       this.restaurant.getGuestDiningSession(req.user.hotelId, id, this.guestActor(req, guestToken)),
     ]);
-    const remaining = Math.max(0, Number(session.total ?? 0) - Number(session.paidTotal ?? 0));
-    if (remaining <= 0) return { enabled: false, paid: true };
+    const remaining = session.balance.remaining;
+    if (remaining <= 0) return { enabled: false, paid: true, overpaid: session.balance.overpaid };
     const paymentRequest = this.vietqr.createPaymentRequest(hotel.settings?.restaurant?.vietqr, {
       amount: remaining,
       currency: session.currency,
@@ -181,7 +181,10 @@ export class RestaurantController {
     if (tableCode && !table) throw new BadRequestException('TABLE_NOT_FOUND');
 
     const joinDiningSessionId = this.restaurant.resolveGuestToken(guestToken) ?? undefined;
-    const timezone = await this.hotelTimezone(req.user.hotelId);
+    const hotel = await this.hotels.findBySlug(req.user.hotelId).catch(() => null);
+    const timezone = hotel?.settings?.timezone || DEFAULT_HOTEL_TIMEZONE;
+    // Phí phục vụ/VAT (Q29) chụp vào bill khi bill được tạo.
+    const billing = hotel?.settings?.restaurant?.billing ?? null;
     const order = await this.restaurant.createOrder(req.user.hotelId, {
       tableId: table?.id,
       tableCode,
@@ -202,7 +205,7 @@ export class RestaurantController {
         sourceApiKeyType: req.user?.keyType,
         apiKeyContext: context,
       },
-    }, { timezone, joinDiningSessionId, roomVerified });
+    }, { timezone, joinDiningSessionId, roomVerified, billing });
     this.notifications.notifyFoodOrderEvent({
       eventType: 'food_order.submitted',
       order,

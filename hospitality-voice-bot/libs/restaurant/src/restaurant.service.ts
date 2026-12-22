@@ -7,8 +7,9 @@ import { FoodMenu, FoodMenuEntry } from './entities/food-menu.entity';
 import { FoodOrder, FoodOrderItem, FoodOrderPaymentMethod, FoodOrderPaymentStatus, FoodOrderStatus, FoodOrderStatusLog } from './entities/food-order.entity';
 import { FoodPromotionRule } from './entities/food-promotion.entity';
 import { RestaurantTable } from './entities/restaurant-table.entity';
-import { DiningPayment, DiningPaymentMethod, DiningSession, DiningSessionEvent, DiningSessionStatus } from './entities/dining-session.entity';
+import { DiningBillingSnapshot, DiningPayment, DiningPaymentKind, DiningPaymentMethod, DiningSession, DiningSessionEvent, DiningSessionStatus } from './entities/dining-session.entity';
 import { createDiningGuestToken, generateRestaurantCode, maskPhone, verifyDiningGuestToken, zonedClock } from './restaurant-utils';
+import { computeBill, normalizeBillingSettings, RestaurantBillingSettings, roundMoney, zonedRange } from './restaurant-billing';
 
 export const MAX_ORDER_LINES = 50;
 export const MAX_LINE_QUANTITY = 50;
@@ -28,7 +29,56 @@ export type CreateOrderOptions = {
   joinDiningSessionId?: string;
   /** Số phòng lấy từ context của key (true) hay do khách tự nhập (false). */
   roomVerified?: boolean;
+  /** `hotel.settings.restaurant.billing`; chụp vào bill khi bill được tạo (Q29). */
+  billing?: RestaurantBillingSettings | null;
 };
+
+/**
+ * Thứ tự trạng thái order. Chỉ được đi tới (có thể bỏ bước), không quay lui.
+ * `cancelled` được từ mọi trạng thái chưa kết thúc. `completed`/`cancelled` là trạng thái cuối.
+ */
+const ORDER_STATUS_SEQUENCE: FoodOrderStatus[] = ['draft', 'submitted', 'accepted', 'preparing', 'ready', 'served', 'completed'];
+const TERMINAL_ORDER_STATUSES: FoodOrderStatus[] = ['completed', 'cancelled'];
+const GUEST_CANCELLABLE_STATUSES: FoodOrderStatus[] = ['draft', 'submitted'];
+
+export function canTransitionOrderStatus(from: FoodOrderStatus, to: FoodOrderStatus) {
+  if (TERMINAL_ORDER_STATUSES.includes(from)) return false;
+  if (to === 'cancelled') return true;
+  const fromIndex = ORDER_STATUS_SEQUENCE.indexOf(from);
+  const toIndex = ORDER_STATUS_SEQUENCE.indexOf(to);
+  return fromIndex >= 0 && toIndex > fromIndex;
+}
+
+export type RecordDiningPaymentInput = {
+  amount?: string | number;
+  method?: DiningPaymentMethod;
+  reference?: string;
+  note?: string;
+  actor?: string;
+  allowClosedSession?: boolean;
+  /**
+   * Nếu tiền nhận thiếu so với số còn phải trả nhưng phần thiếu ≤ giá trị này (tolerance),
+   * ghi thêm một dòng `adjustment` cho phần thiếu để bill thành đã trả.
+   */
+  writeOffShortfallUpTo?: number;
+  metadata?: Record<string, any>;
+};
+
+export type RecordDiningPaymentResult = {
+  status: 'recorded' | 'duplicate';
+  paymentId?: string;
+  /** Số còn phải trả của bill ngay trước khi ghi khoản này (đọc trong cùng transaction có khoá). */
+  remainingBefore?: number;
+  /** Phần thiếu đã ghi điều chỉnh (nếu có). */
+  writtenOff?: number;
+};
+
+/** Promotion hết lượt/ngân sách giữa lúc tính và lúc ghi: tính lại order không có promotion này. */
+class PromotionExhaustedError extends Error {
+  constructor(readonly promotionId: string) {
+    super('PROMOTION_EXHAUSTED');
+  }
+}
 
 type OrderItemInput = { itemId: string; quantity?: number; note?: string; options?: Record<string, any>; menuId?: string };
 type ComboItemInput = { itemId: string; quantity?: number; groupKey?: string; required?: boolean };
@@ -117,10 +167,12 @@ export class RestaurantService {
   }
 
   saveItem(hotelId: string, data: Partial<FoodItem>) {
+    this.assertItemOptionsValid(data.options);
     return this.itemRepo.save(this.itemRepo.create({ ...data, hotelId }));
   }
 
   async updateItem(hotelId: string, id: string, data: Partial<FoodItem>) {
+    this.assertItemOptionsValid(data.options);
     const item = await this.itemRepo.findOne({ where: { id, hotelId } });
     if (!item) throw new NotFoundException('ITEM_NOT_FOUND');
     return this.itemRepo.save({ ...item, ...data, hotelId });
@@ -329,7 +381,14 @@ export class RestaurantService {
     return { success: true };
   }
 
-  private async resolvePromotions(hotelId: string, subtotal: number, data: Partial<FoodOrder>, lines: OrderLineBuild[], timezone?: string) {
+  private async resolvePromotions(
+    hotelId: string,
+    subtotal: number,
+    data: Partial<FoodOrder>,
+    lines: OrderLineBuild[],
+    timezone?: string,
+    excludedIds: Set<string> = new Set(),
+  ) {
     if (Number(data.discountTotal ?? 0) > 0) {
       return { discountTotal: 0, applications: [] as PromotionApplication[], maxTotalDiscount: 0 };
     }
@@ -344,6 +403,7 @@ export class RestaurantService {
     ].filter(Boolean));
     const itemIds = new Set(lines.map(line => line.item.id));
     const candidates = rules
+      .filter(rule => !excludedIds.has(rule.id))
       .filter(rule => this.isPromotionActive(rule, now, timezone))
       .filter(rule => subtotal >= Number(rule.minSubtotal ?? 0))
       .filter(rule => this.isPromotionUsageAvailable(rule))
@@ -498,24 +558,69 @@ export class RestaurantService {
     return Math.max(0, Math.min(discount, ...caps));
   }
 
-  private async incrementPromotionUsage(hotelId: string, applications: PromotionApplication[]) {
-    await Promise.all(applications.map(application => this.promotionRepo.increment({ id: application.id, hotelId }, 'usageCount', 1)
-      .then(() => this.promotionRepo.increment({ id: application.id, hotelId }, 'budgetUsed', Number(application.discountTotal ?? 0)))));
+  /**
+   * Cộng lượt dùng và ngân sách bằng một câu UPDATE có điều kiện, nên hai order đồng thời
+   * không vượt `usageLimit`/`budgetLimit`. Không còn chỗ thì ném PromotionExhaustedError.
+   */
+  private async claimPromotionUsage(manager: EntityManager, hotelId: string, application: PromotionApplication) {
+    const amount = Number(application.discountTotal ?? 0);
+    const numericLimit = (key: string) => `(CASE WHEN ("limits"->>'${key}') ~ '^[0-9]+(\\.[0-9]+)?$' THEN ("limits"->>'${key}')::numeric ELSE 0 END)`;
+    const result = await manager
+      .createQueryBuilder()
+      .update(FoodPromotionRule)
+      .set({
+        usageCount: () => '"usageCount" + 1',
+        budgetUsed: () => '"budgetUsed" + :amount',
+      })
+      .where('id = :id AND "hotelId" = :hotelId', { id: application.id, hotelId })
+      .andWhere(`(${numericLimit('usageLimit')} <= 0 OR "usageCount" < ${numericLimit('usageLimit')})`)
+      .andWhere(`(${numericLimit('budgetLimit')} <= 0 OR "budgetUsed" + :amount <= ${numericLimit('budgetLimit')} + 0.005)`)
+      .setParameters({ amount })
+      .execute();
+    if (!result.affected) throw new PromotionExhaustedError(application.id);
+  }
+
+  /** Hoàn lượt dùng và ngân sách khi order bị huỷ. Chỉ gọi một lần cho mỗi order (sau cập nhật trạng thái có điều kiện). */
+  private async releasePromotionUsage(manager: EntityManager, hotelId: string, order: FoodOrder) {
+    const applications: PromotionApplication[] = Array.isArray(order.metadata?.promotionApplications) ? order.metadata.promotionApplications : [];
+    if (!applications.length || order.metadata?.promotionReleasedAt) return;
+    for (const application of applications) {
+      await manager
+        .createQueryBuilder()
+        .update(FoodPromotionRule)
+        .set({
+          usageCount: () => 'GREATEST(0, "usageCount" - 1)',
+          budgetUsed: () => 'GREATEST(0, "budgetUsed" - :amount)',
+        })
+        .where('id = :id AND "hotelId" = :hotelId', { id: application.id, hotelId })
+        .setParameters({ amount: Number(application.discountTotal ?? 0) })
+        .execute();
+    }
+    await manager.getRepository(FoodOrder).update(
+      { id: order.id, hotelId },
+      { metadata: { ...(order.metadata ?? {}), promotionReleasedAt: new Date().toISOString() } as any },
+    );
   }
 
   findTableByCode(hotelId: string, tableCode: string) {
     return this.tableRepo.findOne({ where: { hotelId, tableCode, status: 'active' } });
   }
 
-  private async findOrCreateDiningSession(hotelId: string, data: Partial<FoodOrder>, options: CreateOrderOptions = {}) {
+  private async findOrCreateDiningSession(hotelId: string, data: Partial<FoodOrder>, options: CreateOrderOptions, manager: EntityManager) {
+    const sessionRepo = manager.getRepository(DiningSession);
+    const lockOpen = async (id: string) => {
+      // Khoá dòng bill tới hết transaction; bill vừa bị đóng thì không gộp vào.
+      const locked = await sessionRepo.findOne({ where: { id, hotelId }, lock: { mode: 'pessimistic_write' } });
+      return locked && ['open', 'payment_pending'].includes(locked.status) ? locked : null;
+    };
     const metadata = data.metadata ?? {};
     // Chỉ gộp vào bill do server xác thực (guest token), không nhận diningSessionId từ client.
     if (options.joinDiningSessionId) {
-      const existing = await this.diningSessionRepo.findOne({ where: { id: options.joinDiningSessionId, hotelId } });
-      if (existing && ['open', 'payment_pending'].includes(existing.status)) return existing;
+      const existing = await lockOpen(options.joinDiningSessionId);
+      if (existing) return existing;
     }
 
-    const qb = this.diningSessionRepo
+    const qb = sessionRepo
       .createQueryBuilder('session')
       .where('session.hotelId = :hotelId', { hotelId })
       .andWhere('session.status IN (:...statuses)', { statuses: ['open', 'payment_pending'] });
@@ -527,23 +632,25 @@ export class RestaurantService {
       qb.andWhere('session.roomNumber = :roomNumber', { roomNumber: data.roomNumber });
     } else if (data.roomNumber) {
       // Số phòng do khách tự nhập: không gộp vào bill đang mở của phòng đó.
-      return this.createDiningSession(hotelId, data);
+      return this.createDiningSession(hotelId, data, options, manager);
     } else if (metadata.sessionId) {
       qb.andWhere('session.sourceSessionId = :sessionId', { sessionId: metadata.sessionId });
     } else if (metadata.sourceApiKeyId) {
       qb.andWhere('session.sourceApiKeyId = :sourceApiKeyId', { sourceApiKeyId: metadata.sourceApiKeyId });
     } else {
-      return this.createDiningSession(hotelId, data);
+      return this.createDiningSession(hotelId, data, options, manager);
     }
 
-    const existing = await qb.orderBy('session.updatedAt', 'DESC').getOne();
+    const found = await qb.orderBy('session.updatedAt', 'DESC').getOne();
+    const existing = found ? await lockOpen(found.id) : null;
     if (existing) return existing;
-    return this.createDiningSession(hotelId, data);
+    return this.createDiningSession(hotelId, data, options, manager);
   }
 
-  private async createDiningSession(hotelId: string, data: Partial<FoodOrder>) {
+  private async createDiningSession(hotelId: string, data: Partial<FoodOrder>, options: CreateOrderOptions, manager: EntityManager) {
+    const sessionRepo = manager.getRepository(DiningSession);
     const metadata = data.metadata ?? {};
-    const session = await this.diningSessionRepo.save(this.diningSessionRepo.create({
+    const session = await sessionRepo.save(sessionRepo.create({
       hotelId,
       sessionCode: generateRestaurantCode('DS'),
       status: 'open',
@@ -560,6 +667,7 @@ export class RestaurantService {
       total: '0',
       paidTotal: '0',
       currency: data.currency ?? 'VND',
+      billingSnapshot: normalizeBillingSettings(options.billing),
       metadata: {
         sourceApiKeyLabel: metadata.sourceApiKeyLabel,
         sourceApiKeyType: metadata.sourceApiKeyType,
@@ -567,7 +675,7 @@ export class RestaurantService {
         roomVerified: metadata.roomVerified,
       },
     }));
-    await this.addDiningEvent(hotelId, session.id, 'session.created', { sessionCode: session.sessionCode }, 'system');
+    await this.addDiningEvent(hotelId, session.id, 'session.created', { sessionCode: session.sessionCode }, 'system', manager);
     return session;
   }
 
@@ -590,32 +698,77 @@ export class RestaurantService {
     const menuEntriesByKey = await this.loadMenuEntriesForOrder(hotelId, itemsInput);
     const purchasableItemsById = new Map(
       Array.from(itemsById.values())
-        .filter(item => item.enabled && item.available && itemIds.includes(item.id))
+        .filter(item => item.enabled && item.available && itemIds.includes(item.id) && this.comboChildrenAvailable(item, itemsById))
         .map(item => [item.id, item]),
     );
     const unavailableItemIds = Array.from(new Set(itemIds.filter(id => !purchasableItemsById.has(id))));
     if (unavailableItemIds.length) {
-      // Từ chối cả order và báo rõ món nào không bán được, thay vì lặng lẽ bỏ món hoặc tạo order 0đ.
+      // Từ chối cả order và báo rõ món nào không bán được (kể cả combo có món con hết hàng).
       throw new BadRequestException({ message: 'ITEMS_UNAVAILABLE', itemIds: unavailableItemIds });
     }
     await this.assertItemsOrderableFromMenus(hotelId, itemsInput, menuEntriesByKey, options.timezone);
-    const orderCode = generateRestaurantCode('FO');
     const orderLines = itemsInput
       .map(input => this.buildOrderLine(input, purchasableItemsById, categoriesById, menuEntriesByKey))
       .filter(Boolean) as OrderLineBuild[];
     if (!orderLines.length) throw new BadRequestException('ORDER_EMPTY');
-    const diningSession = await this.findOrCreateDiningSession(hotelId, data, options);
     const subtotal = orderLines.reduce((sum, line) => sum + line.lineTotal, 0);
-    const promotionResult = await this.resolvePromotions(hotelId, subtotal, data, orderLines, options.timezone);
+
+    // Promotion bị người khác dùng hết giữa chừng thì tính lại không có nó (mỗi vòng loại ít nhất một promotion).
+    const excludedPromotionIds = new Set<string>();
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const promotionResult = await this.resolvePromotions(hotelId, subtotal, data, orderLines, options.timezone, excludedPromotionIds);
+      try {
+        const orderId = await this.dataSource.transaction(manager => this.persistOrder(manager, hotelId, data, options, {
+          orderLines,
+          itemsById,
+          categoriesById,
+          menuIds,
+          menuSnapshots,
+          subtotal,
+          promotionResult,
+        }));
+        return this.getOrder(hotelId, orderId);
+      } catch (error) {
+        if (error instanceof PromotionExhaustedError) {
+          excludedPromotionIds.add(error.promotionId);
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new BadRequestException('PROMOTION_UNAVAILABLE');
+  }
+
+  /** Ghi order, món, log, sự kiện, lượt dùng promotion và tổng bill trong một transaction DB. */
+  private async persistOrder(
+    manager: EntityManager,
+    hotelId: string,
+    data: Partial<FoodOrder> & { items?: OrderItemInput[] },
+    options: CreateOrderOptions,
+    build: {
+      orderLines: OrderLineBuild[];
+      itemsById: Map<string, FoodItem>;
+      categoriesById: Map<string, FoodCategory>;
+      menuIds: string[];
+      menuSnapshots: Array<Record<string, any>>;
+      subtotal: number;
+      promotionResult: { discountTotal: number; applications: PromotionApplication[]; maxTotalDiscount: number };
+    },
+  ) {
+    const { orderLines, itemsById, categoriesById, menuIds, menuSnapshots, subtotal, promotionResult } = build;
+    const orderRepo = manager.getRepository(FoodOrder);
+    const orderItemRepo = manager.getRepository(FoodOrderItem);
+    const statusLogRepo = manager.getRepository(FoodOrderStatusLog);
+    const diningSession = await this.findOrCreateDiningSession(hotelId, data, options, manager);
     const discountTotal = Math.max(0, Math.min(subtotal, Number(data.discountTotal ?? promotionResult.discountTotal ?? 0)));
     const total = subtotal - discountTotal;
     const rawStatus = (data as any).status;
 
-    const order = await this.orderRepo.save(this.orderRepo.create({
+    const order = await orderRepo.save(orderRepo.create({
       ...data,
       hotelId,
       diningSessionId: diningSession.id,
-      orderCode,
+      orderCode: generateRestaurantCode('FO'),
       status: rawStatus === 'paid' ? 'completed' : rawStatus ?? 'submitted',
       paymentStatus: (data as any).paymentStatus ?? (rawStatus === 'paid' ? 'paid' : 'unpaid'),
       subtotal: subtotal.toFixed(2),
@@ -650,37 +803,32 @@ export class RestaurantService {
       },
     }));
 
-    const orderItems = orderLines
-      .map(line => {
-        const item = line.item;
-        return this.orderItemRepo.create({
-          hotelId,
-          orderId: order.id,
-          itemId: item.id,
-          itemSnapshot: {
-            ...this.buildOrderItemSnapshot(item, itemsById, categoriesById),
-            menuId: line.input.menuId,
-            menuSnapshot: line.input.menuId ? menuSnapshots.find(menu => menu.id === line.input.menuId) ?? null : null,
-            menuEntrySnapshot: line.menuEntry ? {
-              id: line.menuEntry.id,
-              menuId: line.menuEntry.menuId,
-              priceOverride: line.menuEntry.priceOverride,
-              tags: line.menuEntry.tags,
-            } : null,
-            appliedOptions: line.appliedOptions,
-            station: line.station,
-          },
-          quantity: line.quantity,
-          unitPrice: line.unitPrice.toFixed(2),
-          lineTotal: line.lineTotal.toFixed(2),
-          note: line.input.note,
-          options: line.input.options ?? {},
-        });
-      })
-      .filter(Boolean) as FoodOrderItem[];
+    const orderItems = orderLines.map(line => orderItemRepo.create({
+      hotelId,
+      orderId: order.id,
+      itemId: line.item.id,
+      itemSnapshot: {
+        ...this.buildOrderItemSnapshot(line.item, itemsById, categoriesById),
+        menuId: line.input.menuId,
+        menuSnapshot: line.input.menuId ? menuSnapshots.find(menu => menu.id === line.input.menuId) ?? null : null,
+        menuEntrySnapshot: line.menuEntry ? {
+          id: line.menuEntry.id,
+          menuId: line.menuEntry.menuId,
+          priceOverride: line.menuEntry.priceOverride,
+          tags: line.menuEntry.tags,
+        } : null,
+        appliedOptions: line.appliedOptions,
+        station: line.station,
+      },
+      quantity: line.quantity,
+      unitPrice: line.unitPrice.toFixed(2),
+      lineTotal: line.lineTotal.toFixed(2),
+      note: line.input.note,
+      options: line.input.options ?? {},
+    }));
 
-    await this.orderItemRepo.save(orderItems);
-    await this.statusLogRepo.save(this.statusLogRepo.create({
+    await orderItemRepo.save(orderItems);
+    await statusLogRepo.save(statusLogRepo.create({
       hotelId,
       orderId: order.id,
       fromStatus: 'none',
@@ -693,13 +841,12 @@ export class RestaurantService {
       orderCode: order.orderCode,
       total: order.total,
       itemCount: orderLines.reduce((sum, line) => sum + line.quantity, 0),
-    }, data.metadata?.actor ?? data.metadata?.sourceApiKeyLabel ?? 'guest');
-    await this.recalculateDiningSessionTotals(hotelId, diningSession.id);
-    if (promotionResult.applications.length) {
-      await this.incrementPromotionUsage(hotelId, promotionResult.applications);
+    }, data.metadata?.actor ?? data.metadata?.sourceApiKeyLabel ?? 'guest', manager);
+    for (const application of promotionResult.applications) {
+      await this.claimPromotionUsage(manager, hotelId, application);
     }
-
-    return this.getOrder(hotelId, order.id);
+    await this.recalculateDiningSessionTotals(hotelId, diningSession.id, manager);
+    return order.id;
   }
 
   /** Kiểm hình dạng `items` ở tầng service (phòng khi có nơi gọi không qua DTO). */
@@ -912,21 +1059,65 @@ export class RestaurantService {
     };
   }
 
+  /**
+   * Kiểm option khách chọn (C4):
+   * - nhóm `required` phải có ít nhất một giá trị (tính cả mặc định) → `OPTION_REQUIRED`;
+   * - nhóm `single` chỉ một giá trị → `OPTION_SINGLE_ONLY`;
+   * - giá trị không có trong nhóm → `OPTION_INVALID`;
+   * - `priceDelta` âm hoặc không phải số coi như 0 (admin đã chặn khi lưu).
+   */
   private resolveAppliedOptions(item: FoodItem, selectedOptions: Record<string, any>) {
     const groups = this.modifierGroupsForItem(item);
     return groups.flatMap(group => {
-      const rawValue = selectedOptions[group.key];
-      const values = Array.isArray(rawValue) ? rawValue : rawValue !== undefined && rawValue !== null ? [rawValue] : [];
-      const defaults = values.length ? [] : (group.options ?? []).filter(option => option.default);
-      return [...values.map(String), ...defaults.map(option => option.value)]
-        .map(value => (group.options ?? []).find(option => option.value === value))
-        .filter(Boolean)
-        .map(option => ({
-          ...option!,
+      const rawValue = selectedOptions?.[group.key];
+      const values = (Array.isArray(rawValue) ? rawValue : rawValue !== undefined && rawValue !== null && rawValue !== '' ? [rawValue] : [])
+        .map(String);
+      const uniqueValues = Array.from(new Set(values));
+      const defaults = uniqueValues.length ? [] : (group.options ?? []).filter(option => option.default).map(option => option.value);
+      const chosen = [...uniqueValues, ...defaults];
+      const fail = (message: string) => new BadRequestException({ message, itemId: item.id, group: group.key });
+      if (group.type === 'single' && chosen.length > 1) throw fail('OPTION_SINGLE_ONLY');
+      if (group.required && !chosen.length) throw fail('OPTION_REQUIRED');
+      return chosen.map(value => {
+        const option = (group.options ?? []).find(candidate => String(candidate.value) === value);
+        if (!option) throw fail('OPTION_INVALID');
+        const delta = Number(option.priceDelta ?? 0);
+        return {
+          ...option,
+          priceDelta: Number.isFinite(delta) && delta > 0 ? delta : 0,
           groupKey: group.key,
           groupLabel: group.label,
-        }));
+        };
+      });
     });
+  }
+
+  /** Combo chỉ bán được khi mọi món con bắt buộc còn bán. */
+  private comboChildrenAvailable(item: FoodItem, itemsById: Map<string, FoodItem>) {
+    if (item.type !== 'combo') return true;
+    return ((item.comboItems ?? []) as ComboItemInput[])
+      .filter(combo => combo.required !== false)
+      .every(combo => {
+        const child = itemsById.get(combo.itemId);
+        return Boolean(child && child.enabled && child.available);
+      });
+  }
+
+  /** Admin không được lưu option có `priceDelta` âm hoặc không phải số. */
+  private assertItemOptionsValid(options?: Record<string, any>) {
+    if (!options) return;
+    const groups = [
+      ...(Array.isArray(options.sizes) ? [{ options: options.sizes }] : []),
+      ...(Array.isArray(options.toppings) ? [{ options: options.toppings }] : []),
+      ...(Array.isArray(options.groups) ? options.groups : []),
+    ];
+    for (const group of groups) {
+      for (const option of Array.isArray(group?.options) ? group.options : []) {
+        if (option?.priceDelta === undefined || option?.priceDelta === null || option?.priceDelta === '') continue;
+        const delta = Number(option.priceDelta);
+        if (!Number.isFinite(delta) || delta < 0) throw new BadRequestException('INVALID_OPTION_PRICE');
+      }
+    }
   }
 
   private modifierGroupsForItem(item: FoodItem): ModifierGroup[] {
@@ -984,6 +1175,10 @@ export class RestaurantService {
     return { ...order, items, statusLogs };
   }
 
+  /**
+   * Tính lại tổng bill từ các order và các dòng thanh toán. Gọi trong transaction đã khoá dòng bill
+   * (createOrder, recordDiningPayment, đổi trạng thái order) để hai thao tác đồng thời không ghi đè nhau.
+   */
   private async recalculateDiningSessionTotals(hotelId: string, diningSessionId: string, manager?: EntityManager) {
     const orderRepo = manager ? manager.getRepository(FoodOrder) : this.orderRepo;
     const paymentRepo = manager ? manager.getRepository(DiningPayment) : this.diningPaymentRepo;
@@ -995,24 +1190,47 @@ export class RestaurantService {
     ]);
     if (!session) return null;
     const billableOrders = orders.filter(order => !['cancelled', 'draft'].includes(order.status));
-    const subtotal = billableOrders.reduce((sum, order) => sum + Number(order.subtotal ?? 0), 0);
-    const discountTotal = billableOrders.reduce((sum, order) => sum + Number(order.discountTotal ?? 0), 0);
-    const total = billableOrders.reduce((sum, order) => sum + Number(order.total ?? 0), 0);
-    const paidTotal = payments.reduce((sum, payment) => sum + Number(payment.amount ?? 0), 0);
-    session.subtotal = subtotal.toFixed(2);
-    session.discountTotal = discountTotal.toFixed(2);
+    const bill = computeBill({
+      subtotal: billableOrders.reduce((sum, order) => sum + Number(order.subtotal ?? 0), 0),
+      discountTotal: billableOrders.reduce((sum, order) => sum + Number(order.discountTotal ?? 0), 0),
+      snapshot: session.billingSnapshot,
+      currency: session.currency,
+    });
+    const total = bill.total;
+    const paidTotal = roundMoney(payments.reduce((sum, payment) => sum + Number(payment.amount ?? 0), 0), session.currency);
+    const hasRefund = payments.some(payment => payment.kind === 'refund');
+    session.subtotal = bill.subtotal.toFixed(2);
+    session.discountTotal = bill.discountTotal.toFixed(2);
+    session.serviceChargeTotal = bill.serviceChargeTotal.toFixed(2);
+    session.vatTotal = bill.vatTotal.toFixed(2);
+    session.roundingTotal = bill.roundingTotal.toFixed(2);
     session.total = total.toFixed(2);
     session.paidTotal = paidTotal.toFixed(2);
-    session.paymentStatus = paidTotal <= 0 ? 'unpaid' : paidTotal >= total && total > 0 ? 'paid' : 'partially_paid';
+    session.paymentStatus = paidTotal <= 0
+      ? (hasRefund ? 'refunded' : 'unpaid')
+      : paidTotal >= total && total > 0 ? 'paid' : 'partially_paid';
     if (session.status === 'open' && paidTotal > 0) session.status = session.paymentStatus === 'paid' ? 'paid' : 'payment_pending';
-    if (session.status === 'paid' && session.paymentStatus !== 'paid') session.status = 'payment_pending';
+    if (session.status === 'payment_pending' && session.paymentStatus === 'paid') session.status = 'paid';
+    if (session.status === 'paid' && session.paymentStatus !== 'paid') session.status = paidTotal > 0 ? 'payment_pending' : 'open';
     const latestPayment = payments
-      .slice()
+      .filter(payment => payment.kind !== 'refund')
       .sort((left, right) => new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime())
       .pop();
     const saved = await sessionRepo.save(session);
     await this.syncDiningSessionOrderPayments(hotelId, diningSessionId, saved.paymentStatus, latestPayment, manager);
     return saved;
+  }
+
+  /** Chạy `work` trong transaction đã khoá dòng bill (`SELECT ... FOR UPDATE`). */
+  private withLockedSession<T>(hotelId: string, diningSessionId: string, work: (manager: EntityManager, session: DiningSession) => Promise<T>) {
+    return this.dataSource.transaction(async manager => {
+      const session = await manager.getRepository(DiningSession).findOne({
+        where: { id: diningSessionId, hotelId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!session) throw new NotFoundException('DINING_SESSION_NOT_FOUND');
+      return work(manager, session);
+    });
   }
 
   private async syncDiningSessionOrderPayments(
@@ -1069,10 +1287,17 @@ export class RestaurantService {
     ]);
     return {
       ...session,
+      balance: this.sessionBalance(session),
       orders: orders.map(order => ({ ...order, items: itemsByOrderId.get(order.id) ?? [] })),
       payments,
       events,
     };
+  }
+
+  /** Còn phải trả và tiền thừa của bill (thừa thì cần hoàn hoặc tra soát). */
+  sessionBalance(session: Pick<DiningSession, 'total' | 'paidTotal' | 'currency'>) {
+    const diff = roundMoney(Number(session.total ?? 0) - Number(session.paidTotal ?? 0), session.currency);
+    return { remaining: Math.max(0, diff), overpaid: Math.max(0, -diff) };
   }
 
   /** Tìm bill theo mã (dùng cho đối soát). Trả `null` nếu không có. */
@@ -1094,20 +1319,15 @@ export class RestaurantService {
     return this.getDiningSession(hotelId, diningSessionId);
   }
 
-  async recordDiningPayment(
-    hotelId: string,
-    diningSessionId: string,
-    data: { amount?: string | number; method?: DiningPaymentMethod; reference?: string; note?: string; actor?: string; allowClosedSession?: boolean },
-  ): Promise<{ status: 'recorded' | 'duplicate'; paymentId?: string }> {
+  /**
+   * Ghi một khoản thu vào bill, đúng số tiền thực nhận (Q28: thiếu thì bill trả một phần, thừa thì bill hiện tiền thừa).
+   * Chạy trong transaction có khoá dòng bill. Thanh toán QR trùng `reference` (mã giao dịch ngân hàng) trả `duplicate`.
+   */
+  async recordDiningPayment(hotelId: string, diningSessionId: string, data: RecordDiningPaymentInput): Promise<RecordDiningPaymentResult> {
     const method = data.method ?? 'cash';
     const reference = data.reference?.trim() || undefined;
     try {
-      return await this.dataSource.transaction(async manager => {
-        const session = await manager.getRepository(DiningSession).findOne({
-          where: { id: diningSessionId, hotelId },
-          lock: { mode: 'pessimistic_write' },
-        });
-        if (!session) throw new NotFoundException('DINING_SESSION_NOT_FOUND');
+      return await this.withLockedSession(hotelId, diningSessionId, async (manager, session) => {
         // Tiền đã về tài khoản (webhook) thì vẫn ghi dù bill đã đóng; thao tác tay thì không.
         if (!data.allowClosedSession && ['completed', 'cancelled'].includes(session.status)) {
           throw new BadRequestException('DINING_SESSION_CLOSED');
@@ -1117,33 +1337,116 @@ export class RestaurantService {
           const existing = await paymentRepo.findOne({ where: { hotelId, method, reference } });
           if (existing) return { status: 'duplicate' as const, paymentId: existing.id };
         }
-        const remaining = Math.max(0, Number(session.total ?? 0) - Number(session.paidTotal ?? 0));
-        const amount = Number(data.amount ?? remaining);
+        const remainingBefore = this.sessionBalance(session).remaining;
+        const amount = roundMoney(Number(data.amount ?? remainingBefore), session.currency);
         if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
-        const payment = await paymentRepo.save(paymentRepo.create({
-          hotelId,
-          diningSessionId,
-          amount: amount.toFixed(2),
-          currency: session.currency,
+        const payment = await this.savePaymentRow(manager, session, {
+          kind: 'payment',
+          amount,
           method,
           reference,
-          note: data.note?.trim() || undefined,
+          note: data.note,
           actor: data.actor,
-        }));
-        await this.addDiningEvent(hotelId, diningSessionId, 'payment.created', {
-          paymentId: payment.id,
-          amount: payment.amount,
-          method: payment.method,
-          reference: payment.reference,
-        }, data.actor, manager);
+          metadata: data.metadata,
+        });
+        const shortfall = roundMoney(remainingBefore - amount, session.currency);
+        const writeOffLimit = Math.max(0, Number(data.writeOffShortfallUpTo ?? 0));
+        let writtenOff = 0;
+        if (shortfall > 0 && writeOffLimit > 0 && shortfall <= writeOffLimit) {
+          writtenOff = shortfall;
+          await this.savePaymentRow(manager, session, {
+            kind: 'adjustment',
+            amount: shortfall,
+            method: 'other',
+            note: 'Bỏ qua phần thiếu trong ngưỡng tolerance',
+            actor: data.actor,
+            metadata: { reason: 'tolerance_write_off', paymentId: payment.id },
+          });
+        }
         await this.recalculateDiningSessionTotals(hotelId, diningSessionId, manager);
-        return { status: 'recorded' as const, paymentId: payment.id };
+        return { status: 'recorded' as const, paymentId: payment.id, remainingBefore, writtenOff };
       });
     } catch (error: any) {
       // Hai request ghi cùng một giao dịch QR đồng thời: unique index chặn bản thứ hai.
       if (error?.code === '23505' && method === 'qr') return { status: 'duplicate' };
       throw error;
     }
+  }
+
+  /**
+   * Hoàn tiền hoặc huỷ một khoản thu nhập nhầm (C8). Ghi một dòng âm `kind = refund`, bắt buộc lý do;
+   * không sửa/xoá dòng cũ để giữ lịch sử.
+   * - `voidPaymentId`: huỷ đúng khoản đó (số tiền bằng khoản gốc, mỗi khoản chỉ huỷ một lần);
+   * - không có `voidPaymentId`: hoàn `amount` (không vượt quá số đã thu).
+   */
+  async refundDiningPayment(
+    hotelId: string,
+    diningSessionId: string,
+    data: { amount?: string | number; method?: DiningPaymentMethod; reason?: string; actor?: string; voidPaymentId?: string },
+  ) {
+    const reason = data.reason?.trim();
+    if (!reason) throw new BadRequestException('REFUND_REASON_REQUIRED');
+    await this.withLockedSession(hotelId, diningSessionId, async (manager, session) => {
+      const paymentRepo = manager.getRepository(DiningPayment);
+      let amount: number;
+      let method: DiningPaymentMethod = data.method ?? 'cash';
+      let original: DiningPayment | null = null;
+      if (data.voidPaymentId) {
+        original = await paymentRepo.findOne({ where: { id: data.voidPaymentId, hotelId, diningSessionId } });
+        if (!original || original.kind === 'refund') throw new NotFoundException('DINING_PAYMENT_NOT_FOUND');
+        if (original.metadata?.voidedByPaymentId) throw new BadRequestException('DINING_PAYMENT_ALREADY_VOIDED');
+        amount = Number(original.amount);
+        method = original.method;
+      } else {
+        amount = roundMoney(Number(data.amount ?? 0), session.currency);
+        if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
+      }
+      if (amount > Number(session.paidTotal ?? 0) + 0.005) throw new BadRequestException('REFUND_EXCEEDS_PAID');
+      const refund = await this.savePaymentRow(manager, session, {
+        kind: 'refund',
+        amount: -amount,
+        method,
+        reference: original ? `void:${original.id}` : undefined,
+        note: reason,
+        actor: data.actor,
+        metadata: { reason, voidOfPaymentId: original?.id },
+      });
+      if (original) {
+        await paymentRepo.update({ id: original.id, hotelId }, { metadata: { ...(original.metadata ?? {}), voidedByPaymentId: refund.id } as any });
+      }
+      await this.recalculateDiningSessionTotals(hotelId, diningSessionId, manager);
+    });
+    return this.getDiningSession(hotelId, diningSessionId);
+  }
+
+  private async savePaymentRow(
+    manager: EntityManager,
+    session: DiningSession,
+    row: { kind: DiningPaymentKind; amount: number; method: DiningPaymentMethod; reference?: string; note?: string; actor?: string; metadata?: Record<string, any> },
+  ) {
+    const paymentRepo = manager.getRepository(DiningPayment);
+    const payment = await paymentRepo.save(paymentRepo.create({
+      hotelId: session.hotelId,
+      diningSessionId: session.id,
+      kind: row.kind,
+      amount: row.amount.toFixed(2),
+      currency: session.currency,
+      method: row.method,
+      reference: row.reference,
+      note: row.note?.trim() || undefined,
+      actor: row.actor,
+      metadata: row.metadata ?? {},
+    }));
+    const event = row.kind === 'refund' ? (row.metadata?.voidOfPaymentId ? 'payment.voided' : 'payment.refunded') : row.kind === 'adjustment' ? 'payment.adjusted' : 'payment.created';
+    await this.addDiningEvent(session.hotelId, session.id, event, {
+      paymentId: payment.id,
+      kind: payment.kind,
+      amount: payment.amount,
+      method: payment.method,
+      reference: payment.reference,
+      reason: row.kind === 'payment' ? undefined : row.note,
+    }, row.actor, manager);
+    return payment;
   }
 
   async updateDiningSessionStatus(hotelId: string, id: string, status: DiningSessionStatus, actor?: string, note?: string) {
@@ -1201,14 +1504,13 @@ export class RestaurantService {
     };
   }
 
-  async listOrders(hotelId: string, query: { status?: FoodOrderStatus; from?: string; to?: string; station?: 'kitchen' | 'bar' | 'all' } = {}) {
+  async listOrders(hotelId: string, query: { status?: FoodOrderStatus; from?: string; to?: string; station?: 'kitchen' | 'bar' | 'all'; timezone?: string } = {}) {
     const where: any = { hotelId };
     if (query.status) where.status = query.status;
     if (query.from || query.to) {
-      where.createdAt = Between(
-        query.from ? new Date(query.from) : new Date('2000-01-01T00:00:00.000Z'),
-        query.to ? new Date(query.to) : new Date(),
-      );
+      // `YYYY-MM-DD` hiểu theo ngày của khách sạn (C9).
+      const range = zonedRange(query.from, query.to, query.timezone);
+      where.createdAt = Between(range.from ?? new Date('2000-01-01T00:00:00.000Z'), range.to ?? new Date());
     }
     const orders = await this.orderRepo.find({ where, order: { createdAt: 'DESC' } });
     const orderIds = orders.map(order => order.id);
@@ -1316,58 +1618,106 @@ export class RestaurantService {
     }));
   }
 
+  /**
+   * Đổi trạng thái order (C7): chỉ đi tới theo thứ tự, huỷ được khi chưa kết thúc.
+   * Cập nhật có điều kiện theo trạng thái cũ trong transaction có khoá bill, nên hai người bấm cùng lúc
+   * chỉ một người thành công (`ORDER_STATUS_CONFLICT`). Huỷ order thì hoàn lượt dùng promotion.
+   */
   async updateOrderStatus(hotelId: string, id: string, status: FoodOrderStatus, note?: string, actor?: string, metadataPatch?: Record<string, any>) {
     const order = await this.orderRepo.findOne({ where: { id, hotelId } });
     if (!order) throw new NotFoundException('ORDER_NOT_FOUND');
-    if (order.status === 'completed' || order.status === 'cancelled') return order;
+    if (order.status === status) return order;
+    if (!canTransitionOrderStatus(order.status, status)) {
+      throw new BadRequestException({ message: 'INVALID_ORDER_STATUS_TRANSITION', from: order.status, to: status });
+    }
     if (status === 'completed' && order.paymentStatus !== 'paid') {
       throw new BadRequestException('ORDER_PAYMENT_REQUIRED');
     }
-    const fromStatus = order.status;
-    order.status = status;
-    if (metadataPatch && Object.keys(metadataPatch).length) {
-      order.metadata = {
-        ...(order.metadata ?? {}),
-        ...metadataPatch,
-      };
-    }
-    const transitionNote = `Chuyển trạng thái: ${fromStatus} → ${status}${note?.trim() ? ` - ${note.trim()}` : ''}`;
-    order.note = [order.note?.trim(), transitionNote].filter(Boolean).join('\n');
-    const saved = await this.orderRepo.save(order);
-    await this.statusLogRepo.save(this.statusLogRepo.create({ hotelId, orderId: id, fromStatus, toStatus: status, note: note?.trim() || transitionNote, actor }));
-    if (order.diningSessionId) {
-      await this.addDiningEvent(hotelId, order.diningSessionId, 'order.status_changed', { orderId: id, orderCode: order.orderCode, fromStatus, toStatus: status, note }, actor);
-      await this.recalculateDiningSessionTotals(hotelId, order.diningSessionId);
-    }
-    return saved;
+    const transitionNote = `Chuyển trạng thái: ${order.status} → ${status}${note?.trim() ? ` - ${note.trim()}` : ''}`;
+    return this.transitionOrder(hotelId, order, status, {
+      note: note?.trim() || transitionNote,
+      appendNote: transitionNote,
+      actor,
+      metadataPatch,
+      eventName: 'order.status_changed',
+    });
   }
 
   async cancelGuestOrder(hotelId: string, id: string, reason?: string, actor?: string) {
     const order = await this.orderRepo.findOne({ where: { id, hotelId } });
     if (!order) throw new NotFoundException('ORDER_NOT_FOUND');
-    if (!['draft', 'submitted'].includes(order.status)) {
+    if (!GUEST_CANCELLABLE_STATUSES.includes(order.status)) {
       throw new BadRequestException('ORDER_CANNOT_BE_CANCELLED');
     }
-    const fromStatus = order.status;
-    order.status = 'cancelled';
     const transitionNote = `Khách huỷ order${reason?.trim() ? ` - ${reason.trim()}` : ''}`;
-    order.note = [order.note?.trim(), transitionNote].filter(Boolean).join('\n');
-    const saved = await this.orderRepo.save(order);
-    await this.statusLogRepo.save(this.statusLogRepo.create({
-      hotelId,
-      orderId: id,
-      fromStatus,
-      toStatus: 'cancelled',
+    await this.transitionOrder(hotelId, order, 'cancelled', {
       note: reason?.trim() || transitionNote,
+      appendNote: transitionNote,
       actor: actor ?? 'guest',
-    }));
-    if (order.diningSessionId) {
-      await this.addDiningEvent(hotelId, order.diningSessionId, 'order.cancelled', { orderId: id, orderCode: order.orderCode, reason }, actor ?? 'guest');
-      await this.recalculateDiningSessionTotals(hotelId, order.diningSessionId);
-    }
-    return this.getOrder(hotelId, saved.id);
+      eventName: 'order.cancelled',
+      reason,
+      conflictError: 'ORDER_CANNOT_BE_CANCELLED',
+    });
+    return this.getOrder(hotelId, id);
   }
 
+  private async transitionOrder(
+    hotelId: string,
+    order: FoodOrder,
+    status: FoodOrderStatus,
+    input: { note: string; appendNote: string; actor?: string; metadataPatch?: Record<string, any>; eventName: string; reason?: string; conflictError?: string },
+  ) {
+    const fromStatus = order.status;
+    const apply = async (manager: EntityManager) => {
+      const orderRepo = manager.getRepository(FoodOrder);
+      const metadata = input.metadataPatch && Object.keys(input.metadataPatch).length
+        ? { ...(order.metadata ?? {}), ...input.metadataPatch }
+        : order.metadata;
+      const noteText = [order.note?.trim(), input.appendNote].filter(Boolean).join('\n');
+      const result = await orderRepo.update({ id: order.id, hotelId, status: fromStatus }, { status, note: noteText, metadata });
+      if (!result.affected) throw new BadRequestException(input.conflictError ?? 'ORDER_STATUS_CONFLICT');
+      const updated = { ...order, status, note: noteText, metadata } as FoodOrder;
+      await manager.getRepository(FoodOrderStatusLog).save(manager.getRepository(FoodOrderStatusLog).create({
+        hotelId,
+        orderId: order.id,
+        fromStatus,
+        toStatus: status,
+        note: input.note,
+        actor: input.actor,
+      }));
+      if (status === 'cancelled') await this.releasePromotionUsage(manager, hotelId, updated);
+      if (order.diningSessionId) {
+        await this.addDiningEvent(hotelId, order.diningSessionId, input.eventName, {
+          orderId: order.id,
+          orderCode: order.orderCode,
+          fromStatus,
+          toStatus: status,
+          reason: input.reason,
+        }, input.actor, manager);
+        const session = await this.recalculateDiningSessionTotals(hotelId, order.diningSessionId, manager);
+        // Huỷ order của bill đã thu tiền: bill dư tiền, cần hoàn hoặc tra soát.
+        if (session && status === 'cancelled' && this.sessionBalance(session).overpaid > 0) {
+          await this.addDiningEvent(hotelId, order.diningSessionId, 'bill.overpaid', {
+            orderId: order.id,
+            overpaid: this.sessionBalance(session).overpaid.toFixed(2),
+          }, 'system', manager);
+        }
+      }
+      return updated;
+    };
+    if (order.diningSessionId) {
+      await this.withLockedSession(hotelId, order.diningSessionId, manager => apply(manager));
+    } else {
+      await this.dataSource.transaction(manager => apply(manager));
+    }
+    const saved = await this.orderRepo.findOne({ where: { id: order.id, hotelId } });
+    return saved ?? order;
+  }
+
+  /**
+   * Trạng thái thanh toán của order thuộc bill được tính từ các dòng thanh toán của bill (một nguồn sự thật, C8).
+   * Chỉ còn sửa tay được cho order cũ không gắn bill.
+   */
   async updateOrderPaymentStatus(
     hotelId: string,
     id: string,
@@ -1378,6 +1728,9 @@ export class RestaurantService {
   ) {
     const order = await this.orderRepo.findOne({ where: { id, hotelId } });
     if (!order) throw new NotFoundException('ORDER_NOT_FOUND');
+    if (order.diningSessionId) {
+      throw new BadRequestException({ message: 'ORDER_PAYMENT_MANAGED_BY_BILL', diningSessionId: order.diningSessionId });
+    }
     const fromStatus = order.paymentStatus ?? 'unpaid';
     order.paymentStatus = paymentStatus;
     if (payment?.method !== undefined) order.paymentMethod = payment.method || undefined;
@@ -1402,15 +1755,41 @@ export class RestaurantService {
     return saved;
   }
 
-  async getReport(hotelId: string, from?: string, to?: string) {
-    const orders = await this.listOrders(hotelId, { from, to });
+  /**
+   * Báo cáo (C9):
+   * - doanh thu thu được tính từ các dòng thanh toán của bill (thu − hoàn), theo thời điểm ghi tiền;
+   * - tách doanh thu món, phí phục vụ, VAT từ các bill tạo trong kỳ (Q29);
+   * - `from`/`to` dạng `YYYY-MM-DD` theo ngày của khách sạn.
+   */
+  async getReport(hotelId: string, from?: string, to?: string, timezone?: string) {
+    const orders = await this.listOrders(hotelId, { from, to, timezone });
+    const range = zonedRange(from, to, timezone);
+    const createdAt = Between(range.from ?? new Date('2000-01-01T00:00:00.000Z'), range.to ?? new Date());
+    const [payments, sessions] = await Promise.all([
+      this.diningPaymentRepo.find({ where: { hotelId, createdAt } }),
+      this.diningSessionRepo.find({ where: { hotelId, createdAt } }),
+    ]);
     const byStatus = orders.reduce<Record<string, number>>((acc, order) => {
       acc[order.status] = (acc[order.status] ?? 0) + 1;
       return acc;
     }, {});
-    const totalRevenue = orders
-      .filter(order => order.paymentStatus === 'paid')
-      .reduce((sum, order) => sum + Number(order.total ?? 0), 0);
+    const sum = (rows: DiningPayment[]) => rows.reduce((total, row) => total + Number(row.amount ?? 0), 0);
+    const collected = sum(payments.filter(row => row.kind === 'payment' || !row.kind));
+    const refunded = -sum(payments.filter(row => row.kind === 'refund'));
+    const adjustments = sum(payments.filter(row => row.kind === 'adjustment'));
+    const byMethod = payments
+      .filter(row => row.kind !== 'adjustment')
+      .reduce<Record<string, number>>((acc, row) => {
+        acc[row.method] = (acc[row.method] ?? 0) + Number(row.amount ?? 0);
+        return acc;
+      }, {});
+    const billedSessions = sessions.filter(session => session.status !== 'cancelled');
+    const sumSessions = (key: 'subtotal' | 'discountTotal' | 'serviceChargeTotal' | 'vatTotal' | 'roundingTotal' | 'total') =>
+      billedSessions.reduce((total, session) => total + Number(session[key] ?? 0), 0);
+    const vatAdded = billedSessions
+      .filter(session => !session.billingSnapshot?.pricesIncludeVat)
+      .reduce((total, session) => total + Number(session.vatTotal ?? 0), 0);
+
     const itemSalesMap = new Map<string, {
       itemId: string;
       name: string | Record<string, string>;
@@ -1445,7 +1824,26 @@ export class RestaurantService {
       });
     const itemSales = Array.from(itemSalesMap.values())
       .sort((left, right) => right.quantity - left.quantity || right.revenue - left.revenue);
-    return { totalOrders: orders.length, totalRevenue, byStatus, itemSales };
+    return {
+      totalOrders: orders.length,
+      // Tiền thực thu trong kỳ (thu − hoàn), không gồm điều chỉnh tolerance.
+      totalRevenue: collected - refunded,
+      byStatus,
+      itemSales,
+      payments: { collected, refunded, adjustments, net: collected - refunded, byMethod },
+      billing: {
+        billCount: billedSessions.length,
+        foodSubtotal: sumSessions('subtotal'),
+        discountTotal: sumSessions('discountTotal'),
+        foodNet: sumSessions('subtotal') - sumSessions('discountTotal'),
+        serviceChargeTotal: sumSessions('serviceChargeTotal'),
+        vatTotal: sumSessions('vatTotal'),
+        vatAddedTotal: vatAdded,
+        roundingTotal: sumSessions('roundingTotal'),
+        billedTotal: sumSessions('total'),
+      },
+      timezone: timezone ?? null,
+    };
   }
 
   private isMenuActiveNow(menu: FoodMenu, now = new Date(), timezone?: string) {

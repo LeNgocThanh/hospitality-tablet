@@ -1,17 +1,18 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, Request, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { IsArray, IsIn, IsOptional, IsString } from 'class-validator';
+import { IsArray, IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { FileInterceptor } from '@nestjs/platform-express';
 import axios from 'axios';
 import * as crypto from 'crypto';
 import FormData from 'form-data';
 import { JwtAuthGuard } from '../auth/auth.guard';
 import { PermissionGuard, RequirePermissions } from '../identity/permission.guard';
-import { RestaurantService } from '@app/restaurant';
+import { DEFAULT_HOTEL_TIMEZONE, RestaurantService } from '@app/restaurant';
+import { HotelService } from '@app/hotel';
 import { FoodOrderPaymentMethod, FoodOrderPaymentStatus, FoodOrderStatus } from '@app/restaurant/entities/food-order.entity';
 import { DiningPaymentMethod, DiningSessionStatus } from '@app/restaurant/entities/dining-session.entity';
 import { VietqrService } from '@app/vietqr';
-import { PaymentTransactionStatus } from '@app/vietqr/entities/payment-transaction.entity';
+import { PaymentReviewResolution, PaymentTransactionStatus } from '@app/vietqr/entities/payment-transaction.entity';
 import { buildAuditActor, buildAuditActorLabel } from './audit-actor';
 import { NotificationsService } from '../notifications/notifications.service';
 
@@ -148,6 +149,24 @@ class ConfirmPaymentTransactionDto {
   @IsOptional() @IsString() note?: string;
 }
 
+class RefundDiningPaymentDto {
+  /** Bỏ trống khi huỷ một khoản cụ thể (`voidPaymentId`). */
+  @IsOptional() amount?: string | number;
+  @IsOptional() @IsString()
+  @IsIn(['cash', 'bank_transfer', 'card', 'room_charge', 'qr', 'other'])
+  method?: DiningPaymentMethod;
+  @IsString() @MaxLength(500) reason: string;
+  @IsOptional() @IsUUID() voidPaymentId?: string;
+}
+
+class ResolvePaymentReviewDto {
+  @IsIn(['accepted', 'refunded_outside', 'kept_as_tip', 'assigned', 'other'])
+  resolution: PaymentReviewResolution;
+  @IsOptional() @IsString() @MaxLength(1000) note?: string;
+  /** Dùng với `assigned`: gán giao dịch chưa khớp vào bill này và ghi tiền vào bill. */
+  @IsOptional() @IsUUID() diningSessionId?: string;
+}
+
 const MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024;
 const MAX_VIDEO_UPLOAD_BYTES = 50 * 1024 * 1024;
 
@@ -166,6 +185,7 @@ export class RestaurantAdminController {
     private readonly restaurant: RestaurantService,
     private readonly vietqr: VietqrService,
     private readonly notifications: NotificationsService,
+    private readonly hotels: HotelService,
   ) {}
 
   @Get('categories')
@@ -380,14 +400,15 @@ export class RestaurantAdminController {
 
   @Get('orders')
   @ApiOperation({ summary: 'Danh sách order' })
-  listOrders(
+  async listOrders(
     @Param('slug') slug: string,
     @Query('status') status?: FoodOrderStatus,
     @Query('from') from?: string,
     @Query('to') to?: string,
     @Query('station') station?: 'kitchen' | 'bar' | 'all',
   ) {
-    return this.restaurant.listOrders(slug, { status, from, to, station });
+    const hotel = await this.hotels.findBySlug(slug).catch(() => null);
+    return this.restaurant.listOrders(slug, { status, from, to, station, timezone: hotel?.settings?.timezone || DEFAULT_HOTEL_TIMEZONE });
   }
 
   @Get('dining-sessions')
@@ -414,15 +435,70 @@ export class RestaurantAdminController {
     return this.restaurant.addDiningPayment(slug, id, { ...dto, actor: buildAuditActorLabel(req.user) });
   }
 
+  @Post('dining-sessions/:id/refunds')
+  @RequirePermissions('miniapp:food_order:payment:update')
+  @ApiOperation({ summary: 'Hoàn tiền hoặc huỷ một khoản thu của bill (dòng âm, bắt buộc lý do)' })
+  async refundDiningPayment(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: RefundDiningPaymentDto, @Request() req: any) {
+    const session = await this.restaurant.refundDiningPayment(slug, id, { ...dto, actor: buildAuditActorLabel(req.user) });
+    const refund = session.payments.filter(payment => payment.kind === 'refund').pop();
+    this.notifications.notifyDiningPaymentEvent({
+      hotelId: slug,
+      eventType: 'dining_payment.refunded',
+      session,
+      amount: refund ? Math.abs(Number(refund.amount)) : dto.amount,
+      actor: buildAuditActor(req.user),
+    }).catch(() => {});
+    return session;
+  }
+
   @Get('payment-transactions')
   @RequirePermissions('miniapp:food_order:payment:update')
-  @ApiOperation({ summary: 'Danh sách giao dịch thanh toán cần đối soát' })
+  @ApiOperation({ summary: 'Danh sách giao dịch thanh toán; `needsReview=true` để lấy danh sách cần tra soát' })
   listPaymentTransactions(
     @Param('slug') slug: string,
     @Query('status') status?: PaymentTransactionStatus,
+    @Query('needsReview') needsReview?: string,
     @Query('limit') limit?: string,
   ) {
-    return this.vietqr.listTransactions(slug, { status, targetType: 'dining_session', limit: Number(limit ?? 100) });
+    return this.vietqr.listTransactions(slug, {
+      status,
+      // Giao dịch chưa gắn bill (`unassigned`) cũng hiện để staff gán tay.
+      targetType: ['dining_session', 'unassigned'],
+      needsReview: needsReview === undefined ? undefined : needsReview === 'true',
+      limit: Number(limit ?? 100),
+    });
+  }
+
+  @Post('payment-transactions/:id/resolve')
+  @RequirePermissions('miniapp:food_order:payment:update')
+  @ApiOperation({ summary: 'Đánh dấu đã tra soát giao dịch; `assigned` gán giao dịch chưa khớp vào bill' })
+  async resolvePaymentReview(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: ResolvePaymentReviewDto, @Request() req: any) {
+    const actor = buildAuditActorLabel(req.user);
+    if (dto.resolution !== 'assigned') {
+      return this.vietqr.resolveReview(slug, id, { resolution: dto.resolution, note: dto.note, actor });
+    }
+    if (!dto.diningSessionId) throw new BadRequestException('DINING_SESSION_REQUIRED');
+    const transaction = await this.vietqr.findTransaction(slug, id);
+    if (!transaction || transaction.status !== 'unmatched' || !transaction.needsReview || !transaction.providerTransactionId) throw new BadRequestException('PAYMENT_TRANSACTION_CANNOT_ASSIGN');
+    const session = await this.restaurant.getDiningSession(slug, dto.diningSessionId);
+    // Ghi tiền trước: mã giao dịch ngân hàng là reference unique, nên gán hai lần thì lần sau báo trùng.
+    const recorded = await this.restaurant.recordDiningPayment(slug, session.id, {
+      amount: transaction.receivedAmount,
+      method: 'qr',
+      reference: transaction.providerTransactionId,
+      note: dto.note ?? transaction.transferContent,
+      actor,
+      allowClosedSession: true,
+      metadata: { assignedFromTransactionId: transaction.id },
+    });
+    if (recorded.status === 'duplicate') throw new BadRequestException('PAYMENT_ALREADY_RECORDED');
+    await this.vietqr.resolveReview(slug, id, {
+      resolution: 'assigned',
+      note: dto.note,
+      actor,
+      assignTo: { targetType: 'dining_session', targetId: session.id, reference: session.sessionCode },
+    });
+    return this.restaurant.getDiningSession(slug, session.id);
   }
 
   @Post('payment-transactions/:id/confirm')
@@ -435,7 +511,12 @@ export class RestaurantAdminController {
     @Request() req: any,
   ) {
     const actor = buildAuditActorLabel(req.user);
-    // confirmTransactionManually chỉ thành công một lần (từ pending/amount_mismatch).
+    const existing = await this.vietqr.findTransaction(slug, id);
+    // Bill nhà hàng: giao dịch partial/overpaid/unmatched đã ghi tiền (hoặc chưa có bill) → dùng /resolve.
+    if (existing && (existing.targetType !== 'dining_session' || !['pending', 'amount_mismatch'].includes(existing.status))) {
+      throw new BadRequestException('PAYMENT_TRANSACTION_USE_RESOLVE');
+    }
+    // confirmTransactionManually chỉ thành công một lần (cập nhật có điều kiện).
     const transaction = await this.vietqr.confirmTransactionManually(slug, id, actor, dto.note);
     if (transaction.targetType === 'dining_session') {
       // Mã giao dịch ngân hàng (nếu có) làm reference để unique index chặn ghi trùng với webhook.
@@ -501,8 +582,9 @@ export class RestaurantAdminController {
 
   @Get('reports/summary')
   @ApiOperation({ summary: 'Báo cáo tổng hợp order' })
-  getReport(@Param('slug') slug: string, @Query('from') from?: string, @Query('to') to?: string) {
-    return this.restaurant.getReport(slug, from, to);
+  async getReport(@Param('slug') slug: string, @Query('from') from?: string, @Query('to') to?: string) {
+    const hotel = await this.hotels.findBySlug(slug).catch(() => null);
+    return this.restaurant.getReport(slug, from, to, hotel?.settings?.timezone || DEFAULT_HOTEL_TIMEZONE);
   }
 
   private _cloudinaryConfig() {

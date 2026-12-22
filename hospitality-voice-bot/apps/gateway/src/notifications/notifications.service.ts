@@ -50,6 +50,20 @@ type NotifyFoodOrderInput = {
   actor?: any;
 };
 
+/** Tiền vào bill nhà hàng / giao dịch cần tra soát (A13, Q28). */
+type NotifyDiningPaymentInput = {
+  hotelId: string;
+  /** `dining_payment.received` | `dining_payment.needs_review` | `dining_payment.refunded`. */
+  eventType: string;
+  session?: { id: string; sessionCode?: string; tableCode?: string; roomNumber?: string; currency?: string; total?: string; paidTotal?: string } | null;
+  amount?: number | string;
+  /** Trạng thái giao dịch: matched, within_tolerance, partial, overpaid, unmatched. */
+  status?: string;
+  transactionId?: string;
+  transferContent?: string;
+  actor?: any;
+};
+
 type NotifyMaintenanceInput = {
   eventType: string;
   ticket: any;
@@ -263,6 +277,66 @@ export class NotificationsService {
         orderCode: input.order.orderCode,
         status: input.status ?? input.order.status,
         paymentStatus: input.paymentStatus ?? input.order.paymentStatus,
+        actor: input.actor ?? null,
+      },
+    })));
+  }
+
+  async notifyDiningPaymentEvent(input: NotifyDiningPaymentInput) {
+    const sourceId = input.session?.id ?? input.transactionId;
+    if (!input.hotelId || !sourceId) return [];
+    const context = {
+      eventType: input.eventType,
+      sourceType: 'dining_payment',
+      sourceId,
+      status: input.status,
+      departmentKeys: ['restaurant'],
+    };
+    const rules = await this.matchingRules(input.hotelId, context);
+    const currency = input.session?.currency ?? 'VND';
+    const amount = `${Number(input.amount ?? 0).toLocaleString('vi-VN')} ${currency}`;
+    const place = [
+      input.session?.sessionCode ? `Bill ${input.session.sessionCode}` : null,
+      input.session?.tableCode ? `Bàn ${input.session.tableCode}` : null,
+      input.session?.roomNumber ? `Phòng ${input.session.roomNumber}` : null,
+    ].filter(Boolean).join(' · ');
+    const statusText: Record<string, string> = {
+      matched: 'đủ tiền',
+      within_tolerance: 'lệch nhỏ trong ngưỡng',
+      partial: 'chuyển thiếu',
+      overpaid: 'chuyển thừa',
+      unmatched: 'không tìm thấy bill',
+    };
+    const needsReview = input.eventType === 'dining_payment.needs_review';
+    const title = needsReview
+      ? `Cần tra soát tiền vào: ${amount}`
+      : input.eventType === 'dining_payment.refunded'
+        ? `Đã hoàn tiền: ${amount}`
+        : `Đã nhận tiền: ${amount}`;
+    const body = [
+      place || 'Chưa gắn bill',
+      input.status ? statusText[input.status] ?? input.status : null,
+      input.transferContent ? `Nội dung: ${input.transferContent}` : null,
+    ].filter(Boolean).join(' · ');
+    const deliveries = rules.length
+      ? rules.flatMap(rule => this.uniqueTargets(this.ruleTargets(rule, ['restaurant'])).map(target => ({ rule, target })))
+      : [{ rule: null, target: { departmentKey: 'restaurant' } }];
+    return Promise.all(deliveries.map(({ rule, target }) => this.create({
+      hotelId: input.hotelId,
+      ...target,
+      eventType: input.eventType,
+      title: this.renderTemplate(rule?.template?.title, title, context),
+      body: this.renderTemplate(rule?.template?.body, body, context),
+      priority: needsReview ? 'high' : 'normal',
+      sourceType: 'dining_payment',
+      sourceId,
+      actionUrl: '/restaurant',
+      payload: {
+        diningSessionId: input.session?.id,
+        sessionCode: input.session?.sessionCode,
+        transactionId: input.transactionId,
+        amount: input.amount,
+        status: input.status,
         actor: input.actor ?? null,
       },
     })));

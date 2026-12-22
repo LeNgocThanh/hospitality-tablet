@@ -1,8 +1,28 @@
 import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
 
-export type PaymentTransactionStatus = 'pending' | 'matched' | 'amount_mismatch' | 'manual_confirmed' | 'cancelled' | 'expired';
+/**
+ * - `pending`: đang chờ tiền về.
+ * - `matched`: đúng số tiền.
+ * - `within_tolerance`: lệch trong ngưỡng `vietqr.toleranceAmount`.
+ * - `partial`: chuyển thiếu; `overpaid`: chuyển thừa.
+ * - `unmatched`: có tiền về nhưng không tìm thấy bill/order theo nội dung.
+ * - `amount_mismatch`: trạng thái cũ (đợt 1), chỉ còn ở dữ liệu cũ.
+ */
+export type PaymentTransactionStatus =
+  | 'pending'
+  | 'matched'
+  | 'within_tolerance'
+  | 'partial'
+  | 'overpaid'
+  | 'unmatched'
+  | 'amount_mismatch'
+  | 'manual_confirmed'
+  | 'cancelled'
+  | 'expired';
+/** Cách staff xử lý một giao dịch cần tra soát. */
+export type PaymentReviewResolution = 'accepted' | 'refunded_outside' | 'kept_as_tip' | 'assigned' | 'other';
 export type PaymentTransactionSource = 'vietqr' | 'bank_api' | 'casso' | 'sepay' | 'manual';
-export type PaymentTransactionTargetType = 'dining_session' | 'service_submission' | 'laundry_order';
+export type PaymentTransactionTargetType = 'dining_session' | 'service_submission' | 'laundry_order' | 'unassigned';
 
 // Một giao dịch ngân hàng (mã của provider) chỉ được gắn vào một transaction trong mỗi khách sạn.
 @Index('uq_payment_txn_provider_txn', ['hotelId', 'providerTransactionId'], { unique: true, where: '"providerTransactionId" IS NOT NULL' })
@@ -61,6 +81,27 @@ export class PaymentTransaction {
 
   @Column({ type: 'text', nullable: true })
   note?: string;
+
+  /** Có tiền về nhưng không khớp hoàn toàn (thiếu, thừa, lệch nhỏ, không tìm thấy bill): cần staff tra soát. */
+  @Index()
+  @Column({ type: 'boolean', default: false })
+  needsReview: boolean;
+
+  /** Lý do cần tra soát, ví dụ `PARTIAL`, `OVERPAID`, `WITHIN_TOLERANCE`, `REFERENCE_NOT_FOUND`. */
+  @Column({ type: 'varchar', nullable: true })
+  reviewReason?: string;
+
+  @Column({ type: 'varchar', nullable: true })
+  reviewResolution?: PaymentReviewResolution;
+
+  @Column({ nullable: true })
+  reviewedAt?: Date;
+
+  @Column({ nullable: true })
+  reviewedBy?: string;
+
+  @Column({ type: 'text', nullable: true })
+  reviewNote?: string;
 
   @Column({ type: 'jsonb', default: '{}' })
   metadata: Record<string, any>;

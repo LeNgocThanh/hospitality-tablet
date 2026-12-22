@@ -8,3 +8,4 @@ export * from './entities/food-order.entity';
 export * from './entities/food-promotion.entity';
 export * from './entities/dining-session.entity';
 export * from './restaurant-utils';
+export * from './restaurant-billing';
