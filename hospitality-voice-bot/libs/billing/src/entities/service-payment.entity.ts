@@ -10,10 +10,11 @@ export type ServicePaymentTargetType = 'laundry_order' | 'transport_request';
  * - `adjustment`: điều chỉnh giảm số phải trả, không phải tiền thật (+), ví dụ bỏ phần thiếu nhỏ;
  * - `room_charge`: ghi vào phòng, thu lúc checkout (+);
  * - `room_settlement`: lễ tân đã thu khoản ghi phòng (+, phương thức là cách khách trả thật);
- * - `room_charge_void`: huỷ khoản ghi phòng (−, bắt buộc lý do).
+ * - `room_charge_void`: huỷ khoản ghi phòng (−, bắt buộc lý do);
+ * - `compensation`: tiền bồi thường trả cho khách (−). Không tính vào số đã thu/phải trả của đơn (chi phí riêng).
  */
-export type ServicePaymentKind = 'payment' | 'refund' | 'adjustment' | 'room_charge' | 'room_settlement' | 'room_charge_void';
-export const SERVICE_PAYMENT_KINDS: ServicePaymentKind[] = ['payment', 'refund', 'adjustment', 'room_charge', 'room_settlement', 'room_charge_void'];
+export type ServicePaymentKind = 'payment' | 'refund' | 'adjustment' | 'room_charge' | 'room_settlement' | 'room_charge_void' | 'compensation';
+export const SERVICE_PAYMENT_KINDS: ServicePaymentKind[] = ['payment', 'refund', 'adjustment', 'room_charge', 'room_settlement', 'room_charge_void', 'compensation'];
 
 export type ServicePaymentMethod = 'cash' | 'bank_transfer' | 'card' | 'qr' | 'room' | 'other';
 /** Phương thức staff chọn khi thu tiền thật (không gồm `room`). */

@@ -10,7 +10,7 @@ import { RestaurantService } from '@app/restaurant';
 import { VietqrService } from '@app/vietqr';
 import { diningSessionVietqr } from './dining-session-vietqr';
 import { FoodOrderPaymentMethod, FoodOrderPaymentStatus, FoodOrderStatus } from '@app/restaurant/entities/food-order.entity';
-import { LAUNDRY_ORDER_STATUSES, LaundryOrderStatus, LaundryService } from '@app/laundry';
+import { LAUNDRY_MANUAL_STATUSES, LaundryOrderStatus, LaundryService } from '@app/laundry';
 import { TransportRequestStatus, TransportService } from '@app/transport';
 import { MaintenanceService, MaintenanceTicketStatus, MaintenanceWorkStage } from '@app/maintenance';
 import { LostFoundCaseStatus, LostFoundService } from '@app/lost-found';
@@ -901,7 +901,7 @@ export class StaffController {
     @Request() req: any,
   ) {
     const hotelId = this.resolveUserHotel(req.user, body.hotelSlug);
-    if (!LAUNDRY_ORDER_STATUSES.includes(body.status)) throw new BadRequestException('Invalid laundry order status');
+    if (!LAUNDRY_MANUAL_STATUSES.includes(body.status)) throw new BadRequestException('Invalid laundry order status');
     const actor = buildAuditActor(req.user);
     const result = await this.laundry.transitionOrderStatus(hotelId, id, body.status, {
       note: body.note,
@@ -1283,7 +1283,7 @@ export class StaffController {
     @Request() req: any,
   ) {
     this.assertScope(req.user, 'miniapp:laundry:status:update');
-    if (!LAUNDRY_ORDER_STATUSES.includes(body.status)) throw new BadRequestException('Invalid laundry order status');
+    if (!LAUNDRY_MANUAL_STATUSES.includes(body.status)) throw new BadRequestException('Invalid laundry order status');
     const result = await this.laundry.transitionOrderStatus(req.user.hotelId, id, body.status, {
       note: body.note,
       actor: `${req.user.keyLabel ?? 'Staff device'} (${req.user.department ?? req.user.keyType ?? 'staff'})`,

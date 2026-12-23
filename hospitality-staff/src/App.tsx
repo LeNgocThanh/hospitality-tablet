@@ -36,6 +36,7 @@ import { OffworkApprovalCard } from './components/OffworkApprovalCard';
 import { InboxCard, type StatusCatalogMap, type TransportDispatchDraft } from './components/InboxCard';
 import { MediaPreviewModal } from './components/MediaPreviewModal';
 import { QuickReportPanel } from './components/QuickReportPanel';
+import { LaundryInspectionPanel } from './components/LaundryInspectionPanel';
 import { TableBoardCard } from './components/TableBoardCard';
 import { BillPaymentModal } from './components/BillPaymentModal';
 
@@ -1312,6 +1313,17 @@ function App() {
                       kind={item.type === 'laundry_order' ? 'laundry' : 'service'}
                       hotelSlug={hotelSlug}
                       disabled={updatingId === item.id}
+                      onDone={async message => {
+                        setNotice(message);
+                        await loadInbox(false);
+                      }}
+                      onError={setError}
+                    />
+                  )}
+                  {item.type === 'laundry_order' && !['completed', 'cancelled'].includes(item.status) && (
+                    <LaundryInspectionPanel
+                      item={item}
+                      hotelSlug={hotelSlug}
                       onDone={async message => {
                         setNotice(message);
                         await loadInbox(false);

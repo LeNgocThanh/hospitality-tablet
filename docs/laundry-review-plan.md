@@ -276,6 +276,71 @@ Tiến độ 2b (đã code, chưa chạy gateway thật):
 - Biên bản sự cố (hư hỏng/thất lạc) gắn với order và từng món, có trạng thái xử lý.
 - Bồi thường ghi vào sổ thành dòng điều chỉnh/hoàn; mức trần bồi thường theo settings (ví dụ bội số giá giặt món đó).
 
+Thiết kế chi tiết 2c (23/12/2026). Cân kg để sang 2d cùng giá theo kg.
+
+1. Phạm vi tự điều chỉnh giá (Q32):
+   - Settings `laundry.priceAdjust = { percent: 10, amount: 0 }`. Có cả hai thì lấy mức nhỏ hơn (chặt hơn cho khách); 0 = không dùng.
+   - Lúc đặt, mini-app hiện ô "Đồng ý để khách sạn tự điều chỉnh giá trong phạm vi …" (mặc định tick). Chụp vào order `metadata.priceAdjustConsent = { accepted, percent, amount }`. Không đồng ý → mọi lần tăng giá đều phải xác nhận.
+   - Mốc so sánh là tổng lúc đặt (`metadata.declaredTotal`), không phải tổng sau lần sửa trước, để staff không tăng dần nhiều lần vượt phạm vi.
+
+2. Kiểm đồ (staff/admin, quyền `miniapp:laundry:status:update`):
+   - Gửi danh sách dòng sau khi kiểm: sửa số lượng (0 = khách không gửi món này), đổi loại giặt (chọn giá khác của cùng món), thêm món khách quên khai.
+   - Mỗi dòng có tình trạng: nhãn (`stain`, `torn`, `faded`, `missing_button`, `shrunk`, `other`), ghi chú, ảnh (Cloudinary, thư mục laundry).
+   - Chỉ làm được khi order ở `submitted`, `accepted`, `awaiting_guest` hoặc `inspected` (chưa giặt).
+   - Dòng giữ số lượng/giá khách khai (`metadata.declared`) để so sánh và tra cứu sau.
+   - Tính lại: tiền món, phụ phí giặt nhanh (theo % đã chụp), phí/thuế (theo `billingSnapshot`).
+   - Kết quả:
+     - tổng mới ≤ tổng lúc đặt + phạm vi → áp dụng ngay, order sang `inspected`, ghi log, báo khách trên mini-app (dòng "Giá đã điều chỉnh sau kiểm đồ");
+     - vượt phạm vi → lưu đề xuất (`pendingRevision`), order sang `awaiting_guest`; tình trạng/ảnh của món đã có vẫn lưu ngay (là bằng chứng), số lượng/giá chờ khách.
+   - Đã thu tiền trước: tiền giảm thì đơn hiện tiền thừa (staff hoàn qua sổ), tiền tăng thì đơn thành `partial`.
+
+3. Trạng thái `awaiting_guest`:
+   - Chỉ vào được qua bước kiểm đồ. Từ đây staff chỉ huỷ được; sang `inspected` khi khách đồng ý, hoặc staff gửi bản kiểm đồ mới nằm trong phạm vi.
+   - Khách (guest token / key gắn phòng) xem đề xuất và bấm Đồng ý hoặc Không đồng ý.
+   - Không đồng ý → order giữ `awaiting_guest`, ghi `rejectedAt`, báo staff (ưu tiên cao) để gọi khách: staff sửa lại hoặc huỷ order.
+   - Quá `laundry.schedule.guestConfirmMinutes` (mặc định 30) chưa trả lời → cron báo staff gọi khách (một lần).
+
+4. Biên bản sự cố (bảng `laundry_incidents`):
+   - Gắn với order và (tuỳ chọn) một dòng; loại `damaged`, `lost`, `stain_remaining`, `shrunk`, `faded`, `other`; mô tả, ảnh, số món bị ảnh hưởng.
+   - Trạng thái: `open` → `investigating` → `resolved` (có hoặc không bồi thường) / `dismissed`.
+   - Tạo được ở mọi trạng thái order trừ đã huỷ; báo bộ phận (ưu tiên cao).
+
+5. Bồi thường:
+   - Hai cách: `waive` (giảm tiền phải trả, ghi dòng `adjustment`) hoặc `payout` (trả tiền cho khách, dòng mới `compensation`, số âm, không tính vào doanh thu giặt).
+   - Trần: `laundry.compensation.maxMultiple` (mặc định 10) × đơn giá giặt của món × số món bị ảnh hưởng; sự cố không gắn món thì × tiền món của cả order. Vượt trần hoặc vượt ngưỡng hoàn tiền (`billing.refundApprovalThreshold`) → chỉ người có quyền `billing:refund:approve`.
+   - Giải quyết sự cố có bồi thường thì ghi dòng sổ trong cùng transaction, lưu `servicePaymentId` vào biên bản.
+   - Báo cáo tách riêng khoản bồi thường đã chi.
+
+6. Giao diện:
+   - Admin (trang Giặt là): nút "Kiểm đồ" mở bảng sửa dòng + tình trạng + ảnh; tab sự cố (danh sách, tạo, giải quyết, bồi thường); cài đặt phạm vi điều chỉnh, thời gian chờ khách, trần bồi thường.
+   - Staff web: nút "Kiểm đồ" trên thẻ order giặt là (sửa số lượng/loại giặt, tình trạng, chụp ảnh), báo sự cố.
+   - Mini-app: ô đồng ý phạm vi lúc đặt; hiện đề xuất giá mới với nút Đồng ý / Không đồng ý; hiện tình trạng đồ lúc nhận.
+   - Staff mobile: để sau (dùng staff web).
+
+Tiến độ 2c (23/12/2026, nhánh `feat/laundry-2c`, đã code, chưa chạy gateway thật):
+
+| Phần | Trạng thái |
+|---|---|
+| Trạng thái `awaiting_guest` (chỉ hệ thống đặt; staff chỉ huỷ được), SLA, sự kiện thông báo mới | xong |
+| Settings `priceAdjust`, `compensation.maxMultiple`, `schedule.guestConfirmMinutes`; chụp `declaredTotal` + `priceAdjustConsent` lúc đặt | xong |
+| `LaundryInspectionService`: kiểm đồ (sửa số lượng/loại giặt/thêm món, tình trạng + ảnh), áp dụng ngay hoặc chờ khách, khách đồng ý/không đồng ý | xong |
+| Bảng `laundry_incidents`, giải quyết sự cố có bồi thường `waive` (dòng `adjustment`) / `payout` (dòng `compensation`), trần + ngưỡng quản lý | xong |
+| Cron báo khách chưa xác nhận giá quá hạn (một lần/đề xuất) | xong |
+| Route admin (`orders/:id/inspection`, `media/upload`, `incidents`…), staff (`/v1/staff/me/laundry/...`), khách (`orders/:id/revision/accept|reject`) | xong |
+| Báo cáo: `money.compensationPaid`; tiền bồi thường trừ vào thực thu theo phương thức (đối soát két), không trừ doanh thu | xong |
+| Admin: nút Kiểm đồ / Báo sự cố trên tab Orders, tab Sự cố, cài đặt kiểm đồ & bồi thường, nhãn sự kiện | xong |
+| Staff web: panel Kiểm đồ / Báo sự cố (chụp ảnh) dưới thẻ order giặt là | xong |
+| Mini-app: ô đồng ý điều chỉnh giá, thẻ giá mới với nút Đồng ý / Chưa đồng ý, tình trạng đồ lúc nhận, dòng "giá đã điều chỉnh"; ẩn QR khi đang chờ xác nhận | xong |
+| Nhãn `awaiting_guest` ở tablet, staff mobile | xong |
+| Test: hàm thuần, kiểm đồ trong/ngoài phạm vi, đồng ý/từ chối, bồi thường (trần, ngưỡng), cron | xong |
+
+Để lại:
+- Staff mobile chưa có màn kiểm đồ / báo sự cố (dùng staff web).
+- Tablet chưa có nút xác nhận giá ngay trên màn chính: khách mở mini-app giặt là để trả lời.
+- Báo khách (push/tablet) khi giá đổi trong phạm vi: hiện chỉ hiện trên mini-app lúc khách mở.
+- Ảnh tình trạng lưu URL Cloudinary công khai (giống maintenance/lost-found); chưa dùng URL ký có hạn.
+- Chưa có báo cáo riêng theo sự cố (tỷ lệ hư hỏng theo món/nhân viên).
+
 **2d. Tính theo kg và khách ngoài** (Q31, Q39)
 - Giá có đơn vị `per_item` hoặc `per_kg`, mặc định `per_item`.
 - Gói theo kg: khách đặt với số kg ước tính; số kg thật được cân ở bước kiểm đồ (cùng luật Q32).

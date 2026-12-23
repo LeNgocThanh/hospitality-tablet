@@ -5,9 +5,22 @@ import type { BillingSnapshot, LedgerPaymentStatus } from '@app/billing';
  * Trạng thái order giặt là, theo thứ tự đi tiến (đợt 2a):
  * mới gửi → đã nhận yêu cầu → đã lấy & kiểm đồ → đang giặt → giặt xong → đã trả đồ → hoàn tất. Huỷ được khi chưa kết thúc.
  */
-export type LaundryOrderStatus = 'submitted' | 'accepted' | 'inspected' | 'processing' | 'ready' | 'delivered' | 'completed' | 'cancelled';
+export type LaundryOrderStatus = 'submitted' | 'accepted' | 'awaiting_guest' | 'inspected' | 'processing' | 'ready' | 'delivered' | 'completed' | 'cancelled';
 export const LAUNDRY_ORDER_STATUS_SEQUENCE: LaundryOrderStatus[] = ['submitted', 'accepted', 'inspected', 'processing', 'ready', 'delivered', 'completed'];
-export const LAUNDRY_ORDER_STATUSES: LaundryOrderStatus[] = [...LAUNDRY_ORDER_STATUS_SEQUENCE, 'cancelled'];
+/**
+ * `awaiting_guest` (đợt 2c): chờ khách xác nhận giá mới sau kiểm đồ (Q32). Không nằm trong dãy đi tiến:
+ * chỉ vào qua bước kiểm đồ, ra bằng khách đồng ý / staff sửa lại trong phạm vi (→ `inspected`) hoặc huỷ.
+ */
+export const LAUNDRY_ORDER_STATUSES: LaundryOrderStatus[] = ['submitted', 'accepted', 'awaiting_guest', 'inspected', 'processing', 'ready', 'delivered', 'completed', 'cancelled'];
+/** Staff chọn tay được (không gồm `awaiting_guest`). */
+export const LAUNDRY_MANUAL_STATUSES: LaundryOrderStatus[] = [...LAUNDRY_ORDER_STATUS_SEQUENCE, 'cancelled'];
+/** Kiểm đồ/sửa dòng được khi chưa bắt đầu giặt. */
+export const LAUNDRY_INSPECTABLE_STATUSES: LaundryOrderStatus[] = ['submitted', 'accepted', 'awaiting_guest', 'inspected'];
+/** Nhãn tình trạng đồ lúc nhận (Q38). */
+export const LAUNDRY_CONDITION_TAGS = ['stain', 'torn', 'faded', 'missing_button', 'shrunk', 'other'] as const;
+export type LaundryConditionTag = typeof LAUNDRY_CONDITION_TAGS[number];
+export type LaundryMedia = { url: string; publicId?: string; type?: 'image' | 'video'; originalName?: string };
+export type LaundryLineCondition = { tags: LaundryConditionTag[]; note?: string; photos: LaundryMedia[]; recordedBy?: string; recordedAt?: string };
 export const LAUNDRY_TERMINAL_STATUSES: LaundryOrderStatus[] = ['completed', 'cancelled'];
 /**
  * `express` chỉ còn ở dữ liệu cũ: từ đợt 2a giặt nhanh là tuỳ chọn của order (Q33), không còn là loại giặt.
@@ -200,6 +213,10 @@ export class LaundryOrder {
   @Column({ type: 'jsonb', nullable: true })
   billingSnapshot?: BillingSnapshot | null;
 
+  /** Đề xuất giá mới sau kiểm đồ đang chờ khách xác nhận (Q32, đợt 2c). */
+  @Column({ type: 'jsonb', nullable: true })
+  pendingRevision?: Record<string, any> | null;
+
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   total: string;
 
@@ -289,11 +306,87 @@ export class LaundryOrderLine {
   @Column({ nullable: true })
   note?: string;
 
+  /** Tình trạng món lúc nhận: nhãn, ghi chú, ảnh (Q38, đợt 2c). */
+  @Column({ type: 'jsonb', nullable: true })
+  condition?: LaundryLineCondition | null;
+
+  /** `metadata.declared`: số lượng/giá khách khai lúc đặt (giữ lại sau khi kiểm đồ sửa dòng). */
   @Column({ type: 'jsonb', default: '{}' })
   metadata: Record<string, any>;
 
   @CreateDateColumn()
   createdAt: Date;
+}
+
+export type LaundryIncidentType = 'damaged' | 'lost' | 'stain_remaining' | 'shrunk' | 'faded' | 'other';
+export const LAUNDRY_INCIDENT_TYPES: LaundryIncidentType[] = ['damaged', 'lost', 'stain_remaining', 'shrunk', 'faded', 'other'];
+export type LaundryIncidentStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
+export const LAUNDRY_INCIDENT_STATUSES: LaundryIncidentStatus[] = ['open', 'investigating', 'resolved', 'dismissed'];
+/** `waive`: giảm tiền phải trả (dòng `adjustment`); `payout`: trả tiền cho khách (dòng `compensation`). */
+export type LaundryCompensationMode = 'waive' | 'payout';
+
+/** Biên bản sự cố hư hỏng/thất lạc (Q38, đợt 2c). */
+@Entity('laundry_incidents')
+export class LaundryIncident {
+  @PrimaryGeneratedColumn('uuid')
+  id: string;
+
+  @Index()
+  @Column()
+  hotelId: string;
+
+  @Index()
+  @Column()
+  orderId: string;
+
+  @Column({ nullable: true })
+  lineId?: string;
+
+  @Column({ type: 'varchar' })
+  type: LaundryIncidentType;
+
+  @Index()
+  @Column({ type: 'varchar', default: 'open' })
+  status: LaundryIncidentStatus;
+
+  @Column({ type: 'int', default: 1 })
+  affectedQuantity: number;
+
+  @Column({ type: 'text', nullable: true })
+  description?: string;
+
+  @Column({ type: 'jsonb', default: '[]' })
+  photos: LaundryMedia[];
+
+  @Column({ type: 'varchar', nullable: true })
+  compensationMode?: LaundryCompensationMode | null;
+
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  compensationAmount: string;
+
+  @Column({ nullable: true })
+  servicePaymentId?: string;
+
+  @Column({ type: 'text', nullable: true })
+  resolutionNote?: string;
+
+  @Column({ nullable: true })
+  reportedBy?: string;
+
+  @Column({ nullable: true })
+  resolvedBy?: string;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  resolvedAt?: Date | null;
+
+  @Column({ type: 'jsonb', default: '{}' })
+  metadata: Record<string, any>;
+
+  @CreateDateColumn()
+  createdAt: Date;
+
+  @UpdateDateColumn()
+  updatedAt: Date;
 }
 
 @Entity('laundry_status_logs')

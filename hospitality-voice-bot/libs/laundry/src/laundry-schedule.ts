@@ -17,8 +17,19 @@ export type LaundryScheduleSettings = {
   extraDaysByService: Partial<Record<LaundryServiceType, number>>;
   /** Không chọn khung giờ: staff phải lấy đồ trong bao nhiêu phút (dùng cho cảnh báo trễ). */
   pickupDueMinutes: number;
+  /** Khách chưa trả lời đề xuất giá mới sau bao nhiêu phút thì báo staff gọi khách (2c). */
+  guestConfirmMinutes: number;
 };
-export type LaundryOrderingSettings = { express: LaundryExpressSettings; schedule: LaundryScheduleSettings };
+/** Phạm vi tự điều chỉnh giá sau kiểm đồ (Q32). Có cả % và số tiền thì lấy mức nhỏ hơn; 0 = không dùng. */
+export type LaundryPriceAdjustSettings = { percent: number; amount: number };
+/** Trần bồi thường = bội số × đơn giá giặt × số món bị ảnh hưởng (Q38). */
+export type LaundryCompensationSettings = { maxMultiple: number };
+export type LaundryOrderingSettings = {
+  express: LaundryExpressSettings;
+  schedule: LaundryScheduleSettings;
+  priceAdjust: LaundryPriceAdjustSettings;
+  compensation: LaundryCompensationSettings;
+};
 export type LaundryPickupSlot = { start: string; end: string; label: string };
 
 export const DEFAULT_LAUNDRY_SETTINGS: LaundryOrderingSettings = {
@@ -30,7 +41,10 @@ export const DEFAULT_LAUNDRY_SETTINGS: LaundryOrderingSettings = {
     slotDays: 2,
     extraDaysByService: { dry_clean: 1 },
     pickupDueMinutes: 30,
+    guestConfirmMinutes: 30,
   },
+  priceAdjust: { percent: 10, amount: 0 },
+  compensation: { maxMultiple: 10 },
 };
 
 const HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -50,6 +64,8 @@ function parseSlot(slot: unknown): { start: string; end: string } | null {
 export function normalizeLaundrySettings(raw: Record<string, any> | null | undefined): LaundryOrderingSettings {
   const express = raw?.express ?? {};
   const schedule = raw?.schedule ?? {};
+  const priceAdjust = raw?.priceAdjust ?? {};
+  const compensation = raw?.compensation ?? {};
   const defaults = DEFAULT_LAUNDRY_SETTINGS;
   const slots = Array.isArray(schedule.pickupSlots)
     ? schedule.pickupSlots.filter((slot: unknown) => parseSlot(slot)).map((slot: unknown) => String(slot).replace(/\s/g, ''))
@@ -72,6 +88,14 @@ export function normalizeLaundrySettings(raw: Record<string, any> | null | undef
       slotDays: Math.round(clampNumber(schedule.slotDays, 1, 7, defaults.schedule.slotDays)),
       extraDaysByService: extraDays,
       pickupDueMinutes: Math.round(clampNumber(schedule.pickupDueMinutes, 5, 24 * 60, defaults.schedule.pickupDueMinutes)),
+      guestConfirmMinutes: Math.round(clampNumber(schedule.guestConfirmMinutes, 5, 24 * 60, defaults.schedule.guestConfirmMinutes)),
+    },
+    priceAdjust: {
+      percent: clampNumber(priceAdjust.percent, 0, 100, defaults.priceAdjust.percent),
+      amount: clampNumber(priceAdjust.amount, 0, 100_000_000, defaults.priceAdjust.amount),
+    },
+    compensation: {
+      maxMultiple: clampNumber(compensation.maxMultiple, 0, 100, defaults.compensation.maxMultiple),
     },
   };
 }
@@ -186,4 +210,18 @@ export function computePromisedAt(input: {
 export function expressSurchargeAmount(subtotal: number, percent: number, currency: string) {
   const raw = (subtotal * percent) / 100;
   return currency === 'VND' ? Math.round(raw) : Math.round(raw * 100) / 100;
+}
+
+/**
+ * Mức tăng tối đa không cần khách xác nhận (Q32), tính trên tổng lúc đặt.
+ * Khách không đồng ý phạm vi lúc đặt → 0. Có cả % và số tiền → lấy mức nhỏ hơn.
+ */
+export function allowedPriceIncrease(declaredTotal: number, consent: { accepted?: boolean; percent?: number; amount?: number } | null | undefined) {
+  if (!consent?.accepted) return 0;
+  const byPercent = Number(consent.percent ?? 0) > 0 ? (declaredTotal * Number(consent.percent)) / 100 : null;
+  const byAmount = Number(consent.amount ?? 0) > 0 ? Number(consent.amount) : null;
+  if (byPercent === null && byAmount === null) return 0;
+  if (byPercent === null) return byAmount!;
+  if (byAmount === null) return byPercent;
+  return Math.min(byPercent, byAmount);
 }

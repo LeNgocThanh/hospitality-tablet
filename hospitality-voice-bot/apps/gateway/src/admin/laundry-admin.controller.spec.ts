@@ -42,7 +42,7 @@ describe('LaundryAdminController.confirmPaymentTransaction', () => {
     };
     const notifications = { notifyLaundryOrderEvent: jest.fn().mockResolvedValue([]) };
     const hotels = { findBySlug: jest.fn().mockResolvedValue({ slug: 'hotel-a', settings: {} }) };
-    const controller = new LaundryAdminController(laundry as any, vietqr as any, notifications as any, hotels as any);
+    const controller = new LaundryAdminController(laundry as any, vietqr as any, notifications as any, hotels as any, {} as any, {} as any);
     return { controller, laundry, vietqr };
   }
   const req = { user: { id: 'u1', email: 'staff@example.com', permissions: ['miniapp:laundry:payment:update'] } };

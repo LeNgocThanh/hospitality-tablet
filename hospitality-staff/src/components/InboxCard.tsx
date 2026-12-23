@@ -93,6 +93,8 @@ interface InboxCardProps {
 function laundryStatusOptions(current: string): string[] {
   const sequence = LAUNDRY_STATUSES.filter(status => status !== 'cancelled');
   if (['completed', 'cancelled'].includes(current)) return [current];
+  // Chờ khách xác nhận giá: chỉ thoát bằng khách đồng ý, kiểm lại hoặc huỷ.
+  if (current === 'awaiting_guest') return [current, 'cancelled'];
   const index = sequence.indexOf(current);
   if (index < 0) return LAUNDRY_STATUSES;
   return [...sequence.slice(index), 'cancelled'];

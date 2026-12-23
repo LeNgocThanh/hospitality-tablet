@@ -1164,6 +1164,7 @@ export default function App() {
       returned: { vi: 'Đã trả khách', en: 'Returned', zh: '已归还', ja: '返却済み', ko: '반환됨' },
       archived: { vi: 'Lưu hồ sơ', en: 'Archived', zh: '已归档', ja: 'アーカイブ済み', ko: '보관됨' },
       // Giặt là (đợt 2a).
+      awaiting_guest: { vi: 'Chờ xác nhận giá mới', en: 'Awaiting your price confirmation', zh: '待确认新价格', ja: '新料金の確認待ち', ko: '새 가격 확인 대기' },
       inspected: { vi: 'Đã lấy & kiểm đồ', en: 'Picked up & checked', zh: '已取件并检查', ja: '回収・確認済み', ko: '수거·검수 완료' },
       processing: { vi: 'Đang giặt', en: 'Processing', zh: '洗涤中', ja: '洗濯中', ko: '세탁 중' },
       delivered: { vi: 'Đã trả đồ', en: 'Delivered', zh: '已送回', ja: 'お届け済み', ko: '배달 완료' },

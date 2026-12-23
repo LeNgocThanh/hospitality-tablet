@@ -55,6 +55,7 @@ const SERVICE_LABEL: Record<string, string> = {
 const STATUS_LABEL: Record<string, string> = {
   submitted: 'Mới gửi',
   accepted: 'Đã nhận yêu cầu',
+  awaiting_guest: 'Chờ anh/chị xác nhận giá',
   inspected: 'Đã lấy & kiểm đồ',
   processing: 'Đang giặt',
   ready: 'Giặt xong',
@@ -73,7 +74,18 @@ const ERROR_MESSAGE: Record<string, string> = {
   LAUNDRY_ORDER_CANNOT_CANCEL: 'Bộ phận giặt là đã nhận yêu cầu, không huỷ được nữa. Vui lòng gọi lễ tân.',
   ROOM_CHARGE_NOT_AVAILABLE: 'Thiết bị này không ghi vào phòng được. Vui lòng chọn trả khi nhận đồ.',
   ROOM_NOT_VERIFIED: 'Thiết bị này không ghi vào phòng được. Vui lòng chọn trả khi nhận đồ.',
+  LAUNDRY_NO_PENDING_REVISION: 'Giá này đã được xử lý. Vui lòng tải lại.',
 };
+
+/** Tình trạng đồ staff ghi lúc kiểm. */
+const CONDITION_LABEL: Record<string, string> = { stain: 'Có vết bẩn/ố', torn: 'Rách', faded: 'Phai màu', missing_button: 'Mất cúc', shrunk: 'Co rút', other: 'Khác' };
+
+/** Mô tả phạm vi khách sạn được tự điều chỉnh giá. */
+function priceAdjustText(adjust: LaundryOrdering['priceAdjust'], currency = 'VND') {
+  if (!adjust) return '';
+  const parts = [adjust.percent > 0 ? `${adjust.percent}%` : '', adjust.amount > 0 ? money(adjust.amount, currency) : ''].filter(Boolean);
+  return parts.join(' hoặc ');
+}
 
 /** Trạng thái thanh toán (tính ở khách sạn từ các lần thu/hoàn). */
 const PAYMENT_LABEL: Record<string, string> = {
@@ -86,9 +98,9 @@ const PAYMENT_LABEL: Record<string, string> = {
   voided: 'Không thu',
 };
 
-/** Còn cần chuyển khoản không (đã trả đủ/ghi phòng/huỷ thì không). */
+/** Còn cần chuyển khoản không (đã trả đủ/ghi phòng/huỷ thì không; đang chờ xác nhận giá thì đợi). */
 function canPayByQr(order: LaundryOrder) {
-  return order.status !== 'cancelled' && !['paid', 'room_charged', 'refund_due', 'refunded', 'voided'].includes(order.paymentStatus ?? 'unpaid');
+  return !['cancelled', 'awaiting_guest'].includes(order.status) && !['paid', 'room_charged', 'refund_due', 'refunded', 'voided'].includes(order.paymentStatus ?? 'unpaid');
 }
 
 /** Ước tính phí phục vụ + VAT như backend (số chính xác do backend tính). */
@@ -110,6 +122,7 @@ function errorMessage(error: any, fallback: string) {
 const STATUS_CLASS: Record<string, string> = {
   submitted: 'border-blue-200 bg-blue-50 text-blue-700',
   accepted: 'border-indigo-200 bg-indigo-50 text-indigo-700',
+  awaiting_guest: 'border-amber-300 bg-amber-50 text-amber-800',
   inspected: 'border-violet-200 bg-violet-50 text-violet-700',
   processing: 'border-amber-200 bg-amber-50 text-amber-700',
   ready: 'border-emerald-200 bg-emerald-50 text-emerald-700',
@@ -199,6 +212,9 @@ export default function App() {
   const [ordering, setOrdering] = useState<LaundryOrdering | null>(null);
   const [express, setExpress] = useState(false);
   const [chargeToRoom, setChargeToRoom] = useState(false);
+  /** Đồng ý để khách sạn tự điều chỉnh giá trong phạm vi sau kiểm đồ (mặc định tick). */
+  const [acceptPriceAdjust, setAcceptPriceAdjust] = useState(true);
+  const [revisingId, setRevisingId] = useState('');
   /** Rỗng = lấy đồ sớm nhất có thể. */
   const [pickupSlotStart, setPickupSlotStart] = useState('');
 
@@ -308,6 +324,7 @@ export default function App() {
         express: expressOn,
         pickupSlotStart: pickupSlotStart || undefined,
         paymentPreference: roomChargeOn ? 'room_charge' : undefined,
+        acceptPriceAdjust: priceAdjustText(ordering?.priceAdjust) ? acceptPriceAdjust : false,
         lines: cart.map(line => ({
           itemId: line.item.id,
           priceId: line.price.id,
@@ -346,6 +363,30 @@ export default function App() {
       }
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  /** Khách trả lời giá mới sau kiểm đồ. */
+  async function answerRevision(order: LaundryOrder, accept: boolean) {
+    let reason: string | undefined;
+    if (!accept) {
+      const input = window.prompt('Anh/chị chưa đồng ý vì sao? Nhân viên sẽ gọi lại.');
+      if (input === null) return;
+      reason = input.trim() || undefined;
+    }
+    setRevisingId(order.id);
+    try {
+      const res = accept
+        ? await laundryApi.acceptRevision(order.id, order.guestAccessToken)
+        : await laundryApi.rejectRevision(order.id, { reason }, order.guestAccessToken);
+      upsertHistory(res.data);
+      setToast({ type: 'success', message: accept ? 'Đã xác nhận giá mới, khách sạn sẽ giặt đồ ngay.' : 'Đã báo khách sạn, nhân viên sẽ liên hệ anh/chị.' });
+      postMiniAppEvent(accept ? 'laundry_order.revision_accepted' : 'laundry_order.revision_rejected', { orderId: res.data.id, orderCode: res.data.orderCode, status: res.data.status });
+    } catch (error: any) {
+      setToast({ type: 'error', message: errorMessage(error, 'Không gửi được trả lời. Vui lòng thử lại.') });
+      refreshHistory(false);
+    } finally {
+      setRevisingId('');
     }
   }
 
@@ -459,7 +500,7 @@ export default function App() {
         )}
 
         {viewMode === 'history' ? (
-          <HistoryList orders={history} cancellingId={cancellingId} vietqrByOrderId={vietqrByOrderId} onCancel={cancelOrder} onVietqr={loadVietqr} />
+          <HistoryList orders={history} cancellingId={cancellingId} revisingId={revisingId} vietqrByOrderId={vietqrByOrderId} onCancel={cancelOrder} onVietqr={loadVietqr} onRevision={answerRevision} />
         ) : loading ? (
           <LoadingCard />
         ) : items.length === 0 ? (
@@ -538,6 +579,8 @@ export default function App() {
           bill={bill}
           chargeToRoom={roomChargeOn}
           onChargeToRoomChange={setChargeToRoom}
+          acceptPriceAdjust={acceptPriceAdjust}
+          onAcceptPriceAdjustChange={setAcceptPriceAdjust}
           pickupSlotStart={pickupSlotStart}
           onExpressChange={setExpress}
           onPickupSlotChange={setPickupSlotStart}
@@ -624,6 +667,8 @@ function CartSheet({
   bill,
   chargeToRoom,
   onChargeToRoomChange,
+  acceptPriceAdjust,
+  onAcceptPriceAdjustChange,
   pickupSlotStart,
   onExpressChange,
   onPickupSlotChange,
@@ -651,6 +696,8 @@ function CartSheet({
   bill: { serviceCharge: number; vat: number; total: number };
   chargeToRoom: boolean;
   onChargeToRoomChange: (value: boolean) => void;
+  acceptPriceAdjust: boolean;
+  onAcceptPriceAdjustChange: (value: boolean) => void;
   pickupSlotStart: string;
   onExpressChange: (value: boolean) => void;
   onPickupSlotChange: (value: string) => void;
@@ -764,6 +811,15 @@ function CartSheet({
                   </span>
                 </label>
               )}
+              {priceAdjustText(ordering.priceAdjust) && (
+                <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-3">
+                  <input type="checkbox" className="mt-1 h-4 w-4" checked={acceptPriceAdjust} onChange={e => onAcceptPriceAdjustChange(e.target.checked)} />
+                  <span className="text-sm">
+                    <span className="font-bold text-slate-900">Đồng ý điều chỉnh giá sau khi kiểm đồ</span>
+                    <span className="block text-slate-600">Nếu số đồ thực tế khác số đã khai, khách sạn được cập nhật giá trong phạm vi {priceAdjustText(ordering.priceAdjust)} mà không cần hỏi lại. Vượt mức này, anh/chị sẽ được hỏi xác nhận.</span>
+                  </span>
+                </label>
+              )}
             </div>
           )}
         </SheetContent>
@@ -792,9 +848,11 @@ function CartSheet({
   );
 }
 
-function HistoryList({ orders, cancellingId, vietqrByOrderId, onCancel, onVietqr }: {
+function HistoryList({ orders, cancellingId, revisingId, vietqrByOrderId, onCancel, onVietqr, onRevision }: {
   orders: LaundryOrder[];
   cancellingId: string;
+  revisingId: string;
+  onRevision: (order: LaundryOrder, accept: boolean) => void;
   vietqrByOrderId: Record<string, VietqrState>;
   onCancel: (order: LaundryOrder) => void;
   onVietqr: (order: LaundryOrder) => void;
@@ -840,6 +898,11 @@ function HistoryList({ orders, cancellingId, vietqrByOrderId, onCancel, onVietqr
               <span className="text-slate-500">Tổng tiền</span>
               <span className="font-semibold text-slate-900">{money(order.total, order.currency)}</span>
             </div>
+            {order.metadata?.lastRevision && Number(order.metadata.lastRevision.previousTotal) !== Number(order.total) && (
+              <p className="mt-1 text-right text-xs text-amber-700">
+                Giá đã điều chỉnh sau kiểm đồ (trước: {money(order.metadata.lastRevision.previousTotal, order.currency)})
+              </p>
+            )}
             <div className="mt-2 flex justify-between gap-3">
               <span className="text-slate-500">Thanh toán</span>
               <span className="font-semibold text-slate-900">
@@ -862,8 +925,47 @@ function HistoryList({ orders, cancellingId, vietqrByOrderId, onCancel, onVietqr
                     <span className="font-semibold text-slate-900">{pickText(line.itemSnapshot?.name)} x{line.quantity}</span>
                     <span className="shrink-0 text-slate-500">{money(line.lineTotal, order.currency)}</span>
                   </div>
+                  {line.condition && (line.condition.tags?.length || line.condition.note) ? (
+                    <p className="mt-1 text-xs text-amber-700">
+                      Tình trạng lúc nhận: {[...(line.condition.tags ?? []).map(tag => CONDITION_LABEL[tag] ?? tag), line.condition.note].filter(Boolean).join(', ')}
+                    </p>
+                  ) : null}
+                  {line.condition?.photos?.length ? (
+                    <div className="mt-1 flex gap-1">
+                      {line.condition.photos.slice(0, 4).map(photo => <img key={photo.url} src={photo.url} alt="" className="h-10 w-10 rounded-lg object-cover" />)}
+                    </div>
+                  ) : null}
                 </div>
               ))}
+            </div>
+          )}
+          {order.status === 'awaiting_guest' && order.pendingRevision && (
+            <div className="mt-3 space-y-2 rounded-2xl border border-amber-300 bg-amber-50 p-3 text-sm">
+              <p className="font-bold text-amber-900">Khách sạn đã kiểm đồ: giá thay đổi</p>
+              <div className="space-y-1">
+                {(order.pendingRevision.lines ?? []).filter(line => line.quantity > 0).map((line, index) => (
+                  <div key={line.lineId ?? index} className="flex justify-between gap-3 text-amber-900">
+                    <span>{pickText(line.itemSnapshot?.name)} x{line.quantity}</span>
+                    <span>{money(line.lineTotal, order.currency)}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="flex justify-between gap-3 border-t border-amber-200 pt-2 font-semibold">
+                <span>Giá mới</span>
+                <span>
+                  <span className="mr-2 text-xs font-normal text-slate-500 line-through">{money(order.pendingRevision.previousTotal ?? order.total, order.currency)}</span>
+                  {money(order.pendingRevision.totals?.total ?? 0, order.currency)}
+                </span>
+              </div>
+              {order.pendingRevision.note && <p className="text-xs text-amber-800">Ghi chú: {order.pendingRevision.note}</p>}
+              {order.pendingRevision.rejectedAt ? (
+                <p className="text-xs font-semibold text-amber-800">Anh/chị đã báo chưa đồng ý. Nhân viên sẽ liên hệ.</p>
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  <Button type="button" size="sm" onClick={() => onRevision(order, true)} disabled={revisingId === order.id}>Đồng ý giá mới</Button>
+                  <Button type="button" size="sm" variant="secondary" onClick={() => onRevision(order, false)} disabled={revisingId === order.id}>Chưa đồng ý</Button>
+                </div>
+              )}
             </div>
           )}
           {canPayByQr(order) && (

@@ -1127,6 +1127,13 @@ export class NotificationsService {
     if (eventType === 'laundry_order.cancelled') return `Order giặt là đã huỷ: ${code}`;
     if (eventType === 'laundry_order.pickup_overdue') return `Quá giờ lấy đồ giặt: ${code}`;
     if (eventType === 'laundry_order.overdue') return `Quá hạn trả đồ giặt${express}: ${code}`;
+    if (eventType === 'laundry_order.revised') return `Giá giặt là đã điều chỉnh sau kiểm đồ: ${code}`;
+    if (eventType === 'laundry_order.revision_pending') return `Chờ khách xác nhận giá mới: ${code}`;
+    if (eventType === 'laundry_order.revision_accepted') return `Khách đồng ý giá mới, có thể giặt: ${code}`;
+    if (eventType === 'laundry_order.revision_rejected') return `Khách không đồng ý giá mới, cần gọi khách: ${code}`;
+    if (eventType === 'laundry_order.guest_confirm_overdue') return `Khách chưa xác nhận giá mới, cần gọi khách: ${code}`;
+    if (eventType === 'laundry_order.incident_reported') return `Sự cố đồ giặt: ${code}`;
+    if (eventType === 'laundry_order.incident_resolved') return `Đã giải quyết sự cố đồ giặt: ${code}`;
     if (eventType === 'laundry_order.payment.needs_review') return `Tiền giặt là cần tra soát: ${code}`;
     if (eventType === 'laundry_order.payment.refund_due') return `Order giặt là đã huỷ cần hoàn tiền: ${code}`;
     if (eventType.startsWith('laundry_order.payment.')) return `Thanh toán giặt là: ${code}`;
@@ -1177,6 +1184,7 @@ export class NotificationsService {
     if (eventType.includes('submitted') || eventType.includes('cancelled')) return 'high';
     // Tiền cần tra soát hoặc cần hoàn cho khách (đợt 2b).
     if (eventType.endsWith('.needs_review') || eventType.endsWith('.refund_due')) return 'high';
+    if (eventType.endsWith('.revision_rejected') || eventType.endsWith('.incident_reported')) return 'high';
     return 'normal';
   }
 

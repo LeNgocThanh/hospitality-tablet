@@ -65,6 +65,7 @@ describe('summarizeLedgerRows (báo cáo)', () => {
       roomCharged: 300000,
       roomSettled: 300000,
       roomVoided: 0,
+      compensationPaid: 0,
       byMethod: { cash: 80000, qr: 50000, card: 300000 },
     });
   });

@@ -382,6 +382,22 @@ export const laundryApi = {
     api.post(`/v1/admin/hotels/${slug}/laundry/orders/${id}/write-off`, data),
   reportSummary:  (slug: string, params?: { from?: string; to?: string }) =>
     api.get(`/v1/admin/hotels/${slug}/laundry/reports/summary`, { params }),
+  // Đợt 2c: kiểm đồ, ảnh tình trạng, sự cố/bồi thường
+  inspectOrder: (slug: string, id: string, data: { lines: any[]; note?: string }) =>
+    api.post(`/v1/admin/hotels/${slug}/laundry/orders/${id}/inspection`, data),
+  uploadMedia: (slug: string, file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return api.post(`/v1/admin/hotels/${slug}/laundry/media/upload`, form, { headers: { 'Content-Type': 'multipart/form-data' } });
+  },
+  listIncidents: (slug: string, params?: { orderId?: string; status?: string }) =>
+    api.get(`/v1/admin/hotels/${slug}/laundry/incidents`, { params }),
+  createIncident: (slug: string, orderId: string, data: { lineId?: string; type: string; affectedQuantity?: number; description?: string; photos?: any[] }) =>
+    api.post(`/v1/admin/hotels/${slug}/laundry/orders/${orderId}/incidents`, data),
+  updateIncident: (slug: string, id: string, data: { status?: string; note?: string; photos?: any[] }) =>
+    api.patch(`/v1/admin/hotels/${slug}/laundry/incidents/${id}`, data),
+  resolveIncident: (slug: string, id: string, data: { note: string; compensationMode?: 'waive' | 'payout'; compensationAmount?: number; method?: string }) =>
+    api.post(`/v1/admin/hotels/${slug}/laundry/incidents/${id}/resolve`, data),
 };
 
 export const transportApi = {

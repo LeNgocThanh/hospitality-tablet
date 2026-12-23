@@ -370,6 +370,7 @@ export class HotelService {
       const laundryDefaults = this.defaultMiniAppCatalogs().find(item => item.appKey === 'laundry');
       const laundrySla = (laundryApp.sla ?? {}) as Record<string, any>;
       if (!laundrySla.inspected) laundryApp.sla = { ...laundrySla, inspected: (laundryDefaults?.sla as any)?.inspected };
+      if (!(laundryApp.sla as any)?.awaiting_guest) laundryApp.sla = { ...(laundryApp.sla ?? {}), awaiting_guest: (laundryDefaults?.sla as any)?.awaiting_guest };
       laundryApp.notificationRules = { ...(laundryApp.notificationRules ?? {}), events: (laundryDefaults?.notificationRules as any)?.events };
       laundryApp.eventSchema = { ...(laundryApp.eventSchema ?? {}), events: (laundryDefaults?.eventSchema as any)?.events };
       // Đợt 2b: trạng thái thanh toán tính từ sổ.
@@ -1752,6 +1753,8 @@ export class HotelService {
       // laundry_order: chỉ đi tiến (đợt 2a laundry); `allowedTo` dùng cho staff/admin chọn bước tiếp.
       { domain: 'laundry_order', value: 'submitted', label: { vi: 'Mới gửi', en: 'Submitted' }, group: 'active', terminal: false, priority: 10, metadata: { stage: 'intake', allowedTo: ['accepted', 'inspected', 'processing', 'ready', 'delivered', 'completed', 'cancelled'] } },
       { domain: 'laundry_order', value: 'accepted', label: { vi: 'Đã nhận yêu cầu', en: 'Accepted' }, group: 'active', terminal: false, priority: 20, metadata: { stage: 'pickup', allowedTo: ['inspected', 'processing', 'ready', 'delivered', 'completed', 'cancelled'] } },
+      // Đợt 2c: chờ khách xác nhận giá mới sau kiểm đồ (Q32). Chỉ vào qua bước kiểm đồ; staff chỉ huỷ được.
+      { domain: 'laundry_order', value: 'awaiting_guest', label: { vi: 'Chờ khách xác nhận giá', en: 'Awaiting guest approval' }, group: 'active', terminal: false, priority: 25, metadata: { stage: 'inspection', allowedTo: ['cancelled'], systemOnly: true } },
       { domain: 'laundry_order', value: 'inspected', label: { vi: 'Đã lấy & kiểm đồ', en: 'Picked up & checked' }, group: 'active', terminal: false, priority: 30, metadata: { stage: 'inspection', allowedTo: ['processing', 'ready', 'delivered', 'completed', 'cancelled'] } },
       { domain: 'laundry_order', value: 'processing', label: { vi: 'Đang giặt', en: 'Processing' }, group: 'active', terminal: false, priority: 40, metadata: { stage: 'processing', allowedTo: ['ready', 'delivered', 'completed', 'cancelled'] } },
       { domain: 'laundry_order', value: 'ready', label: { vi: 'Giặt xong', en: 'Ready' }, group: 'active', terminal: false, priority: 50, metadata: { stage: 'processing', allowedTo: ['delivered', 'completed', 'cancelled'] } },
@@ -1890,12 +1893,13 @@ export class HotelService {
         sla: {
           submitted: { responseDueMin: 5 },
           accepted: { nextStepDueMin: 30 },
+          awaiting_guest: { responseDueMin: 30 },
           inspected: { nextStepDueMin: 60 },
           processing: { nextStepDueMin: 240 },
           ready: { nextStepDueMin: 30 },
         },
         notificationRules: {
-          events: ['laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status_changed', 'laundry_order.payment.paid', 'laundry_order.payment.partial', 'laundry_order.payment.needs_review', 'laundry_order.payment.refund_due', 'laundry_order.pickup_overdue', 'laundry_order.overdue'],
+          events: ['laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status_changed', 'laundry_order.payment.paid', 'laundry_order.payment.partial', 'laundry_order.payment.needs_review', 'laundry_order.payment.refund_due', 'laundry_order.revision_pending', 'laundry_order.revision_rejected', 'laundry_order.guest_confirm_overdue', 'laundry_order.incident_reported', 'laundry_order.pickup_overdue', 'laundry_order.overdue'],
           channels: ['telegram'],
           escalation: { overdueMin: 10 },
         },
@@ -1918,7 +1922,7 @@ export class HotelService {
           optional: ['roomNumber', 'displayLabel'],
         },
         eventSchema: {
-          events: ['miniapp.ready', 'miniapp.error', 'laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status.updated', 'laundry_order.payment.paid', 'laundry_order.payment.partial', 'laundry_order.payment.room_charged', 'laundry_order.payment.refund_due', 'laundry_order.payment.refunded', 'laundry_order.payment.needs_review', 'laundry_order.completed', 'laundry_order.pickup_overdue', 'laundry_order.overdue'],
+          events: ['miniapp.ready', 'miniapp.error', 'laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status.updated', 'laundry_order.payment.paid', 'laundry_order.payment.partial', 'laundry_order.payment.room_charged', 'laundry_order.payment.refund_due', 'laundry_order.payment.refunded', 'laundry_order.payment.needs_review', 'laundry_order.revised', 'laundry_order.revision_pending', 'laundry_order.revision_accepted', 'laundry_order.revision_rejected', 'laundry_order.guest_confirm_overdue', 'laundry_order.incident_reported', 'laundry_order.incident_resolved', 'laundry_order.completed', 'laundry_order.pickup_overdue', 'laundry_order.overdue'],
         },
         inboxMapping: {
           source: 'laundry_orders',

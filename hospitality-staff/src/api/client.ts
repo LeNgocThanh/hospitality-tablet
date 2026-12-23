@@ -473,6 +473,20 @@ export const staffApi = {
     api.post(`/v1/staff/me/restaurant/dining-sessions/${id}/close`, data),
   updateLaundryOrderStatus: (id: string, data: { hotelSlug?: string; status: string; note?: string }) =>
     api.patch(`/v1/staff/me/laundry-orders/${id}/status`, data),
+  // Đợt 2c: kiểm đồ, ảnh tình trạng, báo sự cố
+  laundryCatalog: (params: { hotelSlug?: string }) =>
+    api.get<{ categories: any[]; items: any[]; prices: any[] }>('/v1/staff/me/laundry/catalog', { params }),
+  getLaundryOrder: (id: string, params: { hotelSlug?: string }) =>
+    api.get<Record<string, any>>(`/v1/staff/me/laundry/orders/${id}`, { params }),
+  inspectLaundryOrder: (id: string, data: { lines: any[]; note?: string }, params: { hotelSlug?: string }) =>
+    api.post<{ outcome: 'applied' | 'pending_guest'; total: number; order: Record<string, any> }>(`/v1/staff/me/laundry/orders/${id}/inspection`, data, { params }),
+  reportLaundryIncident: (id: string, data: { lineId?: string; type: string; affectedQuantity?: number; description?: string; photos?: any[] }, params: { hotelSlug?: string }) =>
+    api.post(`/v1/staff/me/laundry/orders/${id}/incidents`, data, { params }),
+  uploadLaundryMedia: (file: File, params: { hotelSlug?: string }) => {
+    const form = new FormData();
+    form.append('file', file);
+    return api.post<Record<string, any>>('/v1/staff/me/laundry/media/upload', form, { params });
+  },
   updateTransportRequestStatus: (id: string, data: { hotelSlug?: string; status: string; note?: string }) =>
     api.patch(`/v1/staff/me/transport-requests/${id}/status`, data),
   transportPartners: (params?: { hotelSlug?: string }) =>

@@ -1,9 +1,11 @@
 export const SERVICE_STATUSES = ['submitted', 'acknowledged', 'processing', 'sent', 'completed', 'cancelled', 'failed'];
 export const ORDER_STATUSES = ['submitted', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'];
+/** Trạng thái staff chọn tay; `awaiting_guest` do hệ thống đặt sau kiểm đồ (đợt 2c). */
 export const LAUNDRY_STATUSES = ['submitted', 'accepted', 'inspected', 'processing', 'ready', 'delivered', 'completed', 'cancelled'];
 export const LAUNDRY_STATUS_LABEL: Record<string, string> = {
   submitted: 'Mới gửi',
   accepted: 'Đã nhận yêu cầu',
+  awaiting_guest: 'Chờ khách xác nhận giá',
   inspected: 'Đã lấy & kiểm đồ',
   processing: 'Đang giặt',
   ready: 'Giặt xong',

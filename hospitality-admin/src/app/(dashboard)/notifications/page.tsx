@@ -59,6 +59,13 @@ const eventOptions = [
   'laundry_order.payment.voided',
   'laundry_order.pickup_overdue',
   'laundry_order.overdue',
+  'laundry_order.revised',
+  'laundry_order.revision_pending',
+  'laundry_order.revision_accepted',
+  'laundry_order.revision_rejected',
+  'laundry_order.guest_confirm_overdue',
+  'laundry_order.incident_reported',
+  'laundry_order.incident_resolved',
 ];
 
 const emptyRuleForm = {

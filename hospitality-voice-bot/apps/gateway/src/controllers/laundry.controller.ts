@@ -24,6 +24,7 @@ import {
   LAUNDRY_MAX_ORDER_LINES,
   LAUNDRY_ORDERABLE_SERVICE_TYPES,
   LaundryGuestActor,
+  LaundryInspectionService,
   LaundryService,
   LaundryServiceType,
   listPickupSlots,
@@ -54,6 +55,8 @@ class CreateLaundryOrderDto {
   @IsOptional() @IsDateString() pickupSlotStart?: string;
   /** Giặt nhanh (phụ phí % theo cấu hình khách sạn). */
   @IsOptional() @IsBoolean() express?: boolean;
+  /** Đồng ý để khách sạn tự điều chỉnh giá trong phạm vi `catalog.ordering.priceAdjust` sau kiểm đồ (Q32). */
+  @IsOptional() @IsBoolean() acceptPriceAdjust?: boolean;
   /** Ghi vào phòng, trả lúc checkout (chỉ khi key gắn phòng, xem `catalog.ordering.roomCharge`). */
   @IsOptional() @IsIn(['pay_on_delivery', 'room_charge']) paymentPreference?: 'pay_on_delivery' | 'room_charge';
   @IsOptional() @IsString() @MaxLength(1000) note?: string;
@@ -88,7 +91,43 @@ export class LaundryController {
     private readonly hotels: HotelService,
     private readonly vietqr: VietqrService,
     private readonly notifications: NotificationsService,
+    private readonly inspection: LaundryInspectionService,
   ) {}
+
+  @Post('orders/:id/revision/accept')
+  @GuestScope('miniapp:laundry:create')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Khách đồng ý giá mới sau kiểm đồ (Q32)' })
+  async acceptRevision(@Param('id') id: string, @Headers('x-guest-token') guestToken: string | undefined, @Request() req: any) {
+    await this.laundry.getGuestOrder(req.user.hotelId, id, this.guestActor(req, guestToken));
+    await this.inspection.acceptRevision(req.user.hotelId, id, 'guest');
+    const order = await this.laundry.getGuestOrder(req.user.hotelId, id, this.guestActor(req, guestToken));
+    this.notifications.notifyLaundryOrderEvent({
+      eventType: 'laundry_order.revision_accepted',
+      order,
+      status: order.status,
+      previousStatus: 'awaiting_guest',
+      actor: { source: 'guest', apiKeyId: req.user?.keyId, label: req.user?.keyLabel },
+    }).catch(() => {});
+    return order;
+  }
+
+  @Post('orders/:id/revision/reject')
+  @GuestScope('miniapp:laundry:create')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Khách không đồng ý giá mới: báo staff gọi khách' })
+  async rejectRevision(@Param('id') id: string, @Body() dto: CancelLaundryOrderDto, @Headers('x-guest-token') guestToken: string | undefined, @Request() req: any) {
+    await this.laundry.getGuestOrder(req.user.hotelId, id, this.guestActor(req, guestToken));
+    await this.inspection.rejectRevision(req.user.hotelId, id, { reason: dto.reason, actor: 'guest' });
+    const order = await this.laundry.getGuestOrder(req.user.hotelId, id, this.guestActor(req, guestToken));
+    this.notifications.notifyLaundryOrderEvent({
+      eventType: 'laundry_order.revision_rejected',
+      order,
+      status: order.status,
+      actor: { source: 'guest', apiKeyId: req.user?.keyId, label: req.user?.keyLabel },
+    }).catch(() => {});
+    return order;
+  }
 
   @GuestScope('miniapp:laundry:read')
   @Get('catalog')
@@ -110,6 +149,8 @@ export class LaundryController {
         billing: { serviceChargePercent: billing.serviceChargePercent, vatPercent: billing.vatPercent, pricesIncludeVat: billing.pricesIncludeVat },
         /** Ghi vào phòng chỉ khi key gắn phòng (phòng đã xác thực). */
         roomCharge: { available: policy.roomCharge.enabled && this.roomBound(req) },
+        /** Phạm vi khách sạn được tự điều chỉnh giá sau kiểm đồ (Q32); 0 = không dùng. */
+        priceAdjust: settings.priceAdjust,
       },
     };
   }
@@ -215,7 +256,7 @@ export class LaundryController {
         apiKeyContext: context,
         actor: req.user?.keyLabel ?? 'guest',
       },
-    }, { express: dto.express === true, pickupSlot, settings, timeZone, now, billing, paymentPreference: dto.paymentPreference });
+    }, { express: dto.express === true, pickupSlot, settings, timeZone, now, billing, paymentPreference: dto.paymentPreference, acceptPriceAdjust: dto.acceptPriceAdjust === true });
     this.notifications.notifyLaundryOrderEvent({
       eventType: 'laundry_order.submitted',
       order,

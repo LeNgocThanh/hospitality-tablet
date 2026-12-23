@@ -1137,6 +1137,7 @@ export default function HotelDetailPage() {
                   {([
                     ['slotDays', 'Khách chọn trước tối đa (ngày)', 'Mặc định 2'],
                     ['pickupDueMinutes', 'Không chọn giờ: lấy đồ trong (phút)', 'Mặc định 30'],
+                    ['guestConfirmMinutes', 'Chờ khách xác nhận giá mới (phút)', 'Mặc định 30'],
                   ] as const).map(([key, label, placeholder]) => (
                     <div key={key} className="space-y-1.5">
                       <Label>{label}</Label>
@@ -1185,6 +1186,34 @@ export default function HotelDetailPage() {
                     />
                     Báo trễ lấy đồ / quá hạn trả
                   </label>
+                </div>
+                <div className="space-y-3 rounded-lg border border-indigo-100 bg-white/70 p-3">
+                  <Label>Kiểm đồ &amp; bồi thường</Label>
+                  <div className="grid grid-cols-3 gap-3">
+                    {([
+                      ['priceAdjust', 'percent', 'Tự điều chỉnh giá tới (%)', '10'],
+                      ['priceAdjust', 'amount', 'Hoặc tối đa (VND, 0 = không dùng)', '0'],
+                      ['compensation', 'maxMultiple', 'Trần bồi thường (× giá giặt)', '10'],
+                    ] as const).map(([group, key, label, placeholder]) => (
+                      <div key={`${group}.${key}`} className="space-y-1.5">
+                        <Label>{label}</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          placeholder={placeholder}
+                          value={(settings.laundry as any)?.[group]?.[key] ?? ''}
+                          onChange={e => setSettings(s => ({
+                            ...s,
+                            laundry: {
+                              ...(s.laundry ?? {}),
+                              [group]: { ...((s.laundry as any)?.[group] ?? {}), [key]: e.target.value === '' ? undefined : Number(e.target.value) },
+                            },
+                          }))}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  <FieldHint text="Sau khi kiểm đồ, nếu tổng mới không vượt tổng khách khai cộng phạm vi trên (đặt cả % và số tiền thì lấy mức nhỏ hơn) và khách đã tick đồng ý lúc đặt, giá mới áp dụng ngay; vượt thì order chờ khách xác nhận trên mini-app, quá thời gian chờ thì báo staff gọi khách. Bồi thường vượt trần (bội số × đơn giá món × số món) cần quản lý." />
                 </div>
                 <FieldHint text="Giặt thường: đồ lấy trước giờ chốt được trả trong ngày vào giờ trả, sau giờ chốt trả ngày hôm sau; giặt khô cộng thêm số ngày ở trên. Giặt nhanh: trả sau số giờ cấu hình kể từ cuối khung lấy đồ. Phụ phí và hạn trả được chụp vào order lúc khách đặt." />
                 <div className="space-y-3 rounded-lg border border-indigo-100 bg-white/70 p-3">

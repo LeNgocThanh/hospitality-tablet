@@ -4,8 +4,9 @@ import { hotelApi, laundryApi } from '@/api/client';
 import type { Hotel, LocalizedText } from '@/types';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Empty, Input, Label, Select, Spinner, Toast } from '@/components/ui';
 import { BarChart3, CreditCard, Plus, RefreshCw, Save, Trash2, WashingMachine } from 'lucide-react';
+import { IncidentsTab, INSPECTABLE_STATUSES, InspectionPanel, ReportIncidentForm } from './inspection';
 
-type Tab = 'catalog' | 'orders' | 'bills' | 'reports';
+type Tab = 'catalog' | 'orders' | 'bills' | 'incidents' | 'reports';
 type LaundryCategory = { id: string; key: string; name: LocalizedText; priority?: number; enabled?: boolean };
 type LaundryItem = { id: string; sku: string; categoryId?: string; name: LocalizedText; enabled?: boolean; available?: boolean };
 type LaundryPrice = { id: string; itemId: string; serviceType: string; price: string; currency: string; enabled?: boolean };
@@ -34,6 +35,8 @@ type LaundryOrder = {
   currency: string;
   createdAt: string;
   metadata?: Record<string, any>;
+  /** Đề xuất giá mới chờ khách xác nhận (đợt 2c). */
+  pendingRevision?: { totals?: { total: number }; rejectedAt?: string; rejectReason?: string; expiresAt?: string } | null;
 };
 /** Một dòng sổ giao dịch (đợt 2b). */
 type LedgerRow = { id: string; kind: string; amount: string; currency: string; method: string; reference?: string; note?: string; actor?: string; createdAt: string; metadata?: Record<string, any> };
@@ -46,7 +49,7 @@ type LaundryReport = {
   serviceChargeTotal?: number;
   refundDueAmount?: number;
   roomChargeOpen?: number;
-  money?: { collected: number; refunded: number; netCollected: number; adjustments: number; roomCharged: number; roomSettled: number; byMethod: Record<string, number> };
+  money?: { collected: number; refunded: number; netCollected: number; adjustments: number; roomCharged: number; roomSettled: number; compensationPaid?: number; byMethod: Record<string, number> };
   byStatus: Record<string, number>;
   byPaymentStatus: Record<string, number>;
   itemSales: Array<{ itemId: string; name: LocalizedText; quantity: number; revenue: number }>;
@@ -78,6 +81,7 @@ const LEGACY_SERVICE_LABEL: Record<string, string> = { express: 'Nhanh (kiểu c
 const ORDER_STATUSES = [
   { value: 'submitted', label: 'Mới gửi' },
   { value: 'accepted', label: 'Đã nhận yêu cầu' },
+  { value: 'awaiting_guest', label: 'Chờ khách xác nhận giá' },
   { value: 'inspected', label: 'Đã lấy & kiểm đồ' },
   { value: 'processing', label: 'Đang giặt' },
   { value: 'ready', label: 'Giặt xong' },
@@ -86,10 +90,15 @@ const ORDER_STATUSES = [
   { value: 'cancelled', label: 'Đã hủy' },
 ];
 
-/** Trạng thái chỉ đi tiến (được nhảy bước); huỷ khi chưa kết thúc. Khớp luật backend. */
+/**
+ * Trạng thái chỉ đi tiến (được nhảy bước); huỷ khi chưa kết thúc. Khớp luật backend.
+ * "Chờ khách xác nhận" do hệ thống đặt sau kiểm đồ: chỉ thoát bằng khách đồng ý, kiểm lại hoặc huỷ.
+ */
 function orderStatusOptions(current: string) {
   if (['completed', 'cancelled'].includes(current)) return ORDER_STATUSES.filter(status => status.value === current);
-  const sequence = ORDER_STATUSES.filter(status => status.value !== 'cancelled');
+  const cancelled = ORDER_STATUSES.find(status => status.value === 'cancelled')!;
+  if (current === 'awaiting_guest') return [ORDER_STATUSES.find(status => status.value === current)!, cancelled];
+  const sequence = ORDER_STATUSES.filter(status => !['cancelled', 'awaiting_guest'].includes(status.value));
   const index = sequence.findIndex(status => status.value === current);
   const next = index < 0 ? sequence : sequence.slice(index);
   return [...next, ORDER_STATUSES.find(status => status.value === 'cancelled')!];
@@ -122,6 +131,7 @@ const LEDGER_KIND_LABEL: Record<string, string> = {
   room_charge: 'Ghi vào phòng',
   room_settlement: 'Thu khoản ghi phòng',
   room_charge_void: 'Huỷ ghi phòng',
+  compensation: 'Bồi thường',
 };
 
 const METHOD_LABEL: Record<string, string> = { cash: 'Tiền mặt', bank_transfer: 'Chuyển khoản', card: 'Thẻ', qr: 'QR', room: 'Phòng', other: 'Khác', room_charge: 'Ghi nợ phòng' };
@@ -221,6 +231,8 @@ export default function LaundryPage() {
   const [categoryForm, setCategoryForm] = useState({ key: '', nameVi: '', nameEn: '' });
   const [itemForm, setItemForm] = useState({ sku: '', categoryId: '', nameVi: '', nameEn: '' });
   const [priceForm, setPriceForm] = useState({ itemId: '', serviceType: 'wash', price: '' });
+  const [inspecting, setInspecting] = useState<string | null>(null);
+  const [reporting, setReporting] = useState<LaundryOrder | null>(null);
 
   const categoryById = useMemo(() => new Map(categories.map(item => [item.id, item])), [categories]);
   const itemById = useMemo(() => new Map(items.map(item => [item.id, item])), [items]);
@@ -450,6 +462,7 @@ export default function LaundryPage() {
         <TabButton active={tab === 'catalog'} onClick={() => setTab('catalog')}>Catalog & Giá</TabButton>
         <TabButton active={tab === 'orders'} onClick={() => setTab('orders')}>Orders</TabButton>
         <TabButton active={tab === 'bills'} onClick={() => setTab('bills')}>Bills</TabButton>
+        <TabButton active={tab === 'incidents'} onClick={() => setTab('incidents')}>Sự cố</TabButton>
         <TabButton active={tab === 'reports'} onClick={() => setTab('reports')}>Báo cáo</TabButton>
       </div>
 
@@ -476,14 +489,39 @@ export default function LaundryPage() {
             />
           )}
           {tab === 'orders' && (
-            <OrdersTab
-              orders={orders}
-              filter={orderFilter}
-              onFilter={setOrderFilter}
-              onReload={reloadOrders}
-              onStatus={updateOrderStatus}
-            />
+            <div className="space-y-4">
+              {inspecting ? (
+                <InspectionPanel
+                  hotelSlug={hotelSlug}
+                  orderId={inspecting}
+                  items={items}
+                  prices={prices}
+                  onClose={() => setInspecting(null)}
+                  onError={msg => setToast({ msg, type: 'error' })}
+                  onDone={async msg => { setInspecting(null); setToast({ msg, type: 'success' }); await loadData(); }}
+                />
+              ) : null}
+              {reporting ? (
+                <ReportIncidentForm
+                  hotelSlug={hotelSlug}
+                  order={reporting}
+                  onClose={() => setReporting(null)}
+                  onError={msg => setToast({ msg, type: 'error' })}
+                  onDone={msg => { setReporting(null); setToast({ msg, type: 'success' }); }}
+                />
+              ) : null}
+              <OrdersTab
+                orders={orders}
+                filter={orderFilter}
+                onFilter={setOrderFilter}
+                onReload={reloadOrders}
+                onStatus={updateOrderStatus}
+                onInspect={order => { setReporting(null); setInspecting(order.id); }}
+                onReportIncident={order => { setInspecting(null); setReporting(order); }}
+              />
+            </div>
           )}
+          {tab === 'incidents' && <IncidentsTab hotelSlug={hotelSlug} onToast={(msg, type) => setToast({ msg, type })} />}
           {tab === 'bills' && (
             <BillsTab
               bills={bills}
@@ -612,12 +650,14 @@ function CatalogTab(props: {
   );
 }
 
-function OrdersTab({ orders, filter, onFilter, onReload, onStatus }: {
+function OrdersTab({ orders, filter, onFilter, onReload, onStatus, onInspect, onReportIncident }: {
   orders: LaundryOrder[];
   filter: { status: string; from: string; to: string };
   onFilter: (filter: { status: string; from: string; to: string }) => void;
   onReload: () => void;
   onStatus: (order: LaundryOrder, status: string) => void;
+  onInspect: (order: LaundryOrder) => void;
+  onReportIncident: (order: LaundryOrder) => void;
 }) {
   return (
     <Card>
@@ -651,11 +691,23 @@ function OrdersTab({ orders, filter, onFilter, onReload, onStatus }: {
               {order.express && Number(order.expressSurcharge ?? 0) > 0 ? <p className="text-xs text-gray-500">gồm phụ phí {money(order.expressSurcharge ?? 0, order.currency)}</p> : null}
             </div>,
             <Badge key="payment" variant={paymentVariant(order.paymentStatus)}>{paymentLabel(order.paymentStatus)}</Badge>,
-            <div key="status" className="flex items-center gap-2">
-              <Badge variant="info">{statusLabel(order.status)}</Badge>
-              <Select value={order.status} onChange={e => onStatus(order, e.target.value)} className="w-40">
-                {orderStatusOptions(order.status).map(status => <option key={status.value} value={status.value}>{status.label}</option>)}
-              </Select>
+            <div key="status" className="space-y-2">
+              <div className="flex items-center gap-2">
+                <Badge variant={order.status === 'awaiting_guest' ? 'warning' : 'info'}>{statusLabel(order.status)}</Badge>
+                <Select value={order.status} onChange={e => onStatus(order, e.target.value)} className="w-40">
+                  {orderStatusOptions(order.status).map(status => <option key={status.value} value={status.value}>{status.label}</option>)}
+                </Select>
+              </div>
+              {order.pendingRevision ? (
+                <p className="text-xs text-amber-700">
+                  Giá mới {money(order.pendingRevision.totals?.total ?? 0, order.currency)}
+                  {order.pendingRevision.rejectedAt ? ` · khách không đồng ý${order.pendingRevision.rejectReason ? `: ${order.pendingRevision.rejectReason}` : ''}, cần gọi khách` : ' · chờ khách'}
+                </p>
+              ) : null}
+              <div className="flex gap-2">
+                {INSPECTABLE_STATUSES.includes(order.status) ? <Button size="sm" variant="outline" onClick={() => onInspect(order)}>Kiểm đồ</Button> : null}
+                {order.status !== 'cancelled' ? <Button size="sm" variant="ghost" onClick={() => onReportIncident(order)}>Báo sự cố</Button> : null}
+              </div>
             </div>,
           ])}
         />
@@ -818,6 +870,7 @@ function ReportsTab({ report, filter, onFilter, onReload }: {
             <Metric title="Cần hoàn (order huỷ)" value={money(report?.refundDueAmount ?? 0)} tone="amber" />
             <Metric title="VAT" value={money(report?.vatTotal ?? 0)} />
             <Metric title="Phí phục vụ" value={money(report?.serviceChargeTotal ?? 0)} />
+            <Metric title="Đã bồi thường (chi ra)" value={money(report?.money?.compensationPaid ?? 0)} />
           </div>
         </CardContent>
       </Card>

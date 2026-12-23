@@ -38,6 +38,7 @@ import {
   LaundryOrder,
   LaundryOrderLine,
   LaundryStatusLog,
+  LaundryIncident,
 } from '@app/laundry';
 import {
   TransportModule,
@@ -95,6 +96,8 @@ import { VietqrWebhookController } from './controllers/vietqr-webhook.controller
 import { VietqrPaymentWebhookService } from './controllers/vietqr-payment-webhook.service';
 import { RestaurantIdleTableService } from './controllers/restaurant-idle-table.service';
 import { LaundrySlaService } from './controllers/laundry-sla.service';
+import { LaundryInspectionFacade } from './controllers/laundry-inspection.facade';
+import { StaffLaundryController } from './controllers/staff-laundry.controller';
 import { SignageController } from './controllers/signage.controller';
 import { SignageAdminController } from './admin/signage-admin.controller';
 import { ConversationRealtimeGateway } from './controllers/conversation-realtime.gateway';
@@ -133,7 +136,7 @@ import { BotQualityService } from './bot-quality/bot-quality.service';
           Hotel, ApiKey, LiveApiRuleEntity, ServiceRegistry, ServiceCatalog, StatusCatalog, DepartmentCatalog, MiniAppCatalog, HotelDepartment, ServiceSubmission, ServiceSubmissionEvent,
           Conversation, ConversationSession, ConversationSurvey, Webhook, WebhookDelivery, Scenario, ScenarioVersion,
           FoodCategory, FoodItem, FoodMenu, FoodMenuEntry, RestaurantTable, FoodOrder, FoodOrderItem, FoodOrderStatusLog, FoodPromotionRule, DiningSession, DiningPayment, DiningSessionEvent, ServicePayment,
-          LaundryCategory, LaundryItem, LaundryPrice, LaundryOrder, LaundryOrderLine, LaundryStatusLog,
+          LaundryCategory, LaundryItem, LaundryPrice, LaundryOrder, LaundryOrderLine, LaundryStatusLog, LaundryIncident,
           TransportPartner, TransportRequest, TransportRequestEvent,
           MaintenanceCategory, MaintenanceTicket, MaintenanceTicketEvent, MaintenanceKnowledgeCase, MaintenanceKnowledgePublication,
           LostFoundCase, LostFoundTask, LostFoundEvent, LostFoundStorageLocation,
@@ -157,7 +160,7 @@ import { BotQualityService } from './bot-quality/bot-quality.service';
     TypeOrmModule.forFeature([StaffAvailabilitySetting, StaffAvailabilityOverride, StaffAvailabilityEvent, StaffAttendanceRecord, HotelUserMembership, IdentityUser, ServiceSubmission, FoodOrder, LaundryOrder, TransportRequest, MaintenanceTicket, BotTestCase]),
     AuthModule, IdentityModule, NotificationsModule,
   ],
-  controllers: [VoiceChatController, AdminController, ScenarioController, RestaurantAdminController, LaundryAdminController, RoomChargesAdminController, TransportAdminController, MaintenanceAdminController, LostFoundAdminController, ExpenseAdminController, RestaurantController, LaundryController, VietqrWebhookController, SignageController, SignageAdminController, TransportController, MaintenanceController, LostFoundController, StaffController, StaffQuickReportController, MonitorController],
+  controllers: [VoiceChatController, AdminController, ScenarioController, RestaurantAdminController, LaundryAdminController, RoomChargesAdminController, TransportAdminController, MaintenanceAdminController, LostFoundAdminController, ExpenseAdminController, RestaurantController, LaundryController, VietqrWebhookController, SignageController, SignageAdminController, TransportController, MaintenanceController, LostFoundController, StaffController, StaffLaundryController, StaffQuickReportController, MonitorController],
   providers: [
     OrchestratorService,
     LifecycleService,
@@ -165,6 +168,7 @@ import { BotQualityService } from './bot-quality/bot-quality.service';
     VietqrPaymentWebhookService,
     RestaurantIdleTableService,
     LaundrySlaService,
+    LaundryInspectionFacade,
     ConversationRealtimeGateway,
     RoutingTestService,
     StaffAvailabilityService,

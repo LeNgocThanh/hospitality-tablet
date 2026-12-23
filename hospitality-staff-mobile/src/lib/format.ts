@@ -33,6 +33,7 @@ export function statusLabel(status: string) {
     served: 'Đã phục vụ',
     acknowledged: 'Đã nhận',
     processing: 'Đang xử lý',
+    awaiting_guest: 'Chờ khách xác nhận giá',
     inspected: 'Đã lấy & kiểm đồ',
     delivered: 'Đã trả đồ',
     preparing: 'Đang chuẩn bị',

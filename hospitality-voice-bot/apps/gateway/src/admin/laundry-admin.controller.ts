@@ -1,16 +1,25 @@
-import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, Request, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, Request, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { IsBoolean, IsIn, IsNumber, IsOptional, IsPositive, IsString, IsUUID, MaxLength } from 'class-validator';
 import { Type } from 'class-transformer';
 import { BILLING_PERMISSIONS, normalizeHotelBillingPolicy, SERVICE_MONEY_METHODS, ServicePaymentMethod } from '@app/billing';
 import { HotelService } from '@app/hotel';
-import { ApprovalLimit, LAUNDRY_ORDER_STATUSES, LAUNDRY_ORDERABLE_SERVICE_TYPES, LAUNDRY_PAYMENT_STATUSES, LaundryOrderStatus, LaundryPaymentStatus, LaundryService, LaundryServiceType } from '@app/laundry';
+import { ApprovalLimit, LAUNDRY_INCIDENT_STATUSES, LAUNDRY_MANUAL_STATUSES, LAUNDRY_ORDERABLE_SERVICE_TYPES, LaundryIncidentStatus, LaundryInspectionService, LAUNDRY_PAYMENT_STATUSES, LaundryOrderStatus, LaundryPaymentStatus, LaundryService, LaundryServiceType } from '@app/laundry';
 import { VietqrService } from '@app/vietqr';
 import { PaymentTransactionStatus } from '@app/vietqr/entities/payment-transaction.entity';
 import { JwtAuthGuard } from '../auth/auth.guard';
 import { PermissionGuard, RequirePermissions } from '../identity/permission.guard';
 import { buildAuditActor, buildAuditActorLabel } from './audit-actor';
 import { NotificationsService } from '../notifications/notifications.service';
+import { uploadToCloudinary } from '../common/cloudinary-upload';
+import {
+  CreateLaundryIncidentDto,
+  LaundryInspectionDto,
+  LaundryInspectionFacade,
+  ResolveLaundryIncidentDto,
+  UpdateLaundryIncidentDto,
+} from '../controllers/laundry-inspection.facade';
 
 class LaundryCategoryDto {
   @IsString() key: string;
@@ -46,7 +55,8 @@ class LaundryPriceDto {
 
 class UpdateLaundryOrderStatusDto {
   @IsString()
-  @IsIn(LAUNDRY_ORDER_STATUSES)
+  // `awaiting_guest` chỉ vào qua bước kiểm đồ (2c), không chọn tay.
+  @IsIn(LAUNDRY_MANUAL_STATUSES)
   status: LaundryOrderStatus;
   @IsOptional() @IsString() note?: string;
 }
@@ -94,7 +104,60 @@ export class LaundryAdminController {
     private readonly vietqr: VietqrService,
     private readonly notifications: NotificationsService,
     private readonly hotels: HotelService,
+    private readonly inspectionFacade: LaundryInspectionFacade,
+    private readonly inspection: LaundryInspectionService,
   ) {}
+
+  // ─── Kiểm đồ, sự cố, bồi thường (đợt 2c) ────────────────────────────────────
+
+  @Post('orders/:id/inspection')
+  @RequirePermissions('miniapp:laundry:status:update')
+  @ApiOperation({ summary: 'Kiểm đồ: sửa dòng, tình trạng/ảnh; vượt phạm vi giá thì chờ khách xác nhận' })
+  inspectOrder(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: LaundryInspectionDto, @Request() req: any) {
+    return this.inspectionFacade.inspect(slug, id, dto, buildAuditActorLabel(req.user), buildAuditActor(req.user));
+  }
+
+  @Post('media/upload')
+  @RequirePermissions('miniapp:laundry:status:update')
+  @HttpCode(HttpStatus.OK)
+  @UseInterceptors(FileInterceptor('file'))
+  @ApiOperation({ summary: 'Upload ảnh tình trạng đồ / sự cố giặt là' })
+  uploadMedia(@Param('slug') slug: string, @UploadedFile() file: Express.Multer.File) {
+    return uploadToCloudinary(file, { hotelId: slug, kind: 'laundry' });
+  }
+
+  @Get('incidents')
+  @ApiOperation({ summary: 'Biên bản sự cố giặt là' })
+  listIncidents(@Param('slug') slug: string, @Query('orderId') orderId?: string, @Query('status') status?: LaundryIncidentStatus) {
+    const filter = status && LAUNDRY_INCIDENT_STATUSES.includes(status) ? status : undefined;
+    return this.inspection.listIncidents(slug, { orderId: orderId || undefined, status: filter });
+  }
+
+  @Post('orders/:id/incidents')
+  @RequirePermissions('miniapp:laundry:status:update')
+  @ApiOperation({ summary: 'Lập biên bản sự cố (hư hỏng/thất lạc)' })
+  createIncident(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: CreateLaundryIncidentDto, @Request() req: any) {
+    return this.inspectionFacade.createIncident(slug, id, dto, buildAuditActorLabel(req.user), buildAuditActor(req.user));
+  }
+
+  @Patch('incidents/:id')
+  @RequirePermissions('miniapp:laundry:status:update')
+  @ApiOperation({ summary: 'Cập nhật biên bản sự cố (đang xử lý / bỏ qua / thêm ảnh, ghi chú)' })
+  updateIncident(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: UpdateLaundryIncidentDto, @Request() req: any) {
+    return this.inspectionFacade.updateIncident(slug, id, dto, buildAuditActorLabel(req.user));
+  }
+
+  @Post('incidents/:id/resolve')
+  @RequirePermissions('miniapp:laundry:payment:update')
+  @ApiOperation({ summary: 'Giải quyết sự cố, có thể kèm bồi thường (ghi vào sổ)' })
+  async resolveIncident(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: ResolveLaundryIncidentDto, @Request() req: any) {
+    const incident = await this.inspectionFacade.resolveIncident(slug, id, dto, buildAuditActorLabel(req.user), threshold => laundryApprovalLimit(req.user, threshold));
+    if (incident) {
+      const order = await this.laundry.getOrder(slug, incident.orderId);
+      this.notifications.notifyLaundryOrderEvent({ eventType: 'laundry_order.incident_resolved', order, status: order.status, actor: buildAuditActor(req.user) }).catch(() => {});
+    }
+    return incident;
+  }
 
   @Get('categories')
   @ApiOperation({ summary: 'Danh sách nhóm đồ giặt là' })

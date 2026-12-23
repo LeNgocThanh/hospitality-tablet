@@ -139,6 +139,7 @@ export function summarizeLedgerRows(rows: Array<Pick<ServicePayment, 'kind' | 'a
   let roomCharged = 0;
   let roomSettled = 0;
   let roomVoided = 0;
+  let compensationPaid = 0;
   for (const row of rows) {
     const amount = Number(row.amount ?? 0);
     if (row.kind === 'payment' || row.kind === 'room_settlement') {
@@ -151,6 +152,11 @@ export function summarizeLedgerRows(rows: Array<Pick<ServicePayment, 'kind' | 'a
     } else if (row.kind === 'adjustment') adjustments += amount;
     else if (row.kind === 'room_charge') roomCharged += amount;
     else if (row.kind === 'room_charge_void') roomVoided += -amount;
+    else if (row.kind === 'compensation') {
+      // Tiền chi ra khỏi két: trừ vào phương thức để đối soát, không trừ doanh thu.
+      compensationPaid += -amount;
+      byMethod[row.method] = (byMethod[row.method] ?? 0) + amount;
+    }
   }
   const r = (value: number) => roundMoney(value, currency);
   return {
@@ -161,6 +167,7 @@ export function summarizeLedgerRows(rows: Array<Pick<ServicePayment, 'kind' | 'a
     roomCharged: r(roomCharged),
     roomSettled: r(roomSettled),
     roomVoided: r(roomVoided),
+    compensationPaid: r(compensationPaid),
     byMethod: Object.fromEntries(Object.entries(byMethod).map(([key, value]) => [key, r(value)])),
   };
 }

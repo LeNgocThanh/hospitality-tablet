@@ -71,6 +71,16 @@ export interface LaundryOrder {
   promisedAt?: string;
   createdAt?: string;
   updatedAt?: string;
+  metadata?: Record<string, any>;
+  /** Giá mới sau kiểm đồ, chờ khách đồng ý (đợt 2c). */
+  pendingRevision?: {
+    lines?: Array<{ lineId?: string; itemSnapshot?: Record<string, any>; quantity: number; lineTotal: number; condition?: LaundryCondition | null }>;
+    totals?: { total: number };
+    previousTotal?: number;
+    note?: string;
+    expiresAt?: string;
+    rejectedAt?: string;
+  } | null;
   /** Trả về lúc tạo order; gửi lại qua header `X-Guest-Token` để xem/huỷ/thanh toán order này. */
   guestAccessToken?: string;
   lines?: Array<{
@@ -78,7 +88,14 @@ export interface LaundryOrder {
     itemSnapshot?: Record<string, any>;
     quantity: number;
     lineTotal: string;
+    condition?: LaundryCondition | null;
   }>;
+}
+
+export interface LaundryCondition {
+  tags?: string[];
+  note?: string;
+  photos?: Array<{ url: string; type?: string }>;
 }
 
 export interface LaundryVietqrPayment {
@@ -117,6 +134,8 @@ export interface LaundryOrdering {
   billing?: { serviceChargePercent: number; vatPercent: number; pricesIncludeVat: boolean };
   /** Ghi vào phòng chỉ có khi thiết bị gắn phòng. */
   roomCharge?: { available: boolean };
+  /** Phạm vi khách sạn được tự điều chỉnh giá sau kiểm đồ; 0 = không dùng. */
+  priceAdjust?: { percent: number; amount: number };
 }
 
 export const laundryApi = {
@@ -129,4 +148,8 @@ export const laundryApi = {
     api.get<LaundryVietqrPayment>(`/v1/laundry/orders/${id}/vietqr`, { headers: guestHeaders(guestToken) }),
   cancelOrder: (id: string, data: { reason?: string }, guestToken?: string) =>
     api.patch<LaundryOrder>(`/v1/laundry/orders/${id}/cancel`, data, { headers: guestHeaders(guestToken) }),
+  acceptRevision: (id: string, guestToken?: string) =>
+    api.post<LaundryOrder>(`/v1/laundry/orders/${id}/revision/accept`, {}, { headers: guestHeaders(guestToken) }),
+  rejectRevision: (id: string, data: { reason?: string }, guestToken?: string) =>
+    api.post<LaundryOrder>(`/v1/laundry/orders/${id}/revision/reject`, data, { headers: guestHeaders(guestToken) }),
 };

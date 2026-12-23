@@ -82,6 +82,8 @@ export type CreateLaundryOrderOptions = {
   billing?: BillingSnapshot;
   /** Khách chọn ghi vào phòng; chỉ nhận khi phòng đã xác thực. */
   paymentPreference?: LaundryPaymentPreference;
+  /** Khách đồng ý phạm vi tự điều chỉnh giá sau kiểm đồ (Q32); không gửi = không đồng ý. */
+  acceptPriceAdjust?: boolean;
   timeZone?: string;
   now?: Date;
 };
@@ -123,10 +125,14 @@ function guestPaymentView(row: ServicePayment) {
   return { id: row.id, kind: row.kind, amount: row.amount, currency: row.currency, method: row.method, createdAt: row.createdAt };
 }
 
-/** Chỉ đi tiến (được nhảy bước); huỷ được từ trạng thái chưa kết thúc. */
+/**
+ * Chỉ đi tiến (được nhảy bước); huỷ được từ trạng thái chưa kết thúc.
+ * `awaiting_guest` (2c) chỉ vào/ra qua bước kiểm đồ và xác nhận của khách; đổi tay chỉ được huỷ.
+ */
 export function canTransitionLaundryStatus(from: LaundryOrderStatus, to: LaundryOrderStatus) {
   if (LAUNDRY_TERMINAL_STATUSES.includes(from)) return false;
   if (to === 'cancelled') return true;
+  if (to === 'awaiting_guest' || from === 'awaiting_guest') return false;
   const fromIndex = LAUNDRY_ORDER_STATUS_SEQUENCE.indexOf(from);
   const toIndex = LAUNDRY_ORDER_STATUS_SEQUENCE.indexOf(to);
   return fromIndex >= 0 && toIndex > fromIndex;
@@ -413,6 +419,13 @@ export class LaundryService implements OnModuleInit {
           ...(data.metadata ?? {}),
           snapshotVersion: 3,
           paymentPreference: options.paymentPreference ?? 'pay_on_delivery',
+          // Q32: mốc so sánh khi kiểm đồ và phạm vi khách đã đồng ý, chụp lúc đặt.
+          declaredTotal: bill.total.toFixed(2),
+          priceAdjustConsent: {
+            accepted: options.acceptPriceAdjust === true,
+            percent: settings.priceAdjust.percent,
+            amount: settings.priceAdjust.amount,
+          },
           expressSurchargePercent: express ? settings.express.surchargePercent : undefined,
           pickupSlotSelected: Boolean(options.pickupSlot),
           itemCount: builtLines.reduce((sum, line) => sum + line.quantity, 0),
@@ -550,7 +563,8 @@ export class LaundryService implements OnModuleInit {
   // ─── Thu tiền qua sổ giao dịch (đợt 2b) ────────────────────────────────────
 
   /** Khoá dòng order, đọc sổ của order trong cùng transaction. */
-  private withLockedOrder<T>(hotelId: string, id: string, fn: (manager: EntityManager, order: LaundryOrder, rows: ServicePayment[]) => Promise<T>) {
+  /** Dùng chung với bước kiểm đồ/sự cố (`LaundryInspectionService`). */
+  withLockedOrder<T>(hotelId: string, id: string, fn: (manager: EntityManager, order: LaundryOrder, rows: ServicePayment[]) => Promise<T>) {
     return this.orderRepo.manager.transaction(async manager => {
       const order = await manager.getRepository(LaundryOrder).findOne({ where: { id, hotelId }, lock: { mode: 'pessimistic_write' } });
       if (!order) throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
@@ -559,12 +573,12 @@ export class LaundryService implements OnModuleInit {
     });
   }
 
-  private summarize(order: LaundryOrder, rows: Array<Pick<ServicePayment, 'kind' | 'amount'>>): LedgerSummary {
+  summarize(order: LaundryOrder, rows: Array<Pick<ServicePayment, 'kind' | 'amount'>>): LedgerSummary {
     return summarizeLedger({ total: order.total, cancelled: order.status === 'cancelled', currency: order.currency, rows });
   }
 
   /** Tính lại số dư từ sổ, lưu vào order và ghi log khi trạng thái thanh toán đổi. */
-  private async applyLedgerState(manager: EntityManager, order: LaundryOrder, options: { actor?: string; note?: string; last?: ServicePayment; silent?: boolean } = {}) {
+  async applyLedgerState(manager: EntityManager, order: LaundryOrder, options: { actor?: string; note?: string; last?: ServicePayment; silent?: boolean } = {}) {
     const rows = await this.ledger.listForTarget(order.hotelId, LEDGER_TARGET, order.id, manager);
     const summary = this.summarize(order, rows);
     const previous = order.paymentStatus ?? 'unpaid';
@@ -593,7 +607,7 @@ export class LaundryService implements OnModuleInit {
     return { summary, previousPaymentStatus: previous };
   }
 
-  private rowBase(order: LaundryOrder) {
+  rowBase(order: LaundryOrder) {
     return { hotelId: order.hotelId, targetType: LEDGER_TARGET, targetId: order.id, targetCode: order.orderCode, roomNumber: order.roomNumber, currency: order.currency };
   }
 
@@ -782,7 +796,7 @@ export class LaundryService implements OnModuleInit {
 
   async listStaffOrdersInbox(hotelId: string, query: { statusGroup?: 'active' | 'ended' | 'all'; limit?: number } = {}) {
     const statusGroup = query.statusGroup ?? 'active';
-    const activeStatuses: LaundryOrderStatus[] = ['submitted', 'accepted', 'inspected', 'processing', 'ready', 'delivered'];
+    const activeStatuses: LaundryOrderStatus[] = ['submitted', 'accepted', 'awaiting_guest', 'inspected', 'processing', 'ready', 'delivered'];
     const endedStatuses: LaundryOrderStatus[] = ['completed', 'cancelled'];
     const qb = this.orderRepo.createQueryBuilder('order').where('order.hotelId = :hotelId', { hotelId });
     if (statusGroup === 'active') qb.andWhere('order.status IN (:...statuses)', { statuses: activeStatuses });
@@ -938,12 +952,21 @@ export class LaundryService implements OnModuleInit {
   /** Order quá hạn trả mà chưa trả đồ, chưa cảnh báo. */
   listDeliveryOverdueOrders(now: Date, limit = 100) {
     return this.orderRepo.createQueryBuilder('order')
-      .where('order.status IN (:...statuses)', { statuses: ['submitted', 'accepted', 'inspected', 'processing', 'ready'] })
+      .where('order.status IN (:...statuses)', { statuses: ['submitted', 'accepted', 'awaiting_guest', 'inspected', 'processing', 'ready'] })
       .andWhere('order.promisedAt IS NOT NULL AND order.promisedAt < :now', { now })
       .andWhere("(order.metadata ->> 'deliveryOverdueWarnedAt') IS NULL")
       .orderBy('order.promisedAt', 'ASC')
       .limit(limit)
       .getMany();
+  }
+
+  orderQuery() {
+    return this.orderRepo.createQueryBuilder('order');
+  }
+
+  /** Cập nhật vài cột mà không đổi `updatedAt` (cờ đã cảnh báo…). */
+  async patchOrderQuietly(order: LaundryOrder, patch: Partial<LaundryOrder>) {
+    await this.orderRepo.update({ id: order.id, hotelId: order.hotelId }, { ...patch, updatedAt: order.updatedAt } as any);
   }
 
   /** Đánh dấu đã cảnh báo, không đổi `updatedAt` (để không đẩy order lên đầu danh sách). */

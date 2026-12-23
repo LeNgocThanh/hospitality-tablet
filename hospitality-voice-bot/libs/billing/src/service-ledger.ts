@@ -19,6 +19,8 @@ export type LedgerSummary = {
   /** Khoản ghi phòng còn chờ thu. */
   roomChargeOpen: number;
   adjustmentTotal: number;
+  /** Tiền khách sạn bồi thường cho khách (đợt 2c), không tính vào trạng thái thanh toán. */
+  compensationTotal: number;
   /** Số khách phải trả (đơn huỷ: 0). */
   due: number;
   remaining: number;
@@ -54,7 +56,7 @@ export function summarizeLedger(input: { total: string | number; cancelled?: boo
   } else {
     status = roomChargeOpen > EPS ? 'room_charged' : 'paid';
   }
-  return { paidTotal, refundedTotal: roundMoney(-refunds, currency), roomChargeOpen, adjustmentTotal, due, remaining, overpaid, status };
+  return { paidTotal, refundedTotal: roundMoney(-refunds, currency), roomChargeOpen, adjustmentTotal, compensationTotal: roundMoney(-sum('compensation'), currency), due, remaining, overpaid, status };
 }
 
 /** Còn tiền/khoản ghi phòng của khách trên đơn (huỷ đơn phải xử lý trước). */
