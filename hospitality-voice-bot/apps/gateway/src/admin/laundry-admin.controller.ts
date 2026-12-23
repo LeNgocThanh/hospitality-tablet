@@ -1,11 +1,11 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, Request, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { IsBoolean, IsIn, IsNumber, IsOptional, IsPositive, IsString, IsUUID, MaxLength } from 'class-validator';
+import { IsBoolean, IsIn, IsNumber, IsOptional, IsPositive, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
 import { Type } from 'class-transformer';
 import { BILLING_PERMISSIONS, normalizeHotelBillingPolicy, SERVICE_MONEY_METHODS, ServicePaymentMethod } from '@app/billing';
 import { HotelService } from '@app/hotel';
-import { ApprovalLimit, LAUNDRY_INCIDENT_STATUSES, LAUNDRY_MANUAL_STATUSES, LAUNDRY_ORDERABLE_SERVICE_TYPES, LaundryIncidentStatus, LaundryInspectionService, LAUNDRY_PAYMENT_STATUSES, LaundryOrderStatus, LaundryPaymentStatus, LaundryService, LaundryServiceType } from '@app/laundry';
+import { ApprovalLimit, LAUNDRY_PRICE_UNITS, LaundryPriceUnit, signLaundryPublicQr, normalizeLaundrySettings, LAUNDRY_INCIDENT_STATUSES, LAUNDRY_MANUAL_STATUSES, LAUNDRY_ORDERABLE_SERVICE_TYPES, LaundryIncidentStatus, LaundryInspectionService, LAUNDRY_PAYMENT_STATUSES, LaundryOrderStatus, LaundryPaymentStatus, LaundryService, LaundryServiceType } from '@app/laundry';
 import { VietqrService } from '@app/vietqr';
 import { PaymentTransactionStatus } from '@app/vietqr/entities/payment-transaction.entity';
 import { JwtAuthGuard } from '../auth/auth.guard';
@@ -48,6 +48,10 @@ class LaundryPriceDto {
   @IsIn(LAUNDRY_ORDERABLE_SERVICE_TYPES)
   serviceType: LaundryServiceType;
   @IsOptional() price?: string | number;
+  /** Theo món (mặc định) hoặc theo kg (Q31, đợt 2d). */
+  @IsOptional() @IsIn(LAUNDRY_PRICE_UNITS) unit?: LaundryPriceUnit;
+  /** Số kg tối thiểu tính tiền (chỉ giá theo kg); null = bỏ mức tối thiểu. */
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(100) minWeightKg?: number | null;
   @IsOptional() @IsString() currency?: string;
   @IsOptional() enabled?: boolean;
   @IsOptional() metadata?: Record<string, any>;
@@ -115,6 +119,28 @@ export class LaundryAdminController {
   @ApiOperation({ summary: 'Kiểm đồ: sửa dòng, tình trạng/ảnh; vượt phạm vi giá thì chờ khách xác nhận' })
   inspectOrder(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: LaundryInspectionDto, @Request() req: any) {
     return this.inspectionFacade.inspect(slug, id, dto, buildAuditActorLabel(req.user), buildAuditActor(req.user));
+  }
+
+  // ─── QR khách ngoài (Q39, đợt 2d) ──────────────────────────────────────────
+
+  @Get('public-qr')
+  @RequirePermissions('miniapp:laundry:manage')
+  @ApiOperation({ summary: 'Tham số QR công khai cho khách ngoài (không chứa API key)' })
+  async publicQr(@Param('slug') slug: string) {
+    const hotel = await this.hotels.findBySlug(slug);
+    const external = normalizeLaundrySettings(hotel.settings?.laundry).externalGuests;
+    return { hotelId: hotel.slug, v: external.qrVersion, sig: signLaundryPublicQr(hotel.slug, external.qrVersion), enabled: external.enabled };
+  }
+
+  @Post('public-qr/rotate')
+  @RequirePermissions('miniapp:laundry:manage')
+  @ApiOperation({ summary: 'Đổi QR khách ngoài: mọi QR đã in trước đó hết hiệu lực' })
+  async rotatePublicQr(@Param('slug') slug: string) {
+    const hotel = await this.hotels.findBySlug(slug);
+    const external = normalizeLaundrySettings(hotel.settings?.laundry).externalGuests;
+    const version = external.qrVersion + 1;
+    await this.hotels.updateSettings(slug, { laundry: { externalGuests: { qrVersion: version } } });
+    return { hotelId: hotel.slug, v: version, sig: signLaundryPublicQr(hotel.slug, version), enabled: external.enabled };
   }
 
   @Post('media/upload')
@@ -433,9 +459,12 @@ export class LaundryAdminController {
   }
 
   private pricePayload(dto: LaundryPriceDto) {
+    const unit = dto.unit;
     return {
       ...dto,
       price: dto.price !== undefined ? String(dto.price) : undefined,
+      // Giá theo món không có kg tối thiểu.
+      minWeightKg: unit === 'per_item' ? null : dto.minWeightKg === undefined ? undefined : dto.minWeightKg ? dto.minWeightKg.toFixed(1) : null,
     };
   }
 }

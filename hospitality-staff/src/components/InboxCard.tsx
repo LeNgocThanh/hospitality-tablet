@@ -695,9 +695,11 @@ export function InboxCard({
           )}
 
           {/* Giặt là: giặt nhanh, khung lấy đồ, hạn trả */}
-          {item.type === 'laundry_order' && (raw.express || raw.pickupTime || raw.promisedAt) && (
+          {item.type === 'laundry_order' && (raw.express || raw.pickupTime || raw.promisedAt || raw.metadata?.externalGuest || raw.metadata?.weightKg) && (
             <div className="flex flex-wrap gap-2 rounded-2xl border border-violet-100 bg-violet-50/60 p-3 text-xs font-semibold text-violet-900">
               {raw.express ? <span className="rounded-full bg-amber-500 px-2 py-0.5 text-white">Giặt nhanh</span> : null}
+              {raw.metadata?.externalGuest ? <span className="rounded-full bg-sky-600 px-2 py-0.5 text-white">Khách ngoài · {raw.guestPhone ?? ''}</span> : null}
+              {raw.metadata?.weightKg ? <span>{raw.metadata.weightKg} kg</span> : null}
               {raw.pickupTime ? <span>Lấy đồ: {raw.pickupTime}</span> : null}
               {raw.promisedAt ? (
                 <span className={new Date(raw.promisedAt).getTime() < Date.now() && !terminal && item.status !== 'delivered' ? 'text-red-600' : ''}>

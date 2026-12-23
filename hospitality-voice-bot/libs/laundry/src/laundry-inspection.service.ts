@@ -22,7 +22,7 @@ import {
 } from './entities/laundry.entity';
 import { allowedPriceIncrease, expressSurchargeAmount, LaundryOrderingSettings } from './laundry-schedule';
 import { ApprovalLimit, LaundryService, normalizeLaundryQuantity } from './laundry.service';
-import { LAUNDRY_MAX_ORDER_LINES } from './laundry-utils';
+import { LAUNDRY_MAX_ORDER_LINES, laundryLineAmount, normalizeLaundryWeight } from './laundry-utils';
 
 const MAX_PHOTOS = 10;
 
@@ -33,8 +33,10 @@ export type InspectionLineInput = {
   itemId?: string;
   /** Đổi loại giặt = chọn giá khác của cùng món. */
   priceId?: string;
-  /** 0 = khách không gửi món này. */
+  /** 0 = khách không gửi món này. Dòng theo kg: số túi. */
   quantity: number;
+  /** Dòng theo kg (đợt 2d): số kg cân thật. */
+  weightKg?: number;
   condition?: InspectionConditionInput;
 };
 
@@ -45,6 +47,8 @@ export type InspectionLinePlan = {
   priceId: string;
   serviceType: LaundryServiceType;
   quantity: number;
+  /** Chỉ dòng theo kg. */
+  weightKg?: number | null;
   unitPrice: number;
   lineTotal: number;
   itemSnapshot: Record<string, any>;
@@ -103,6 +107,20 @@ export function compensationCap(maxMultiple: number, order: Pick<LaundryOrder, '
   if (!(maxMultiple > 0)) return null;
   const base = line ? Number(line.unitPrice ?? 0) * Math.max(1, affectedQuantity) : Number(order.subtotal ?? 0);
   return roundMoney(maxMultiple * base);
+}
+
+/**
+ * Số kg của dòng sau kiểm (đợt 2d): dòng theo món → `null`; dòng theo kg → số staff cân,
+ * không nhập thì giữ số cũ; bỏ món (số lượng 0) không cần số kg.
+ */
+function weightFor(snapshot: Record<string, any>, input: unknown, previous: string | number | null | undefined, quantity: number) {
+  if (snapshot.unit !== 'per_kg') return null;
+  const weight = normalizeLaundryWeight(input ?? previous);
+  if (weight === null) {
+    if (quantity === 0) return null;
+    throw new BadRequestException('LAUNDRY_WEIGHT_REQUIRED');
+  }
+  return weight;
 }
 
 export type InspectOrderInput = {
@@ -169,7 +187,7 @@ export class LaundryInspectionService {
     for (const line of existing) {
       const row = requested.get(line.id);
       if (!row) {
-        plans.push({ lineId: line.id, itemId: line.itemId, priceId: line.priceId, serviceType: line.serviceType, quantity: line.quantity, unitPrice: Number(line.unitPrice), lineTotal: Number(line.lineTotal), itemSnapshot: line.itemSnapshot, condition: line.condition ?? null });
+        plans.push({ lineId: line.id, itemId: line.itemId, priceId: line.priceId, serviceType: line.serviceType, quantity: line.quantity, weightKg: line.weightKg == null ? null : Number(line.weightKg), unitPrice: Number(line.unitPrice), lineTotal: Number(line.lineTotal), itemSnapshot: line.itemSnapshot, condition: line.condition ?? null });
         continue;
       }
       const quantity = quantityOf(row.quantity);
@@ -183,10 +201,19 @@ export class LaundryInspectionService {
         unitPrice = resolved.unitPrice;
         priceId = resolved.price.id;
         serviceType = resolved.price.serviceType;
-        itemSnapshot = { ...line.itemSnapshot, serviceType, priceId, unitPrice: unitPrice.toFixed(2) };
+        itemSnapshot = {
+          ...line.itemSnapshot,
+          serviceType,
+          priceId,
+          unitPrice: unitPrice.toFixed(2),
+          unit: resolved.price.unit === 'per_kg' ? 'per_kg' : 'per_item',
+          minWeightKg: resolved.price.unit === 'per_kg' && resolved.price.minWeightKg ? Number(resolved.price.minWeightKg) : undefined,
+        };
       }
       const condition = row.condition ? normalizeCondition(row.condition, actor) : line.condition ?? null;
-      plans.push({ lineId: line.id, itemId: line.itemId, priceId, serviceType, quantity, unitPrice, lineTotal: roundMoney(quantity * unitPrice, order.currency), itemSnapshot, condition });
+      const weighed = weightFor(itemSnapshot, row.weightKg, line.weightKg, quantity);
+      const lineTotal = roundMoney(laundryLineAmount({ unit: itemSnapshot.unit, unitPrice, quantity, weightKg: weighed, minWeightKg: itemSnapshot.minWeightKg }).amount, order.currency);
+      plans.push({ lineId: line.id, itemId: line.itemId, priceId, serviceType, quantity, weightKg: weighed, unitPrice, lineTotal: quantity === 0 ? 0 : lineTotal, itemSnapshot, condition });
     }
     for (const row of input.filter(item => !item.lineId)) {
       const item = itemsById.get(row.itemId!);
@@ -194,14 +221,22 @@ export class LaundryInspectionService {
       const { price, unitPrice } = priceFor(item.id, row.priceId!);
       const quantity = quantityOf(row.quantity);
       if (quantity === 0) continue;
+      const unit = price.unit === 'per_kg' ? 'per_kg' : 'per_item';
+      const itemSnapshot = {
+        itemId: item.id, sku: item.sku, name: item.name, categoryId: item.categoryId, serviceType: price.serviceType, priceId: price.id,
+        unitPrice: unitPrice.toFixed(2), currency: price.currency, unit,
+        minWeightKg: unit === 'per_kg' && price.minWeightKg ? Number(price.minWeightKg) : undefined,
+      };
+      const weighed = weightFor(itemSnapshot, row.weightKg, null, quantity);
       plans.push({
         itemId: item.id,
         priceId: price.id,
         serviceType: price.serviceType,
         quantity,
+        weightKg: weighed,
         unitPrice,
-        lineTotal: roundMoney(quantity * unitPrice, order.currency),
-        itemSnapshot: { itemId: item.id, sku: item.sku, name: item.name, categoryId: item.categoryId, serviceType: price.serviceType, priceId: price.id, unitPrice: unitPrice.toFixed(2), currency: price.currency },
+        lineTotal: roundMoney(laundryLineAmount({ unit, unitPrice, quantity, weightKg: weighed, minWeightKg: itemSnapshot.minWeightKg }).amount, order.currency),
+        itemSnapshot,
         condition: normalizeCondition(row.condition, actor) ?? null,
       });
     }
@@ -217,12 +252,13 @@ export class LaundryInspectionService {
     for (const plan of plans) {
       const line = plan.lineId ? byId.get(plan.lineId) : undefined;
       if (line) {
-        const declared = line.metadata?.declared ?? { quantity: line.quantity, priceId: line.priceId, serviceType: line.serviceType, unitPrice: line.unitPrice, lineTotal: line.lineTotal };
+        const declared = line.metadata?.declared ?? { quantity: line.quantity, weightKg: line.weightKg == null ? undefined : Number(line.weightKg), priceId: line.priceId, serviceType: line.serviceType, unitPrice: line.unitPrice, lineTotal: line.lineTotal };
         await lineRepo.save({
           ...line,
           priceId: plan.priceId,
           serviceType: plan.serviceType,
           quantity: plan.quantity,
+          weightKg: plan.weightKg == null ? null : plan.weightKg.toFixed(1),
           unitPrice: plan.unitPrice.toFixed(2),
           lineTotal: plan.lineTotal.toFixed(2),
           itemSnapshot: plan.itemSnapshot,
@@ -237,6 +273,7 @@ export class LaundryInspectionService {
           priceId: plan.priceId,
           serviceType: plan.serviceType,
           quantity: plan.quantity,
+          weightKg: plan.weightKg == null ? null : plan.weightKg.toFixed(1),
           unitPrice: plan.unitPrice.toFixed(2),
           lineTotal: plan.lineTotal.toFixed(2),
           itemSnapshot: plan.itemSnapshot,

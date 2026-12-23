@@ -48,6 +48,8 @@ class InspectionLineDto {
   @IsOptional() @IsUUID() itemId?: string;
   @IsOptional() @IsUUID() priceId?: string;
   @Type(() => Number) @IsInt() @Min(0) @Max(99) quantity: number;
+  /** Dòng theo kg: số kg cân thật (đợt 2d). */
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0.1) @Max(100) weightKg?: number;
   @IsOptional() @ValidateNested() @Type(() => ConditionDto) condition?: ConditionDto;
 }
 

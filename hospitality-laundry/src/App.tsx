@@ -25,6 +25,8 @@ import {
   RUNTIME_SOURCE,
   RUNTIME_SOURCE_TABLET_LABEL,
   RUNTIME_TABLE_CODE,
+  OPENED_BY_PUBLIC_QR,
+  waitForPublicQr,
   type LaundryItem,
   type LaundryOrder,
   type LaundryOrdering,
@@ -33,7 +35,29 @@ import {
   laundryApi,
 } from './api/client';
 
-type CartLine = { key: string; item: LaundryItem; price: LaundryPrice; quantity: number; note?: string };
+/** Dòng theo kg: `quantity` = 1 túi, `weightKg` = số kg ước tính (staff cân lại lúc kiểm đồ). */
+type CartLine = { key: string; item: LaundryItem; price: LaundryPrice; quantity: number; weightKg?: number; note?: string };
+
+const WEIGHT_STEP = 0.5;
+const DEFAULT_WEIGHT_KG = 3;
+const MAX_WEIGHT_KG = 100;
+
+function isPerKg(price: LaundryPrice) {
+  return price.unit === 'per_kg';
+}
+
+/** Tiền ước tính một dòng như backend: theo kg tính max(kg, kg tối thiểu). */
+function lineAmount(line: CartLine) {
+  const unitPrice = Number(line.price.price);
+  if (!isPerKg(line.price)) return unitPrice * line.quantity;
+  return unitPrice * Math.max(line.weightKg ?? 0, Number(line.price.minWeightKg ?? 0) || 0);
+}
+
+function priceText(price: LaundryPrice) {
+  if (!isPerKg(price)) return money(price.price, price.currency);
+  const min = Number(price.minWeightKg ?? 0);
+  return `${money(price.price, price.currency)}/kg${min > 0 ? ` · tối thiểu ${min} kg` : ''}`;
+}
 type Toast = { type: 'success' | 'error'; message: string };
 type ViewMode = 'catalog' | 'history';
 type VietqrState = { loading?: boolean; error?: string; data?: LaundryVietqrPayment };
@@ -75,6 +99,11 @@ const ERROR_MESSAGE: Record<string, string> = {
   ROOM_CHARGE_NOT_AVAILABLE: 'Thiết bị này không ghi vào phòng được. Vui lòng chọn trả khi nhận đồ.',
   ROOM_NOT_VERIFIED: 'Thiết bị này không ghi vào phòng được. Vui lòng chọn trả khi nhận đồ.',
   LAUNDRY_NO_PENDING_REVISION: 'Giá này đã được xử lý. Vui lòng tải lại.',
+  LAUNDRY_WEIGHT_REQUIRED: 'Vui lòng nhập số kg ước tính.',
+  LAUNDRY_GUEST_NAME_REQUIRED: 'Vui lòng nhập tên.',
+  LAUNDRY_GUEST_PHONE_REQUIRED: 'Vui lòng nhập số điện thoại hợp lệ để khách sạn liên hệ.',
+  LAUNDRY_EXTERNAL_DISABLED: 'Khách sạn hiện không nhận giặt là cho khách ngoài.',
+  LAUNDRY_EXTERNAL_LIMIT_REACHED: 'Số điện thoại này đang có nhiều yêu cầu chưa xong. Vui lòng liên hệ lễ tân.',
 };
 
 /** Tình trạng đồ staff ghi lúc kiểm. */
@@ -233,7 +262,8 @@ export default function App() {
   }, [cart]);
 
   const totalQuantity = cart.reduce((sum, line) => sum + line.quantity, 0);
-  const subtotal = cart.reduce((sum, line) => sum + Number(line.price.price) * line.quantity, 0);
+  const subtotal = cart.reduce((sum, line) => sum + lineAmount(line), 0);
+  const externalGuest = ordering?.externalGuest === true;
   const expressOn = express && Boolean(ordering?.express.enabled);
   // Ước tính để khách xem trước; số chính xác do backend tính.
   const expressSurcharge = expressOn ? Math.round((subtotal * (ordering?.express.surchargePercent ?? 0)) / 100) : 0;
@@ -241,10 +271,23 @@ export default function App() {
   const total = bill.total;
   const roomChargeOn = chargeToRoom && Boolean(ordering?.roomCharge?.available);
 
+  /** Mở bằng QR khách ngoài mà QR hỏng/đã đổi/khách sạn tắt: hiện thông báo thay vì bảng giá. */
+  const [publicQrError, setPublicQrError] = useState('');
+
   useEffect(() => {
     postMiniAppEvent('miniapp.ready', { appKey: APP_KEY }, { refreshActivities: false });
-    loadCatalog();
-    refreshHistory(false);
+    (async () => {
+      if (OPENED_BY_PUBLIC_QR) {
+        const error = await waitForPublicQr();
+        if (error) {
+          setPublicQrError(error);
+          setLoading(false);
+          return;
+        }
+      }
+      loadCatalog();
+      refreshHistory(false);
+    })();
   }, []);
 
   function saveHistory(rows: LaundryOrder[]) {
@@ -297,9 +340,20 @@ export default function App() {
     const key = `${item.id}:${price.id}`;
     setCart(prev => {
       const existing = prev.find(line => line.key === key);
-      if (existing) return prev.map(line => line.key === key ? { ...line, quantity: Math.min(MAX_LINE_QUANTITY, line.quantity + 1) } : line);
-      return [...prev, { key, item, price, quantity: 1 }];
+      if (existing) {
+        // Gói theo kg: thêm lần nữa = thêm kg, không thêm dòng.
+        if (isPerKg(price)) return prev.map(line => line.key === key ? { ...line, weightKg: Math.min(MAX_WEIGHT_KG, (line.weightKg ?? 0) + WEIGHT_STEP) } : line);
+        return prev.map(line => line.key === key ? { ...line, quantity: Math.min(MAX_LINE_QUANTITY, line.quantity + 1) } : line);
+      }
+      const weightKg = isPerKg(price) ? Math.max(DEFAULT_WEIGHT_KG, Number(price.minWeightKg ?? 0) || 0) : undefined;
+      return [...prev, { key, item, price, quantity: 1, weightKg }];
     });
+  }
+
+  function changeWeight(key: string, delta: number) {
+    setCart(prev => prev
+      .map(line => line.key === key ? { ...line, weightKg: Math.min(MAX_WEIGHT_KG, Math.round(((line.weightKg ?? 0) + delta) * 10) / 10) } : line)
+      .filter(line => !isPerKg(line.price) || (line.weightKg ?? 0) > 0));
   }
 
   function changeQty(key: string, delta: number) {
@@ -314,12 +368,17 @@ export default function App() {
 
   async function submitOrder() {
     if (!cart.length) return;
+    // Khách ngoài: backend cũng kiểm, báo sớm để khách sửa ngay.
+    if (externalGuest && (!guestName.trim() || guestPhone.replace(/\D/g, '').length < 8)) {
+      setToast({ type: 'error', message: 'Vui lòng nhập tên và số điện thoại để khách sạn liên hệ khi đồ xong.' });
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await laundryApi.createOrder({
         guestName,
         guestPhone,
-        roomNumber,
+        roomNumber: externalGuest ? undefined : roomNumber,
         note,
         express: expressOn,
         pickupSlotStart: pickupSlotStart || undefined,
@@ -330,6 +389,7 @@ export default function App() {
           priceId: line.price.id,
           serviceType: line.price.serviceType,
           quantity: line.quantity,
+          weightKg: isPerKg(line.price) ? line.weightKg : undefined,
           note: line.note,
         })),
       });
@@ -499,7 +559,14 @@ export default function App() {
           </div>
         )}
 
-        {viewMode === 'history' ? (
+        {publicQrError ? (
+          <div className="rounded-3xl border border-amber-200 bg-amber-50 p-6 text-center text-sm text-amber-900 shadow-sm">
+            <WashingMachine className="mx-auto mb-3 h-8 w-8 text-amber-500" />
+            {publicQrError === 'LAUNDRY_EXTERNAL_DISABLED'
+              ? 'Khách sạn hiện không nhận giặt là cho khách ngoài. Vui lòng liên hệ lễ tân.'
+              : 'Mã QR này không còn dùng được. Vui lòng quét mã QR mới tại quầy lễ tân.'}
+          </div>
+        ) : viewMode === 'history' ? (
           <HistoryList orders={history} cancellingId={cancellingId} revisingId={revisingId} vietqrByOrderId={vietqrByOrderId} onCancel={cancelOrder} onVietqr={loadVietqr} onRevision={answerRevision} />
         ) : loading ? (
           <LoadingCard />
@@ -544,7 +611,7 @@ export default function App() {
                             <p className="font-semibold text-slate-900">{SERVICE_LABEL[price.serviceType] ?? price.serviceType}</p>
                             {selectedQty > 0 && <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-bold text-indigo-700">Đã chọn x{selectedQty}</span>}
                           </div>
-                          <p className="mt-0.5 text-sm text-slate-500">{money(price.price, price.currency)}</p>
+                          <p className="mt-0.5 text-sm text-slate-500">{priceText(price)}</p>
                         </div>
                         <Button
                           onClick={() => addToCart(item, price)}
@@ -591,6 +658,7 @@ export default function App() {
           submitting={submitting}
           onClose={() => setCartOpen(false)}
           onChangeQty={changeQty}
+          onChangeWeight={changeWeight}
           onRemove={removeLine}
           onGuestNameChange={setGuestName}
           onGuestPhoneChange={setGuestPhone}
@@ -679,6 +747,7 @@ function CartSheet({
   submitting,
   onClose,
   onChangeQty,
+  onChangeWeight,
   onRemove,
   onGuestNameChange,
   onGuestPhoneChange,
@@ -708,6 +777,7 @@ function CartSheet({
   submitting: boolean;
   onClose: () => void;
   onChangeQty: (key: string, delta: number) => void;
+  onChangeWeight: (key: string, delta: number) => void;
   onRemove: (key: string) => void;
   onGuestNameChange: (value: string) => void;
   onGuestPhoneChange: (value: string) => void;
@@ -741,20 +811,34 @@ function CartSheet({
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <p className="font-bold text-slate-900">{pickText(line.item.name)}</p>
-                    <p className="mt-1 text-sm text-slate-500">{SERVICE_LABEL[line.price.serviceType]} · {money(line.price.price, line.price.currency)}</p>
+                    <p className="mt-1 text-sm text-slate-500">{SERVICE_LABEL[line.price.serviceType]} · {priceText(line.price)}</p>
                   </div>
                   <Button onClick={() => onRemove(line.key)} variant="outline" size="icon" className="rounded-full text-red-500">
                     <Trash2 className="h-4 w-4" />
                   </Button>
                 </div>
-                <div className="mt-3 flex items-center justify-between">
-                  <span className="text-sm font-semibold text-slate-500">Số lượng</span>
-                  <div className="flex items-center gap-2">
-                    <Button onClick={() => onChangeQty(line.key, -1)} variant="outline" size="icon" className="rounded-full"><Minus className="h-4 w-4" /></Button>
-                    <span className="w-8 text-center font-bold">{line.quantity}</span>
-                    <Button onClick={() => onChangeQty(line.key, 1)} variant="outline" size="icon" className="rounded-full"><Plus className="h-4 w-4" /></Button>
+                {isPerKg(line.price) ? (
+                  <>
+                    <div className="mt-3 flex items-center justify-between">
+                      <span className="text-sm font-semibold text-slate-500">Số kg ước tính</span>
+                      <div className="flex items-center gap-2">
+                        <Button onClick={() => onChangeWeight(line.key, -WEIGHT_STEP)} variant="outline" size="icon" className="rounded-full"><Minus className="h-4 w-4" /></Button>
+                        <span className="w-14 text-center font-bold">{line.weightKg} kg</span>
+                        <Button onClick={() => onChangeWeight(line.key, WEIGHT_STEP)} variant="outline" size="icon" className="rounded-full"><Plus className="h-4 w-4" /></Button>
+                      </div>
+                    </div>
+                    <p className="mt-2 text-xs text-slate-500">Một túi giặt thường khoảng 3–5 kg. Khách sạn cân lại khi nhận đồ; giá theo số kg thật ({money(lineAmount(line), line.price.currency)} tạm tính).</p>
+                  </>
+                ) : (
+                  <div className="mt-3 flex items-center justify-between">
+                    <span className="text-sm font-semibold text-slate-500">Số lượng</span>
+                    <div className="flex items-center gap-2">
+                      <Button onClick={() => onChangeQty(line.key, -1)} variant="outline" size="icon" className="rounded-full"><Minus className="h-4 w-4" /></Button>
+                      <span className="w-8 text-center font-bold">{line.quantity}</span>
+                      <Button onClick={() => onChangeQty(line.key, 1)} variant="outline" size="icon" className="rounded-full"><Plus className="h-4 w-4" /></Button>
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             ))}
           </div>
@@ -765,11 +849,18 @@ function CartSheet({
               <h3 className="font-bold text-slate-950">Thông tin nhận đồ</h3>
             </div>
             <div className="grid gap-3">
-              <Input placeholder="Tên khách" value={guestName} onChange={e => onGuestNameChange(e.target.value)} />
-              <div className="grid grid-cols-2 gap-3">
-                <Input placeholder="Số điện thoại" value={guestPhone} onChange={e => onGuestPhoneChange(e.target.value)} />
-                <Input placeholder="Phòng" value={roomNumber} onChange={e => onRoomNumberChange(e.target.value)} />
-              </div>
+              <Input placeholder={ordering?.externalGuest ? 'Tên khách (bắt buộc)' : 'Tên khách'} value={guestName} onChange={e => onGuestNameChange(e.target.value)} />
+              {ordering?.externalGuest ? (
+                <>
+                  <Input type="tel" placeholder="Số điện thoại (bắt buộc)" value={guestPhone} onChange={e => onGuestPhoneChange(e.target.value)} />
+                  <p className="text-xs text-slate-500">Khách sạn gọi số này khi đồ xong. Anh/chị mang đồ tới lễ tân và thanh toán khi nhận đồ.</p>
+                </>
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  <Input placeholder="Số điện thoại" value={guestPhone} onChange={e => onGuestPhoneChange(e.target.value)} />
+                  <Input placeholder="Phòng" value={roomNumber} onChange={e => onRoomNumberChange(e.target.value)} />
+                </div>
+              )}
               <Textarea placeholder="Ghi chú: đồ dễ phai màu, cần giặt riêng..." value={note} onChange={e => onNoteChange(e.target.value)} />
             </div>
           </div>
@@ -778,14 +869,14 @@ function CartSheet({
             <div className="mt-5 rounded-3xl border border-slate-200 bg-white p-4 shadow-sm">
               <div className="mb-3 flex items-center gap-2">
                 <Clock3 className="h-5 w-5 text-indigo-600" />
-                <h3 className="font-bold text-slate-950">Giờ lấy đồ</h3>
+                <h3 className="font-bold text-slate-950">{ordering.externalGuest ? 'Giờ mang đồ tới quầy' : 'Giờ lấy đồ'}</h3>
               </div>
               <select
                 value={pickupSlotStart}
                 onChange={e => onPickupSlotChange(e.target.value)}
                 className="h-11 w-full rounded-2xl border border-slate-200 bg-white px-3 text-sm text-slate-900"
               >
-                <option value="">Lấy sớm nhất có thể</option>
+                <option value="">{ordering.externalGuest ? 'Mang tới ngay' : 'Lấy sớm nhất có thể'}</option>
                 {ordering.pickupSlots.map(slot => (
                   <option key={slot.start} value={slot.start}>{slotLabel(slot.start, slot.end, ordering.timeZone)}</option>
                 ))}
@@ -922,7 +1013,7 @@ function HistoryList({ orders, cancellingId, revisingId, vietqrByOrderId, onCanc
               {order.lines?.map(line => (
                 <div key={line.id} className="rounded-2xl border border-slate-100 px-3 py-2 text-sm">
                   <div className="flex items-start justify-between gap-3">
-                    <span className="font-semibold text-slate-900">{pickText(line.itemSnapshot?.name)} x{line.quantity}</span>
+                    <span className="font-semibold text-slate-900">{pickText(line.itemSnapshot?.name)} {line.weightKg ? `${Number(line.weightKg)} kg` : `x${line.quantity}`}</span>
                     <span className="shrink-0 text-slate-500">{money(line.lineTotal, order.currency)}</span>
                   </div>
                   {line.condition && (line.condition.tags?.length || line.condition.note) ? (
@@ -945,7 +1036,7 @@ function HistoryList({ orders, cancellingId, revisingId, vietqrByOrderId, onCanc
               <div className="space-y-1">
                 {(order.pendingRevision.lines ?? []).filter(line => line.quantity > 0).map((line, index) => (
                   <div key={line.lineId ?? index} className="flex justify-between gap-3 text-amber-900">
-                    <span>{pickText(line.itemSnapshot?.name)} x{line.quantity}</span>
+                    <span>{pickText(line.itemSnapshot?.name)} {line.weightKg ? `${line.weightKg} kg` : `x${line.quantity}`}</span>
                     <span>{money(line.lineTotal, order.currency)}</span>
                   </div>
                 ))}

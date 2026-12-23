@@ -3,13 +3,22 @@ import { useEffect, useMemo, useState } from 'react';
 import { hotelApi, laundryApi } from '@/api/client';
 import type { Hotel, LocalizedText } from '@/types';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Empty, Input, Label, Select, Spinner, Toast } from '@/components/ui';
-import { BarChart3, CreditCard, Plus, RefreshCw, Save, Trash2, WashingMachine } from 'lucide-react';
+import QRCode from 'qrcode';
+import { BarChart3, CreditCard, Plus, QrCode, RefreshCw, Save, Trash2, WashingMachine } from 'lucide-react';
 import { IncidentsTab, INSPECTABLE_STATUSES, InspectionPanel, ReportIncidentForm } from './inspection';
 
 type Tab = 'catalog' | 'orders' | 'bills' | 'incidents' | 'reports';
 type LaundryCategory = { id: string; key: string; name: LocalizedText; priority?: number; enabled?: boolean };
 type LaundryItem = { id: string; sku: string; categoryId?: string; name: LocalizedText; enabled?: boolean; available?: boolean };
-type LaundryPrice = { id: string; itemId: string; serviceType: string; price: string; currency: string; enabled?: boolean };
+type LaundryPrice = { id: string; itemId: string; serviceType: string; unit?: 'per_item' | 'per_kg'; minWeightKg?: string | null; price: string; currency: string; enabled?: boolean };
+
+/** URL mini-app giặt là in lên QR khách ngoài (đợt 2d). */
+const LAUNDRY_BASE_URL = process.env.NEXT_PUBLIC_LAUNDRY_URL || 'http://localhost:5176';
+
+function priceUnitLabel(price: Pick<LaundryPrice, 'unit' | 'minWeightKg'>) {
+  if (price.unit !== 'per_kg') return 'Theo món';
+  return Number(price.minWeightKg ?? 0) > 0 ? `Theo kg (tối thiểu ${Number(price.minWeightKg)} kg)` : 'Theo kg';
+}
 type LaundryOrder = {
   id: string;
   orderCode: string;
@@ -52,7 +61,7 @@ type LaundryReport = {
   money?: { collected: number; refunded: number; netCollected: number; adjustments: number; roomCharged: number; roomSettled: number; compensationPaid?: number; byMethod: Record<string, number> };
   byStatus: Record<string, number>;
   byPaymentStatus: Record<string, number>;
-  itemSales: Array<{ itemId: string; name: LocalizedText; quantity: number; revenue: number }>;
+  itemSales: Array<{ itemId: string; name: LocalizedText; quantity: number; weightKg?: number; revenue: number }>;
 };
 type PaymentTransaction = {
   id: string;
@@ -230,7 +239,7 @@ export default function LaundryPage() {
   const [reportFilter, setReportFilter] = useState({ from: '', to: '' });
   const [categoryForm, setCategoryForm] = useState({ key: '', nameVi: '', nameEn: '' });
   const [itemForm, setItemForm] = useState({ sku: '', categoryId: '', nameVi: '', nameEn: '' });
-  const [priceForm, setPriceForm] = useState({ itemId: '', serviceType: 'wash', price: '' });
+  const [priceForm, setPriceForm] = useState<PriceForm>({ itemId: '', serviceType: 'wash', price: '', unit: 'per_item', minWeightKg: '' });
   const [inspecting, setInspecting] = useState<string | null>(null);
   const [reporting, setReporting] = useState<LaundryOrder | null>(null);
 
@@ -333,9 +342,11 @@ export default function LaundryPage() {
         itemId: priceForm.itemId,
         serviceType: priceForm.serviceType,
         price: priceForm.price,
+        unit: priceForm.unit,
+        minWeightKg: priceForm.unit === 'per_kg' && priceForm.minWeightKg ? Number(priceForm.minWeightKg) : undefined,
         currency: 'VND',
       });
-      setPriceForm({ itemId: '', serviceType: 'wash', price: '' });
+      setPriceForm({ itemId: '', serviceType: 'wash', price: '', unit: 'per_item', minWeightKg: '' });
       await loadData();
       setToast({ msg: 'Đã lưu giá giặt là', type: 'success' });
     } catch {
@@ -488,6 +499,7 @@ export default function LaundryPage() {
               onRemove={remove}
             />
           )}
+          {tab === 'catalog' && <PublicQrCard hotelSlug={hotelSlug} onToast={(msg, type) => setToast({ msg, type })} />}
           {tab === 'orders' && (
             <div className="space-y-4">
               {inspecting ? (
@@ -557,11 +569,11 @@ function CatalogTab(props: {
   itemById: Map<string, LaundryItem>;
   categoryForm: { key: string; nameVi: string; nameEn: string };
   itemForm: { sku: string; categoryId: string; nameVi: string; nameEn: string };
-  priceForm: { itemId: string; serviceType: string; price: string };
+  priceForm: PriceForm;
   saving: boolean;
   onCategoryForm: (form: { key: string; nameVi: string; nameEn: string }) => void;
   onItemForm: (form: { sku: string; categoryId: string; nameVi: string; nameEn: string }) => void;
-  onPriceForm: (form: { itemId: string; serviceType: string; price: string }) => void;
+  onPriceForm: (form: PriceForm) => void;
   onCreateCategory: () => void;
   onCreateItem: () => void;
   onCreatePrice: () => void;
@@ -623,7 +635,7 @@ function CatalogTab(props: {
           <p className="text-xs text-gray-500">Giặt nhanh không nhập giá riêng: là phụ phí % trên giá thường, cấu hình ở Cài đặt khách sạn → Giặt là.</p>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-2 md:grid-cols-4">
+          <div className="grid gap-2 md:grid-cols-6">
             <Select value={priceForm.itemId} onChange={e => onPriceForm({ ...priceForm, itemId: e.target.value })}>
               <option value="">Chọn loại đồ</option>
               {items.map(item => <option key={item.id} value={item.id}>{pickText(item.name)}</option>)}
@@ -631,16 +643,24 @@ function CatalogTab(props: {
             <Select value={priceForm.serviceType} onChange={e => onPriceForm({ ...priceForm, serviceType: e.target.value })}>
               {SERVICE_TYPES.map(type => <option key={type.value} value={type.value}>{type.label}</option>)}
             </Select>
-            <Input placeholder="Giá" value={priceForm.price} onChange={e => onPriceForm({ ...priceForm, price: e.target.value })} />
+            <Select value={priceForm.unit} onChange={e => onPriceForm({ ...priceForm, unit: e.target.value as PriceForm['unit'] })}>
+              <option value="per_item">Theo món</option>
+              <option value="per_kg">Theo kg</option>
+            </Select>
+            <Input placeholder={priceForm.unit === 'per_kg' ? 'Giá / kg' : 'Giá / món'} value={priceForm.price} onChange={e => onPriceForm({ ...priceForm, price: e.target.value })} />
+            {priceForm.unit === 'per_kg'
+              ? <Input type="number" min={0} step={0.5} placeholder="Tối thiểu (kg)" value={priceForm.minWeightKg} onChange={e => onPriceForm({ ...priceForm, minWeightKg: e.target.value })} />
+              : <div />}
             <Button onClick={onCreatePrice} loading={saving}><Save className="h-4 w-4" /> Lưu giá</Button>
           </div>
           <DataTable
             empty="Chưa có bảng giá"
-            headers={['Loại đồ', 'Dịch vụ', 'Giá', '']}
+            headers={['Loại đồ', 'Dịch vụ', 'Đơn vị', 'Giá', '']}
             rows={prices.map(price => [
               pickText(itemById.get(price.itemId)?.name),
               SERVICE_TYPES.find(type => type.value === price.serviceType)?.label ?? LEGACY_SERVICE_LABEL[price.serviceType] ?? price.serviceType,
-              money(price.price, price.currency),
+              priceUnitLabel(price),
+              `${money(price.price, price.currency)}${price.unit === 'per_kg' ? ' / kg' : ''}`,
               <Button key={price.id} variant="ghost" size="icon" onClick={() => onRemove('price', price.id)}><Trash2 className="h-4 w-4 text-red-500" /></Button>,
             ])}
           />
@@ -679,6 +699,8 @@ function OrdersTab({ orders, filter, onFilter, onReload, onStatus, onInspect, on
             <div key="code">
               <p className="font-semibold">{order.orderCode}</p>
               {order.express ? <Badge variant="warning">Giặt nhanh</Badge> : null}
+              {order.metadata?.externalGuest ? <Badge variant="info" className="ml-1">Khách ngoài</Badge> : null}
+              {order.metadata?.weightKg ? <p className="text-xs text-gray-500">{order.metadata.weightKg} kg</p> : null}
             </div>,
             <div key="guest">{order.guestName || 'Khách'}{order.roomNumber ? <p className="text-xs text-gray-500">Phòng {order.roomNumber}</p> : null}</div>,
             <div key="time" className="text-sm">
@@ -886,16 +908,84 @@ function ReportsTab({ report, filter, onFilter, onReload }: {
         <CardContent>
           <DataTable
             empty="Chưa có dữ liệu bán hàng"
-            headers={['Loại đồ', 'Số lượng', 'Doanh thu']}
+            headers={['Loại đồ', 'Số lượng', 'Số kg', 'Doanh thu']}
             rows={(report?.itemSales ?? []).map(item => [
               pickText(item.name),
               item.quantity,
+              item.weightKg ? `${item.weightKg} kg` : '—',
               money(item.revenue),
             ])}
           />
         </CardContent>
       </Card>
     </div>
+  );
+}
+
+type PriceForm = { itemId: string; serviceType: string; price: string; unit: 'per_item' | 'per_kg'; minWeightKg: string };
+
+/**
+ * QR khách ngoài (Q39, đợt 2d): một QR cho cả khách sạn, chỉ chứa hotel + version + chữ ký.
+ * Bật/tắt khách ngoài ở Cài đặt khách sạn → Giặt là.
+ */
+function PublicQrCard({ hotelSlug, onToast }: { hotelSlug: string; onToast: (msg: string, type?: 'success' | 'error') => void }) {
+  const [qr, setQr] = useState<{ url: string; dataUrl: string; enabled: boolean } | null>(null);
+
+  async function show(link: { hotelId: string; v: number; sig: string; enabled: boolean }) {
+    const url = new URL(LAUNDRY_BASE_URL, window.location.href);
+    url.searchParams.set('hotelId', link.hotelId);
+    url.searchParams.set('v', String(link.v));
+    url.searchParams.set('sig', link.sig);
+    const dataUrl = await QRCode.toDataURL(url.toString(), { width: 720, margin: 2, errorCorrectionLevel: 'M' });
+    setQr({ url: url.toString(), dataUrl, enabled: link.enabled });
+  }
+
+  async function open() {
+    try {
+      const res = await laundryApi.getPublicQr(hotelSlug);
+      await show(res.data);
+    } catch {
+      onToast('Không tạo được QR khách ngoài', 'error');
+    }
+  }
+
+  async function rotate() {
+    if (!confirm('Đổi QR khách ngoài? Mọi QR đã in sẽ hết hiệu lực, cần in lại.')) return;
+    try {
+      const res = await laundryApi.rotatePublicQr(hotelSlug);
+      await show(res.data);
+      onToast('Đã đổi QR. Hãy in lại QR mới.', 'success');
+    } catch {
+      onToast('Không đổi được QR', 'error');
+    }
+  }
+
+  return (
+    <Card className="mt-6">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><QrCode className="h-5 w-5" /> QR khách ngoài</CardTitle>
+        <p className="text-xs text-gray-500">Cho khách không ở khách sạn đặt giặt là (đặt ở quầy, sảnh). Khách phải nhập tên và số điện thoại, không ghi vào phòng. Bật/tắt ở Cài đặt khách sạn → Giặt là.</p>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={open}><QrCode className="h-4 w-4" /> Xem QR</Button>
+          <Button variant="ghost" onClick={rotate}>Đổi QR</Button>
+        </div>
+        {qr ? (
+          <div className="flex flex-wrap items-start gap-4">
+            <img src={qr.dataUrl} alt="QR khách ngoài" className="h-48 w-48 rounded-xl border" />
+            <div className="space-y-2 text-sm">
+              {!qr.enabled ? <Badge variant="warning">Đang tắt khách ngoài: quét QR sẽ báo không nhận</Badge> : <Badge variant="success">Đang nhận khách ngoài</Badge>}
+              <p className="break-all text-xs text-gray-500">{qr.url}</p>
+              <div className="flex gap-2">
+                <Button size="sm" variant="outline" onClick={() => { navigator.clipboard?.writeText(qr.url); onToast('Đã copy URL', 'success'); }}>Copy URL</Button>
+                <Button size="sm" variant="outline" onClick={() => { const a = document.createElement('a'); a.href = qr.dataUrl; a.download = `qr-giat-la-${hotelSlug}.png`; a.click(); }}>Tải ảnh QR</Button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </CardContent>
+    </Card>
   );
 }
 

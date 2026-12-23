@@ -27,6 +27,9 @@ export const LAUNDRY_TERMINAL_STATUSES: LaundryOrderStatus[] = ['completed', 'ca
  */
 export type LaundryServiceType = 'wash' | 'dry_clean' | 'iron' | 'wash_iron' | 'express';
 export const LAUNDRY_ORDERABLE_SERVICE_TYPES: LaundryServiceType[] = ['wash', 'dry_clean', 'iron', 'wash_iron'];
+/** Đơn vị tính tiền của giá (Q31, đợt 2d): theo món (mặc định) hoặc theo kg. */
+export type LaundryPriceUnit = 'per_item' | 'per_kg';
+export const LAUNDRY_PRICE_UNITS: LaundryPriceUnit[] = ['per_item', 'per_kg'];
 /** Tính từ sổ giao dịch (đợt 2b), xem `summarizeLedger`. */
 export type LaundryPaymentStatus = LedgerPaymentStatus;
 export const LAUNDRY_PAYMENT_STATUSES: LaundryPaymentStatus[] = ['unpaid', 'partial', 'paid', 'room_charged', 'refund_due', 'refunded', 'voided'];
@@ -133,6 +136,14 @@ export class LaundryPrice {
 
   @Column({ type: 'varchar', default: 'VND' })
   currency: string;
+
+  /** `per_kg`: tiền dòng = max(số kg, `minWeightKg`) × giá (đợt 2d). */
+  @Column({ type: 'varchar', default: 'per_item' })
+  unit: LaundryPriceUnit;
+
+  /** Số kg tối thiểu tính tiền cho giá theo kg; trống = không có mức tối thiểu. */
+  @Column({ type: 'numeric', precision: 8, scale: 1, nullable: true })
+  minWeightKg?: string | null;
 
   /** Không còn dùng từ đợt 2a (giặt nhanh = phụ phí % cấp order). Giữ cột cho dữ liệu cũ. */
   @Column({ default: false })
@@ -294,8 +305,13 @@ export class LaundryOrderLine {
   @Column({ type: 'jsonb', default: '{}' })
   itemSnapshot: Record<string, any>;
 
+  /** Dòng theo món: số món. Dòng theo kg: số túi. */
   @Column({ type: 'int', default: 1 })
   quantity: number;
+
+  /** Dòng theo kg (đợt 2d): số kg (khách ước tính, staff cân lại lúc kiểm đồ). */
+  @Column({ type: 'numeric', precision: 8, scale: 1, nullable: true })
+  weightKg?: string | null;
 
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   unitPrice: string;

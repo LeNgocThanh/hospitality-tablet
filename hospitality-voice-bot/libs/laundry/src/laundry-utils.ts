@@ -29,6 +29,60 @@ export function legacyLaundryOrderCode(code: string) {
   return `${LAUNDRY_CODE_PREFIX}-${code.slice(LAUNDRY_CODE_PREFIX.length)}`;
 }
 
+export const LAUNDRY_MIN_WEIGHT_KG = 0.1;
+export const LAUNDRY_MAX_WEIGHT_KG = 100;
+
+/** Số kg hợp lệ, làm tròn 0,1 kg; sai thì `null`. */
+export function normalizeLaundryWeight(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const num = Math.round(Number(value) * 10) / 10;
+  if (!Number.isFinite(num) || num < LAUNDRY_MIN_WEIGHT_KG || num > LAUNDRY_MAX_WEIGHT_KG) return null;
+  return num;
+}
+
+/**
+ * Tiền một dòng (Q31): theo món = số món × giá; theo kg = max(số kg, kg tối thiểu) × giá.
+ * Chưa làm tròn theo tiền tệ (bên gọi làm tròn).
+ */
+export function laundryLineAmount(input: { unit?: string | null; unitPrice: number; quantity: number; weightKg?: number | null; minWeightKg?: number | string | null }) {
+  if (input.unit === 'per_kg') {
+    const weight = Number(input.weightKg ?? 0);
+    const billed = Math.max(weight, Number(input.minWeightKg ?? 0) || 0);
+    return { amount: billed * input.unitPrice, billedWeightKg: Math.round(billed * 10) / 10 };
+  }
+  return { amount: input.quantity * input.unitPrice, billedWeightKg: null };
+}
+
+function publicQrSecret() {
+  const secret = process.env.LAUNDRY_QR_SECRET || process.env.TABLE_QR_SECRET || process.env.GUEST_TOKEN_SECRET || process.env.JWT_SECRET;
+  if (!secret) throw new Error('LAUNDRY_QR_SECRET_MISSING');
+  return secret;
+}
+
+/**
+ * Chữ ký QR công khai cho khách ngoài (Q39, đợt 2d): chỉ `hotel + version`, không chứa API key.
+ * Tăng `externalGuests.qrVersion` thì mọi QR đã in hết hiệu lực.
+ */
+export function signLaundryPublicQr(hotelId: string, version: number) {
+  return createHmac('sha256', publicQrSecret()).update(`laundry-public-qr:${hotelId}:${version}`).digest('base64url').slice(0, 32);
+}
+
+export function verifyLaundryPublicQr(hotelId: string, version: number, signature?: string | null) {
+  if (!signature || typeof signature !== 'string') return false;
+  const expected = Buffer.from(signLaundryPublicQr(hotelId, version));
+  const provided = Buffer.from(signature);
+  return provided.length === expected.length && timingSafeEqual(provided, expected);
+}
+
+/** Số điện thoại khách ngoài: 8–15 chữ số, cho phép `+`, khoảng trắng, `.`, `-`. Trả về dạng chỉ số. */
+export function normalizeGuestPhone(value?: string | null) {
+  const raw = String(value ?? '').trim();
+  if (!/^\+?[\d\s.\-]{8,24}$/.test(raw)) return null;
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length < 8 || digits.length > 15) return null;
+  return raw.startsWith('+') ? `+${digits}` : digits;
+}
+
 function guestTokenSecret() {
   const secret = process.env.GUEST_TOKEN_SECRET || process.env.JWT_SECRET;
   if (!secret) throw new Error('GUEST_TOKEN_SECRET_MISSING');

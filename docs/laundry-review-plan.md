@@ -349,6 +349,62 @@ Tiến độ 2c (23/12/2026, nhánh `feat/laundry-2c`, đã code, chưa chạy g
   - không được ghi vào phòng, chỉ thu khi trả đồ;
   - lối vào là QR công khai đã ký (giống QR bàn) cấp token chỉ có scope laundry.
 
+Thiết kế chi tiết 2d (23/12/2026):
+
+1. Đơn vị giá (Q31):
+   - Bảng giá thêm cột `unit` (`per_item` mặc định, `per_kg`) và `minWeightKg` (số kg tối thiểu tính tiền, tuỳ chọn, ví dụ gói "giặt sấy theo kg, tối thiểu 3 kg").
+   - Dòng order thêm cột `weightKg` (số, 1 chữ số thập phân). Không đổi kiểu cột `quantity` (đổi kiểu cột qua synchronize có thể xoá dữ liệu).
+   - Dòng theo kg: `quantity` = số túi (mặc định 1), `weightKg` = số kg. Tiền dòng = max(`weightKg`, `minWeightKg`) × đơn giá. Dòng theo món giữ nguyên: số món × đơn giá.
+   - Số kg nhận 0,1–100, làm tròn 0,1 kg. Dòng theo kg thiếu số kg thì từ chối (`LAUNDRY_WEIGHT_REQUIRED`).
+   - Ảnh chụp giá trong dòng (`itemSnapshot`) có thêm `unit`, `minWeightKg`, để đổi bảng giá sau không ảnh hưởng order cũ.
+   - Phụ phí nhanh, phí phục vụ/VAT, hạn trả: không đổi, tính trên tiền món như cũ.
+
+2. Đặt theo kg và cân thật:
+   - Khách đặt gói theo kg với số kg ước tính (mini-app có bước 0,5 kg, gợi ý "1 túi giặt khoảng 3–5 kg").
+   - Bước kiểm đồ (2c) nhận thêm `weightKg` thật cho dòng theo kg; số kg khách khai lưu ở `metadata.declared.weightKg`.
+   - Tiền thay đổi theo cân thật dùng cùng luật Q32: trong phạm vi khách đồng ý thì áp dụng ngay, vượt thì chờ khách xác nhận.
+   - Đổi sang giá khác đơn vị (theo món ↔ theo kg) lúc kiểm đồ được, nhưng đổi sang theo kg thì phải nhập số kg.
+   - Báo cáo "loại đồ giặt nhiều" thêm tổng số kg.
+
+3. Khách ngoài (Q39), mặc định tắt:
+   - Settings `laundry.externalGuests = { enabled: false, qrVersion: 1, maxOpenOrdersPerPhone: 3 }`.
+   - Một QR công khai cho cả khách sạn (đặt ở quầy, sảnh, nhà hàng): chỉ chứa `hotelId + v + sig`, chữ ký HMAC, không chứa API key. Đổi QR (tăng `qrVersion`) thì mọi QR đã in hết hiệu lực.
+   - Mini-app mở bằng QR gọi `POST /v1/laundry/public-sessions` (công khai, giới hạn 20 lần/phút/IP) để đổi lấy token 30 phút, loại `laundry_public_qr`, chỉ có scope `miniapp:laundry:create/read`. Khách sạn tắt khách ngoài thì không cấp token.
+   - Đặt bằng token này:
+     - bắt buộc tên và số điện thoại (8–15 chữ số, có thể có `+`);
+     - bỏ số phòng client gửi, không ghi vào phòng;
+     - đánh dấu `metadata.externalGuest = true`;
+     - tối đa `maxOpenOrdersPerPhone` order chưa xong cho một số điện thoại (chống spam);
+     - khung giờ trong mini-app hiện là "giờ mang đồ tới quầy".
+   - Xem/huỷ/thanh toán chỉ bằng guest token của từng order (token QR dùng chung nên không bao giờ cho xem order theo nguồn).
+   - Admin: bật/tắt và giới hạn trong cài đặt giặt là; trang Giặt là có thẻ "QR khách ngoài" (xem, tải ảnh QR, đổi QR). Staff/admin thấy nhãn "Khách ngoài" trên order.
+   - URL mini-app cho QR lấy từ `NEXT_PUBLIC_LAUNDRY_URL` (giống `NEXT_PUBLIC_FOOD_ORDER_URL`).
+
+Tiến độ 2d (23/12/2026, nhánh `feat/laundry-2d`, đã code, chưa chạy gateway thật):
+
+| Phần | Trạng thái |
+|---|---|
+| Cột `unit`, `minWeightKg` (bảng giá), `weightKg` (dòng order); tính tiền theo kg với kg tối thiểu; chụp đơn vị vào dòng | xong |
+| Đặt theo kg (bắt buộc số kg), cân thật lúc kiểm đồ theo luật Q32, giữ số kg khách khai | xong |
+| Báo cáo loại đồ thêm tổng số kg; order lưu tổng kg ở `metadata.weightKg` | xong |
+| Settings `externalGuests` (mặc định tắt), QR công khai ký HMAC theo khách sạn + version, `POST /v1/laundry/public-sessions` (giới hạn 20/phút/IP), token 30 phút chỉ scope laundry | xong |
+| Đặt bằng QR khách ngoài: bắt buộc tên + số điện thoại, bỏ số phòng, không ghi phòng, giới hạn order đang mở theo số điện thoại, không lưu nguồn chung | xong |
+| Admin: đơn vị/kg tối thiểu ở bảng giá, ô số kg khi kiểm đồ, thẻ QR khách ngoài (xem/tải/đổi), cài đặt bật khách ngoài, nhãn "Khách ngoài" và số kg | xong |
+| Route lưu settings chung bỏ qua `externalGuests.qrVersion` (chỉ đổi qua nút Đổi QR), để trang cài đặt mở từ trước không làm QR cũ dùng lại được | xong |
+| Staff web: ô số kg khi kiểm đồ, nhãn khách ngoài + số điện thoại, số kg | xong |
+| Mini-app: giá "/kg", chọn số kg ước tính (bước 0,5 kg), mở bằng QR khách ngoài (tự đổi lại token khi hết hạn), form bắt buộc tên + điện thoại, màn báo QR hỏng/khách sạn tắt | xong |
+| Test: tính tiền theo kg, đặt theo kg, cân thật trong/ngoài phạm vi, chữ ký QR, settings, số điện thoại | xong |
+
+Cấu hình khi triển khai:
+- Admin cần `NEXT_PUBLIC_LAUNDRY_URL` (URL mini-app giặt là) để in QR khách ngoài.
+- Backend có thể đặt `LAUNDRY_QR_SECRET` riêng; không đặt thì dùng chung khoá với QR bàn / guest token.
+
+Để lại:
+- Khách ngoài chưa có xác thực số điện thoại (OTP): hiện chỉ giới hạn số order đang mở theo số điện thoại và giới hạn tần suất mở phiên.
+- Lịch sử order của khách ngoài lưu trên trình duyệt của khách (giống khách trong phòng); đổi máy thì phải nhờ lễ tân tra mã order.
+- Giá theo kg chưa có bậc giá (ví dụ trên 10 kg giảm giá).
+- Staff mobile chưa có màn kiểm đồ (dùng staff web).
+
 ### Đợt 3 – Giao diện và test
 
 - Mini-app:

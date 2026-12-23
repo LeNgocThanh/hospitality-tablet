@@ -1213,6 +1213,27 @@ export default function HotelDetailPage() {
                       </div>
                     ))}
                   </div>
+                  <div className="grid grid-cols-3 gap-3">
+                    <label className="col-span-2 flex items-center gap-2 text-sm text-gray-700">
+                      <input
+                        type="checkbox"
+                        checked={(settings.laundry as any)?.externalGuests?.enabled === true}
+                        onChange={e => setSettings(s => ({ ...s, laundry: { ...(s.laundry ?? {}), externalGuests: { ...((s.laundry as any)?.externalGuests ?? {}), enabled: e.target.checked } } }))}
+                      />
+                      Nhận khách ngoài (không lưu trú) qua QR công khai
+                    </label>
+                    <div className="space-y-1.5">
+                      <Label>Order đang mở tối đa / số điện thoại</Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        placeholder="3"
+                        value={(settings.laundry as any)?.externalGuests?.maxOpenOrdersPerPhone ?? ''}
+                        onChange={e => setSettings(s => ({ ...s, laundry: { ...(s.laundry ?? {}), externalGuests: { ...((s.laundry as any)?.externalGuests ?? {}), maxOpenOrdersPerPhone: e.target.value === '' ? undefined : Number(e.target.value) } } }))}
+                      />
+                    </div>
+                  </div>
+                  <FieldHint text="Khách ngoài: bắt buộc tên và số điện thoại, không ghi vào phòng, chỉ xem order bằng mã trả về lúc đặt. In QR ở trang Giặt là → Catalog & Giá → QR khách ngoài." />
                   <FieldHint text="Sau khi kiểm đồ, nếu tổng mới không vượt tổng khách khai cộng phạm vi trên (đặt cả % và số tiền thì lấy mức nhỏ hơn) và khách đã tick đồng ý lúc đặt, giá mới áp dụng ngay; vượt thì order chờ khách xác nhận trên mini-app, quá thời gian chờ thì báo staff gọi khách. Bồi thường vượt trần (bội số × đơn giá món × số món) cần quản lý." />
                 </div>
                 <FieldHint text="Giặt thường: đồ lấy trước giờ chốt được trả trong ngày vào giờ trả, sau giờ chốt trả ngày hôm sau; giặt khô cộng thêm số ngày ở trên. Giặt nhanh: trả sau số giờ cấu hình kể từ cuối khung lấy đồ. Phụ phí và hạn trả được chụp vào order lúc khách đặt." />

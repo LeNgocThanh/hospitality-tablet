@@ -382,6 +382,9 @@ export const laundryApi = {
     api.post(`/v1/admin/hotels/${slug}/laundry/orders/${id}/write-off`, data),
   reportSummary:  (slug: string, params?: { from?: string; to?: string }) =>
     api.get(`/v1/admin/hotels/${slug}/laundry/reports/summary`, { params }),
+  // Đợt 2d: QR khách ngoài
+  getPublicQr: (slug: string) => api.get<{ hotelId: string; v: number; sig: string; enabled: boolean }>(`/v1/admin/hotels/${slug}/laundry/public-qr`),
+  rotatePublicQr: (slug: string) => api.post<{ hotelId: string; v: number; sig: string; enabled: boolean }>(`/v1/admin/hotels/${slug}/laundry/public-qr/rotate`),
   // Đợt 2c: kiểm đồ, ảnh tình trạng, sự cố/bồi thường
   inspectOrder: (slug: string, id: string, data: { lines: any[]; note?: string }) =>
     api.post(`/v1/admin/hotels/${slug}/laundry/orders/${id}/inspection`, data),

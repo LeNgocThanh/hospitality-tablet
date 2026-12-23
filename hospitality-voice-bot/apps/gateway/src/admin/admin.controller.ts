@@ -405,6 +405,10 @@ export class AdminController {
   @RequirePermissions('hotel:manage')
   @ApiOperation({ summary: 'Cập nhật settings' })
   updateSettings(@Param('slug') slug: string, @Body() dto: UpdateSettingsDto) {
+    // Version QR khách ngoài chỉ đổi qua `laundry/public-qr/rotate`: trang cài đặt mở từ trước
+    // gửi lại version cũ thì không được làm QR đã thu hồi dùng lại được.
+    const external = (dto as any)?.laundry?.externalGuests;
+    if (external && typeof external === 'object') delete external.qrVersion;
     return this.hotel.updateSettings(slug, dto);
   }
 

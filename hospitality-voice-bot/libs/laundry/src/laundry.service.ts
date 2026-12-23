@@ -34,6 +34,8 @@ import {
 } from './entities/laundry.entity';
 import {
   generateLaundryOrderCode,
+  laundryLineAmount,
+  normalizeLaundryWeight,
   LAUNDRY_MAX_LINE_QUANTITY,
   LAUNDRY_MAX_ORDER_LINES,
   legacyLaundryOrderCode,
@@ -47,7 +49,7 @@ import {
   LaundryPickupSlot,
 } from './laundry-schedule';
 
-type LaundryOrderLineInput = { itemId: string; priceId?: string; serviceType?: LaundryServiceType; quantity?: number; note?: string };
+type LaundryOrderLineInput = { itemId: string; priceId?: string; serviceType?: LaundryServiceType; quantity?: number; weightKg?: number; note?: string };
 
 export type LaundryGuestActor = {
   apiKeyId?: string;
@@ -362,8 +364,13 @@ export class LaundryService implements OnModuleInit {
       if (line.serviceType && line.serviceType !== serviceType) throw new BadRequestException('LAUNDRY_PRICE_NOT_FOUND');
       const unitPrice = Number(price.price);
       if (!Number.isFinite(unitPrice) || unitPrice < 0) throw new BadRequestException('LAUNDRY_PRICE_INVALID');
-      const lineTotal = quantity * unitPrice;
-      return { input: line, item, price, quantity, serviceType, unitPrice, lineTotal };
+      // Q31 (đợt 2d): giá theo kg cần số kg (khách ước tính, staff cân lại lúc kiểm đồ).
+      const unit = price.unit === 'per_kg' ? 'per_kg' : 'per_item';
+      const weightKg = unit === 'per_kg' ? normalizeLaundryWeight(line.weightKg) : null;
+      if (unit === 'per_kg' && weightKg === null) throw new BadRequestException('LAUNDRY_WEIGHT_REQUIRED');
+      const { amount } = laundryLineAmount({ unit, unitPrice, quantity, weightKg, minWeightKg: price.minWeightKg });
+      const lineTotal = roundMoney(amount, price.currency || 'VND');
+      return { input: line, item, price, quantity, weightKg, unit, serviceType, unitPrice, lineTotal };
     });
     const currencies = new Set(builtLines.map(line => line.price.currency || 'VND'));
     if (currencies.size > 1) throw new BadRequestException('LAUNDRY_ORDER_MIXED_CURRENCY');
@@ -429,6 +436,9 @@ export class LaundryService implements OnModuleInit {
           expressSurchargePercent: express ? settings.express.surchargePercent : undefined,
           pickupSlotSelected: Boolean(options.pickupSlot),
           itemCount: builtLines.reduce((sum, line) => sum + line.quantity, 0),
+          weightKg: builtLines.some(line => line.weightKg !== null)
+            ? Math.round(builtLines.reduce((sum, line) => sum + (line.weightKg ?? 0), 0) * 10) / 10
+            : undefined,
         },
       }));
       await lineRepo.save(builtLines.map(line => lineRepo.create({
@@ -446,8 +456,11 @@ export class LaundryService implements OnModuleInit {
           priceId: line.price.id,
           unitPrice: line.unitPrice.toFixed(2),
           currency: line.price.currency,
+          unit: line.unit,
+          minWeightKg: line.unit === 'per_kg' && line.price.minWeightKg ? Number(line.price.minWeightKg) : undefined,
         },
         quantity: line.quantity,
+        weightKg: line.weightKg === null ? null : line.weightKg.toFixed(1),
         unitPrice: line.unitPrice.toFixed(2),
         lineTotal: line.lineTotal.toFixed(2),
         note: line.input.note,
@@ -502,6 +515,16 @@ export class LaundryService implements OnModuleInit {
    * - gọi bằng key/token gắn cố định với phòng và chính key đó đã tạo order.
    * Không nhận `sessionId` client gửi làm bằng chứng (A5). Không tìm thấy và không có quyền đều trả 404.
    */
+  /** Số order khách ngoài chưa kết thúc của một số điện thoại (chống spam QR công khai, Q39). */
+  countOpenExternalOrders(hotelId: string, guestPhone: string) {
+    return this.orderRepo.createQueryBuilder('order')
+      .where('order.hotelId = :hotelId', { hotelId })
+      .andWhere('order.guestPhone = :guestPhone', { guestPhone })
+      .andWhere(`(order.metadata ->> 'externalGuest') = 'true'`)
+      .andWhere('order.status NOT IN (:...terminal)', { terminal: LAUNDRY_TERMINAL_STATUSES })
+      .getCount();
+  }
+
   async getGuestOrder(hotelId: string, id: string, actor: LaundryGuestActor = {}) {
     const order = await this.getOrder(hotelId, id);
     if (!canGuestAccessLaundryOrder(order, actor)) throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
@@ -844,16 +867,18 @@ export class LaundryService implements OnModuleInit {
       acc[status] = (acc[status] ?? 0) + 1;
       return acc;
     }, {});
-    const itemSalesMap = new Map<string, { itemId: string; name: any; quantity: number; revenue: number }>();
+    const itemSalesMap = new Map<string, { itemId: string; name: any; quantity: number; weightKg: number; revenue: number }>();
     for (const line of lines) {
       const key = line.itemId;
       const current = itemSalesMap.get(key) ?? {
         itemId: line.itemId,
         name: line.itemSnapshot?.name,
         quantity: 0,
+        weightKg: 0,
         revenue: 0,
       };
       current.quantity += Number(line.quantity ?? 0);
+      current.weightKg = Math.round((current.weightKg + Number(line.weightKg ?? 0)) * 10) / 10;
       current.revenue += Number(line.lineTotal ?? 0);
       itemSalesMap.set(key, current);
     }

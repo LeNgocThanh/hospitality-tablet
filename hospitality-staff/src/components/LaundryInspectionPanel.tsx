@@ -8,7 +8,7 @@ import { staffApi, type InboxItem } from '../api/client';
  * Giá trong phạm vi khách đồng ý → áp dụng ngay; vượt → order "Chờ khách xác nhận giá".
  */
 type Media = { url: string; publicId?: string; type?: 'image' | 'video'; originalName?: string };
-type Draft = { lineId?: string; itemId: string; priceId: string; unitPrice: number; originalPriceId?: string; quantity: number; declared: number; name: string; tags: string[]; note: string; photos: Media[]; touched: boolean };
+type Draft = { lineId?: string; itemId: string; priceId: string; unitPrice: number; originalPriceId?: string; perKg: boolean; minWeightKg: number; quantity: number; weightKg: string; declared: number; declaredWeight?: number; name: string; tags: string[]; note: string; photos: Media[]; touched: boolean };
 
 const INSPECTABLE = ['submitted', 'accepted', 'awaiting_guest', 'inspected'];
 const SERVICE_LABEL: Record<string, string> = { wash: 'Giặt', dry_clean: 'Giặt khô', iron: 'Là/Ủi', wash_iron: 'Giặt + là' };
@@ -33,6 +33,7 @@ const ERROR: Record<string, string> = {
   LAUNDRY_ORDER_EMPTY: 'Phải còn ít nhất một món.',
   LAUNDRY_PRICE_NOT_FOUND: 'Giá không còn dùng được.',
   LAUNDRY_ORDER_CANCELLED: 'Order đã huỷ.',
+  LAUNDRY_WEIGHT_REQUIRED: 'Dòng tính theo kg cần nhập số kg.',
 };
 
 function pickText(value: any) {
@@ -118,8 +119,12 @@ export function LaundryInspectionPanel({ item, hotelSlug, onDone, onError }: { i
         priceId: line.priceId,
         originalPriceId: line.priceId,
         unitPrice: Number(line.unitPrice),
+        perKg: line.itemSnapshot?.unit === 'per_kg',
+        minWeightKg: Number(line.itemSnapshot?.minWeightKg ?? 0),
         quantity: line.quantity,
+        weightKg: line.weightKg ? String(Number(line.weightKg)) : '',
         declared: line.metadata?.declared?.quantity ?? line.quantity,
+        declaredWeight: line.metadata?.declared?.weightKg ?? (line.weightKg ? Number(line.weightKg) : undefined),
         name: pickText(line.itemSnapshot?.name),
         tags: line.condition?.tags ?? [],
         note: line.condition?.note ?? '',
@@ -138,6 +143,17 @@ export function LaundryInspectionPanel({ item, hotelSlug, onDone, onError }: { i
   function priceOf(draft: Draft) {
     return draft.priceId === draft.originalPriceId ? draft.unitPrice : Number(priceById.get(draft.priceId)?.price ?? 0);
   }
+  /** Đơn vị: giữ theo dòng nếu không đổi giá, đổi giá thì theo bảng giá. */
+  function unitOf(draft: Draft) {
+    if (draft.priceId === draft.originalPriceId) return { perKg: draft.perKg, min: draft.minWeightKg };
+    const price = priceById.get(draft.priceId);
+    return { perKg: price?.unit === 'per_kg', min: Number(price?.minWeightKg ?? 0) };
+  }
+  function amountOf(draft: Draft) {
+    if (draft.quantity === 0) return 0;
+    const { perKg, min } = unitOf(draft);
+    return perKg ? Math.max(Number(draft.weightKg) || 0, min) * priceOf(draft) : draft.quantity * priceOf(draft);
+  }
 
   async function submitInspection() {
     setSaving(true);
@@ -147,6 +163,7 @@ export function LaundryInspectionPanel({ item, hotelSlug, onDone, onError }: { i
         itemId: draft.lineId ? undefined : draft.itemId,
         priceId: draft.priceId !== draft.originalPriceId ? draft.priceId : undefined,
         quantity: draft.quantity,
+        weightKg: unitOf(draft).perKg && draft.weightKg ? Number(draft.weightKg) : undefined,
         condition: draft.touched || !draft.lineId ? { tags: draft.tags, note: draft.note || undefined, photos: draft.photos } : undefined,
       }));
       const res = await staffApi.inspectLaundryOrder(item.sourceId, { lines, note: note || undefined }, { hotelSlug });
@@ -184,7 +201,7 @@ export function LaundryInspectionPanel({ item, hotelSlug, onDone, onError }: { i
 
   if (item.status === 'cancelled') return null;
   const pending = order?.pendingRevision ?? (item.raw as any)?.pendingRevision;
-  const subtotal = drafts.reduce((sum, draft) => sum + priceOf(draft) * draft.quantity, 0);
+  const subtotal = drafts.reduce((sum, draft) => sum + amountOf(draft), 0);
 
   return (
     <Card className="space-y-3 p-4">
@@ -210,11 +227,18 @@ export function LaundryInspectionPanel({ item, hotelSlug, onDone, onError }: { i
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <b className="min-w-28">{draft.name}</b>
                 <Select value={draft.priceId} onChange={e => patch(index, { priceId: e.target.value })} className="w-36">
-                  {(pricesByItem.get(draft.itemId) ?? []).map(price => <option key={price.id} value={price.id}>{SERVICE_LABEL[price.serviceType] ?? price.serviceType} · {money(price.price)}</option>)}
+                  {(pricesByItem.get(draft.itemId) ?? []).map(price => <option key={price.id} value={price.id}>{SERVICE_LABEL[price.serviceType] ?? price.serviceType} · {money(price.price)}{price.unit === 'per_kg' ? '/kg' : ''}</option>)}
                   {!(pricesByItem.get(draft.itemId) ?? []).some(price => price.id === draft.priceId) && <option value={draft.priceId}>Giá đã chụp</option>}
                 </Select>
                 <Input type="number" min={0} max={99} value={draft.quantity} onChange={e => patch(index, { quantity: Math.max(0, Math.min(99, Number(e.target.value) || 0)) })} className="w-16" />
-                <span className="text-xs text-slate-500">khai {draft.declared}</span>
+                {unitOf(draft).perKg && (
+                  <>
+                    <Input type="number" min={0.1} max={100} step={0.1} placeholder="kg" value={draft.weightKg} onChange={e => patch(index, { weightKg: e.target.value })} className="w-20" />
+                    <span className="text-xs text-slate-500">kg{unitOf(draft).min ? ` (tối thiểu ${unitOf(draft).min})` : ''}</span>
+                  </>
+                )}
+                <span className="text-xs text-slate-500">khai {draft.declared}{draft.declaredWeight ? ` · ${draft.declaredWeight} kg` : ''}</span>
+                <span className="ml-auto text-xs font-semibold">{money(amountOf(draft))}</span>
               </div>
               <div className="flex flex-wrap gap-1">
                 {TAGS.map(tag => {
@@ -239,13 +263,14 @@ export function LaundryInspectionPanel({ item, hotelSlug, onDone, onError }: { i
             </Select>
             {adding.itemId && (
               <Select value={adding.priceId} onChange={e => setAdding({ ...adding, priceId: e.target.value })} className="w-36">
-                {(pricesByItem.get(adding.itemId) ?? []).map(price => <option key={price.id} value={price.id}>{SERVICE_LABEL[price.serviceType] ?? price.serviceType} · {money(price.price)}</option>)}
+                {(pricesByItem.get(adding.itemId) ?? []).map(price => <option key={price.id} value={price.id}>{SERVICE_LABEL[price.serviceType] ?? price.serviceType} · {money(price.price)}{price.unit === 'per_kg' ? '/kg' : ''}</option>)}
               </Select>
             )}
             <Button size="sm" variant="ghost" leftIcon={<Plus className="h-4 w-4" />} disabled={!adding.itemId} onClick={() => {
               const row = catalog.items.find(entry => entry.id === adding.itemId);
               if (!row || !adding.priceId) return;
-              setDrafts(current => [...current, { itemId: row.id, priceId: adding.priceId, unitPrice: Number(priceById.get(adding.priceId)?.price ?? 0), quantity: 1, declared: 0, name: pickText(row.name), tags: [], note: '', photos: [], touched: false }]);
+              const price = priceById.get(adding.priceId);
+              setDrafts(current => [...current, { itemId: row.id, priceId: adding.priceId, originalPriceId: adding.priceId, unitPrice: Number(price?.price ?? 0), perKg: price?.unit === 'per_kg', minWeightKg: Number(price?.minWeightKg ?? 0), quantity: 1, weightKg: '', declared: 0, name: pickText(row.name), tags: [], note: '', photos: [], touched: false }]);
               setAdding({ itemId: '', priceId: '' });
             }}>Thêm</Button>
           </div>

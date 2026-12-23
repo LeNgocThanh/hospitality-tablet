@@ -22,6 +22,54 @@ export const api = axios.create({
   },
 });
 
+/**
+ * QR khách ngoài (Q39, đợt 2d): URL chỉ có `hotelId + v + sig`. Đổi lấy token 30 phút;
+ * token hết hạn thì đổi lại bằng chính QR đó (QR đã bị đổi/khách sạn tắt thì báo lỗi).
+ */
+const PUBLIC_QR_SIG = runtimeParams.get('sig') || '';
+const PUBLIC_QR_VERSION = Number(runtimeParams.get('v') || 0);
+export const OPENED_BY_PUBLIC_QR = typeof window !== 'undefined' && !MINI_APP_TOKEN && !API_KEY && Boolean(PUBLIC_QR_SIG && RUNTIME_HOTEL_ID);
+let publicToken = '';
+let publicQrError = '';
+let publicQrBootstrap: Promise<void> = Promise.resolve();
+
+function openPublicSession() {
+  publicQrBootstrap = axios.post<{ token?: string }>(`${BASE}/v1/laundry/public-sessions`, { hotelId: RUNTIME_HOTEL_ID, v: PUBLIC_QR_VERSION, sig: PUBLIC_QR_SIG })
+    .then(res => {
+      if (!res.data?.token) throw new Error('LAUNDRY_PUBLIC_QR_INVALID');
+      publicToken = res.data.token;
+      publicQrError = '';
+    })
+    .catch(error => {
+      publicToken = '';
+      publicQrError = error?.response?.data?.message || 'LAUNDRY_PUBLIC_QR_INVALID';
+    });
+  return publicQrBootstrap;
+}
+if (OPENED_BY_PUBLIC_QR) openPublicSession();
+
+/** Mã lỗi khi QR khách ngoài không dùng được (rỗng nếu ổn hoặc không mở bằng QR). */
+export function waitForPublicQr() {
+  return publicQrBootstrap.then(() => publicQrError);
+}
+
+if (OPENED_BY_PUBLIC_QR) {
+  api.interceptors.request.use(async config => {
+    await publicQrBootstrap;
+    if (publicToken) config.headers.set('Authorization', `Bearer ${publicToken}`);
+    return config;
+  });
+  api.interceptors.response.use(undefined, async error => {
+    const config = error?.config;
+    if (error?.response?.status === 401 && config && !config._publicRetry) {
+      config._publicRetry = true;
+      await openPublicSession();
+      if (publicToken) return api.request(config);
+    }
+    throw error;
+  });
+}
+
 export type LocalizedText = string | Record<string, string>;
 export type LaundryServiceType = 'wash' | 'dry_clean' | 'iron' | 'wash_iron' | 'express';
 
@@ -43,6 +91,9 @@ export interface LaundryPrice {
   id: string;
   itemId: string;
   serviceType: LaundryServiceType;
+  /** Theo món (mặc định) hoặc theo kg (đợt 2d). */
+  unit?: 'per_item' | 'per_kg';
+  minWeightKg?: string | null;
   price: string;
   currency: string;
 }
@@ -74,7 +125,7 @@ export interface LaundryOrder {
   metadata?: Record<string, any>;
   /** Giá mới sau kiểm đồ, chờ khách đồng ý (đợt 2c). */
   pendingRevision?: {
-    lines?: Array<{ lineId?: string; itemSnapshot?: Record<string, any>; quantity: number; lineTotal: number; condition?: LaundryCondition | null }>;
+    lines?: Array<{ lineId?: string; itemSnapshot?: Record<string, any>; quantity: number; weightKg?: number | null; lineTotal: number; condition?: LaundryCondition | null }>;
     totals?: { total: number };
     previousTotal?: number;
     note?: string;
@@ -87,6 +138,7 @@ export interface LaundryOrder {
     id: string;
     itemSnapshot?: Record<string, any>;
     quantity: number;
+    weightKg?: string | null;
     lineTotal: string;
     condition?: LaundryCondition | null;
   }>;
@@ -136,6 +188,8 @@ export interface LaundryOrdering {
   roomCharge?: { available: boolean };
   /** Phạm vi khách sạn được tự điều chỉnh giá sau kiểm đồ; 0 = không dùng. */
   priceAdjust?: { percent: number; amount: number };
+  /** Mở bằng QR khách ngoài: bắt buộc tên + số điện thoại, không có số phòng. */
+  externalGuest?: boolean;
 }
 
 export const laundryApi = {

@@ -1,4 +1,7 @@
-import { BadRequestException, Body, Controller, Get, Headers, HttpCode, HttpStatus, Param, Patch, Post, Request, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Headers, HttpCode, HttpStatus, Param, Patch, Post, Request, UseGuards } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { Public } from '../auth/auth.guard';
+import { TableQrThrottle } from '../auth/throttle.decorator';
 import { GuestScope, GuestScopeGuard } from '../auth/guest-scope.guard';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
@@ -10,6 +13,7 @@ import {
   IsDateString,
   IsIn,
   IsInt,
+  IsNumber,
   IsOptional,
   IsString,
   IsUUID,
@@ -28,8 +32,12 @@ import {
   LaundryService,
   LaundryServiceType,
   listPickupSlots,
+  LAUNDRY_MAX_WEIGHT_KG,
+  LAUNDRY_MIN_WEIGHT_KG,
+  normalizeGuestPhone,
   normalizeLaundrySettings,
   resolvePickupSlot,
+  verifyLaundryPublicQr,
 } from '@app/laundry';
 import { DEFAULT_HOTEL_TIMEZONE } from '@app/restaurant';
 import { normalizeHotelBillingPolicy, resolveServiceBilling } from '@app/billing';
@@ -44,8 +52,21 @@ class CreateLaundryOrderLineDto {
   @IsOptional() @IsUUID() priceId?: string;
   @IsOptional() @IsIn(LAUNDRY_SERVICE_TYPES) serviceType?: LaundryServiceType;
   @IsOptional() @IsInt() @Min(1) @Max(LAUNDRY_MAX_LINE_QUANTITY) quantity?: number;
+  /** Bắt buộc với giá theo kg: số kg ước tính (đợt 2d). */
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(LAUNDRY_MIN_WEIGHT_KG) @Max(LAUNDRY_MAX_WEIGHT_KG) weightKg?: number;
   @IsOptional() @IsString() @MaxLength(500) note?: string;
 }
+
+class OpenLaundryPublicQrDto {
+  @IsString() @MaxLength(100) hotelId: string;
+  @Type(() => Number) @IsInt() @Min(1) v: number;
+  @IsString() @MaxLength(64) sig: string;
+}
+
+/** Token QR công khai cho khách ngoài (Q39): chỉ đặt/xem giặt là, 30 phút, không gắn phòng. */
+const PUBLIC_QR_KEY_TYPE = 'laundry_public_qr';
+const PUBLIC_QR_TOKEN_TTL_SEC = 30 * 60;
+const PUBLIC_QR_SCOPES = ['miniapp:laundry:create', 'miniapp:laundry:read'];
 
 class CreateLaundryOrderDto {
   @IsOptional() @IsString() @MaxLength(120) guestName?: string;
@@ -92,7 +113,36 @@ export class LaundryController {
     private readonly vietqr: VietqrService,
     private readonly notifications: NotificationsService,
     private readonly inspection: LaundryInspectionService,
+    private readonly jwt: JwtService,
   ) {}
+
+  /**
+   * Khách ngoài quét QR công khai của khách sạn (Q39, đợt 2d). QR chỉ chứa `hotelId + v + sig`.
+   * Khách sạn tắt khách ngoài hoặc đã đổi QR thì không cấp token.
+   */
+  @Public()
+  @TableQrThrottle()
+  @Post('public-sessions')
+  @ApiOperation({ summary: 'Khách ngoài quét QR công khai: đổi QR đã ký lấy token đặt giặt là' })
+  async openPublicQr(@Body() dto: OpenLaundryPublicQrDto) {
+    const hotel = await this.hotels.findBySlug(dto.hotelId).catch(() => null);
+    if (!hotel) throw new BadRequestException('LAUNDRY_PUBLIC_QR_INVALID');
+    const external = normalizeLaundrySettings(hotel.settings?.laundry).externalGuests;
+    if (dto.v !== external.qrVersion || !verifyLaundryPublicQr(hotel.slug, dto.v, dto.sig)) throw new BadRequestException('LAUNDRY_PUBLIC_QR_INVALID');
+    if (!external.enabled) throw new ForbiddenException('LAUNDRY_EXTERNAL_DISABLED');
+    const context = { locationType: 'public', externalGuest: true, qrVersion: external.qrVersion };
+    const token = this.jwt.sign({
+      typ: 'mini_app_session',
+      appKey: 'laundry',
+      hotelId: hotel.slug,
+      apiKeyId: 'laundry-public-qr',
+      apiKeyLabel: 'QR khách ngoài',
+      apiKeyType: PUBLIC_QR_KEY_TYPE,
+      scopes: PUBLIC_QR_SCOPES,
+      context,
+    }, { expiresIn: PUBLIC_QR_TOKEN_TTL_SEC });
+    return { token, tokenType: 'Bearer', expiresInSec: PUBLIC_QR_TOKEN_TTL_SEC, appKey: 'laundry', hotelId: hotel.slug, context };
+  }
 
   @Post('orders/:id/revision/accept')
   @GuestScope('miniapp:laundry:create')
@@ -151,6 +201,8 @@ export class LaundryController {
         roomCharge: { available: policy.roomCharge.enabled && this.roomBound(req) },
         /** Phạm vi khách sạn được tự điều chỉnh giá sau kiểm đồ (Q32); 0 = không dùng. */
         priceAdjust: settings.priceAdjust,
+        /** Mở bằng QR khách ngoài: bắt buộc tên + số điện thoại, không có số phòng (Q39). */
+        externalGuest: this.isExternal(req),
       },
     };
   }
@@ -232,17 +284,29 @@ export class LaundryController {
   async createOrder(@Body() dto: CreateLaundryOrderDto, @Request() req: any) {
     const context = req.user?.context ?? {};
     // Key gắn phòng: phòng lấy từ key, bỏ qua giá trị client gửi (A2).
-    // Key không gắn phòng: khách tự nhập, đánh dấu chưa xác thực.
+    // Key không gắn phòng: khách tự nhập, đánh dấu chưa xác thực. Khách ngoài: không có phòng.
+    const external = this.isExternal(req);
     const roomBound = this.roomBound(req);
-    const roomNumber = roomBound ? `${context.roomNumber}` : dto.roomNumber?.trim() || undefined;
+    const roomNumber = external ? undefined : roomBound ? `${context.roomNumber}` : dto.roomNumber?.trim() || undefined;
     const { settings, timeZone, billing, policy } = await this.orderingContext(req.user.hotelId);
+    let guestPhone = dto.guestPhone?.trim() || undefined;
+    if (external) {
+      // Q39: khách sạn có thể đã tắt khách ngoài sau khi token được cấp.
+      if (!settings.externalGuests.enabled) throw new ForbiddenException('LAUNDRY_EXTERNAL_DISABLED');
+      if (!dto.guestName?.trim()) throw new BadRequestException('LAUNDRY_GUEST_NAME_REQUIRED');
+      guestPhone = normalizeGuestPhone(dto.guestPhone) ?? undefined;
+      if (!guestPhone) throw new BadRequestException('LAUNDRY_GUEST_PHONE_REQUIRED');
+      if (dto.paymentPreference === 'room_charge') throw new BadRequestException('ROOM_CHARGE_NOT_AVAILABLE');
+      const open = await this.laundry.countOpenExternalOrders(req.user.hotelId, guestPhone);
+      if (open >= settings.externalGuests.maxOpenOrdersPerPhone) throw new BadRequestException('LAUNDRY_EXTERNAL_LIMIT_REACHED');
+    }
     if (dto.paymentPreference === 'room_charge' && !(roomBound && policy.roomCharge.enabled)) throw new BadRequestException('ROOM_CHARGE_NOT_AVAILABLE');
     const now = new Date();
     const pickupSlot = dto.pickupSlotStart ? resolvePickupSlot(settings, dto.pickupSlotStart, now, timeZone) : null;
     if (dto.pickupSlotStart && !pickupSlot) throw new BadRequestException('LAUNDRY_PICKUP_SLOT_INVALID');
     const order = await this.laundry.createOrder(req.user.hotelId, {
       guestName: dto.guestName?.trim() || undefined,
-      guestPhone: dto.guestPhone?.trim() || undefined,
+      guestPhone,
       roomNumber,
       note: dto.note?.trim() || undefined,
       lines: dto.lines,
@@ -250,7 +314,9 @@ export class LaundryController {
         // sessionId chỉ lấy từ mini-app token đã ký, không lấy từ body.
         sessionId: req.user?.sessionId,
         roomVerified: roomBound,
-        sourceApiKeyId: req.user?.keyId,
+        externalGuest: external || undefined,
+        // Token QR khách ngoài dùng chung cho mọi người: không lưu làm nguồn để tra order theo nguồn.
+        sourceApiKeyId: external ? undefined : req.user?.keyId,
         sourceApiKeyLabel: req.user?.keyLabel,
         sourceApiKeyType: req.user?.keyType,
         apiKeyContext: context,
@@ -281,16 +347,20 @@ export class LaundryController {
     };
   }
 
-  /** Key/token gắn cố định với phòng (không phải QR bàn): phòng lấy từ key là phòng đã xác thực. */
+  /** Key/token gắn cố định với phòng (không phải QR bàn/QR khách ngoài): phòng lấy từ key là phòng đã xác thực. */
   private roomBound(req: any) {
-    return req.user?.keyType !== 'table_qr' && Boolean(req.user?.context?.roomNumber);
+    return !['table_qr', PUBLIC_QR_KEY_TYPE].includes(req.user?.keyType) && Boolean(req.user?.context?.roomNumber);
+  }
+
+  private isExternal(req: any) {
+    return req.user?.keyType === PUBLIC_QR_KEY_TYPE;
   }
 
   private guestActor(req: any, guestToken?: string): LaundryGuestActor {
     return {
       apiKeyId: req.user?.keyId,
       // Token QR bàn không bao giờ tới được đây (GuestScope), nhưng vẫn loại trừ cho chắc.
-      locationBound: req.user?.keyType !== 'table_qr' && Boolean(req.user?.context?.roomNumber),
+      locationBound: this.roomBound(req),
       guestToken,
     };
   }

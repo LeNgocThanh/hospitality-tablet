@@ -24,11 +24,14 @@ export type LaundryScheduleSettings = {
 export type LaundryPriceAdjustSettings = { percent: number; amount: number };
 /** Trần bồi thường = bội số × đơn giá giặt × số món bị ảnh hưởng (Q38). */
 export type LaundryCompensationSettings = { maxMultiple: number };
+/** Khách không lưu trú (Q39, đợt 2d), mặc định tắt. */
+export type LaundryExternalGuestSettings = { enabled: boolean; qrVersion: number; maxOpenOrdersPerPhone: number };
 export type LaundryOrderingSettings = {
   express: LaundryExpressSettings;
   schedule: LaundryScheduleSettings;
   priceAdjust: LaundryPriceAdjustSettings;
   compensation: LaundryCompensationSettings;
+  externalGuests: LaundryExternalGuestSettings;
 };
 export type LaundryPickupSlot = { start: string; end: string; label: string };
 
@@ -45,6 +48,7 @@ export const DEFAULT_LAUNDRY_SETTINGS: LaundryOrderingSettings = {
   },
   priceAdjust: { percent: 10, amount: 0 },
   compensation: { maxMultiple: 10 },
+  externalGuests: { enabled: false, qrVersion: 1, maxOpenOrdersPerPhone: 3 },
 };
 
 const HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -66,6 +70,7 @@ export function normalizeLaundrySettings(raw: Record<string, any> | null | undef
   const schedule = raw?.schedule ?? {};
   const priceAdjust = raw?.priceAdjust ?? {};
   const compensation = raw?.compensation ?? {};
+  const externalGuests = raw?.externalGuests ?? {};
   const defaults = DEFAULT_LAUNDRY_SETTINGS;
   const slots = Array.isArray(schedule.pickupSlots)
     ? schedule.pickupSlots.filter((slot: unknown) => parseSlot(slot)).map((slot: unknown) => String(slot).replace(/\s/g, ''))
@@ -96,6 +101,11 @@ export function normalizeLaundrySettings(raw: Record<string, any> | null | undef
     },
     compensation: {
       maxMultiple: clampNumber(compensation.maxMultiple, 0, 100, defaults.compensation.maxMultiple),
+    },
+    externalGuests: {
+      enabled: externalGuests.enabled === true,
+      qrVersion: Math.round(clampNumber(externalGuests.qrVersion, 1, 1_000_000, defaults.externalGuests.qrVersion)),
+      maxOpenOrdersPerPhone: Math.round(clampNumber(externalGuests.maxOpenOrdersPerPhone, 1, 50, defaults.externalGuests.maxOpenOrdersPerPhone)),
     },
   };
 }
