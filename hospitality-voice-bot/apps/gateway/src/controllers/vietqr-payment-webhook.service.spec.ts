@@ -18,7 +18,7 @@ const sepayPayload = (overrides: Record<string, any> = {}) => ({
   ...overrides,
 });
 
-function setup(hotel = restaurantSettings({ webhookSecret: 'secret' })) {
+function setup(hotel: { slug: string; settings: Record<string, any> } = restaurantSettings({ webhookSecret: 'secret' })) {
   const transactionRepo = {
     findOne: jest.fn().mockResolvedValue(null),
     save: jest.fn(async v => ({ id: 'txn-1', ...v })),
@@ -33,11 +33,37 @@ function setup(hotel = restaurantSettings({ webhookSecret: 'secret' })) {
     findDiningSessionByCode: jest.fn().mockResolvedValue({ id: 'ds-1', total: '150000', paidTotal: '0', currency: 'VND', guestPhone: '0901234567' }),
     recordDiningPayment: jest.fn().mockResolvedValue({ status: 'recorded', paymentId: 'p1', remainingBefore: 150000, writtenOff: 0 }),
   };
-  const laundry = { getOrderByCode: jest.fn(), updatePaymentStatus: jest.fn() };
+  const laundry = {
+    getOrderByCode: jest.fn().mockResolvedValue({ id: 'ld-1', status: 'delivered', total: '200000', currency: 'VND', balance: { remaining: 200000 } }),
+    recordPayment: jest.fn().mockResolvedValue({ status: 'recorded', paymentId: 'sp1', remainingBefore: 200000, writtenOff: 0 }),
+    getOrder: jest.fn().mockResolvedValue({ id: 'ld-1', status: 'delivered', paymentStatus: 'partial' }),
+  };
   const notifications = { notifyDiningPaymentEvent: jest.fn().mockResolvedValue([]), notifyLaundryOrderEvent: jest.fn().mockResolvedValue([]) };
   const service = new VietqrPaymentWebhookService(hotels as any, restaurant as any, laundry as any, vietqr, notifications as any);
-  return { service, restaurant, transactionRepo, logRepo, notifications };
+  return { service, restaurant, laundry, transactionRepo, logRepo, notifications };
 }
+
+const laundrySettings = () => ({
+  slug: 'demo-hotel',
+  settings: { laundry: { vietqr: { enabled: true, provider: 'sepay', bankCode: 'VCB', accountNo: '1', webhookSecret: 'secret' } } },
+});
+
+describe('VietqrPaymentWebhookService – laundry ghi vào sổ (đợt 2b)', () => {
+  it('chuyển thiếu: ghi đúng số thực nhận vào sổ, giao dịch chờ tra soát', async () => {
+    const { service, laundry, notifications } = setup(laundrySettings());
+    const result = await service.confirmPayment('laundry', 'demo-hotel', sepayPayload({ transferAmount: 150000, content: 'LAUNDRY LD7K3QX9AB' }), { authorization: 'Apikey secret' });
+    expect(result.results).toEqual([{ status: 'partial' }]);
+    expect(laundry.recordPayment).toHaveBeenCalledWith('demo-hotel', 'ld-1', expect.objectContaining({ amount: 150000, method: 'qr', allowCancelled: true, writeOffShortfallUpTo: 0 }));
+    expect(notifications.notifyLaundryOrderEvent).toHaveBeenCalledWith(expect.objectContaining({ eventType: 'laundry_order.payment.needs_review' }));
+  });
+
+  it('giao dịch đã ghi (trùng) thì không xử lý lại', async () => {
+    const { service, laundry } = setup(laundrySettings());
+    laundry.recordPayment.mockResolvedValueOnce({ status: 'duplicate' });
+    const result = await service.confirmPayment('laundry', 'demo-hotel', sepayPayload({ transferAmount: 200000, content: 'LAUNDRY LD7K3QX9AB' }), { authorization: 'Apikey secret' });
+    expect(result.results).toEqual([{ status: 'duplicate' }]);
+  });
+});
 
 describe('VietqrPaymentWebhookService', () => {
   it('từ chối khi khách sạn chưa cấu hình secret', async () => {

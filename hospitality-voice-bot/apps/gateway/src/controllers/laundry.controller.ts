@@ -31,6 +31,7 @@ import {
   resolvePickupSlot,
 } from '@app/laundry';
 import { DEFAULT_HOTEL_TIMEZONE } from '@app/restaurant';
+import { normalizeHotelBillingPolicy, resolveServiceBilling } from '@app/billing';
 import { HotelService } from '@app/hotel';
 import { VietqrService } from '@app/vietqr';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -53,6 +54,8 @@ class CreateLaundryOrderDto {
   @IsOptional() @IsDateString() pickupSlotStart?: string;
   /** Giặt nhanh (phụ phí % theo cấu hình khách sạn). */
   @IsOptional() @IsBoolean() express?: boolean;
+  /** Ghi vào phòng, trả lúc checkout (chỉ khi key gắn phòng, xem `catalog.ordering.roomCharge`). */
+  @IsOptional() @IsIn(['pay_on_delivery', 'room_charge']) paymentPreference?: 'pay_on_delivery' | 'room_charge';
   @IsOptional() @IsString() @MaxLength(1000) note?: string;
   @IsArray()
   @ArrayMinSize(1)
@@ -68,7 +71,7 @@ class CancelLaundryOrderDto {
 
 /** Order ở các trạng thái này không sinh mã VietQR nữa (A7). */
 const VIETQR_BLOCKED_STATUSES = ['cancelled'];
-const VIETQR_BLOCKED_PAYMENT_STATUSES = ['refunded', 'voided'];
+const VIETQR_BLOCKED_PAYMENT_STATUSES = ['refunded', 'voided', 'refund_due'];
 
 /**
  * API phía khách cho giặt là.
@@ -91,7 +94,7 @@ export class LaundryController {
   @Get('catalog')
   @ApiOperation({ summary: 'Danh mục giặt là cho khách theo API key, kèm tuỳ chọn giặt nhanh và khung giờ lấy đồ' })
   async getCatalog(@Request() req: any) {
-    const [catalog, { settings, timeZone }] = await Promise.all([
+    const [catalog, { settings, timeZone, billing, policy }] = await Promise.all([
       this.laundry.getCatalog(req.user.hotelId),
       this.orderingContext(req.user.hotelId),
     ]);
@@ -103,6 +106,10 @@ export class LaundryController {
         returnTime: settings.schedule.returnTime,
         timeZone,
         pickupSlots: listPickupSlots(settings, new Date(), timeZone),
+        /** Giá đã gồm VAT hay cộng thêm, phí phục vụ (Q36). */
+        billing: { serviceChargePercent: billing.serviceChargePercent, vatPercent: billing.vatPercent, pricesIncludeVat: billing.pricesIncludeVat },
+        /** Ghi vào phòng chỉ khi key gắn phòng (phòng đã xác thực). */
+        roomCharge: { available: policy.roomCharge.enabled && this.roomBound(req) },
       },
     };
   }
@@ -115,17 +122,19 @@ export class LaundryController {
       this.hotels.findBySlug(req.user.hotelId),
       this.laundry.getGuestOrder(req.user.hotelId, id, this.guestActor(req, guestToken)),
     ]);
-    if (order.paymentStatus === 'paid') return { enabled: false, paid: true };
+    if (order.paymentStatus === 'paid' || order.paymentStatus === 'room_charged') return { enabled: false, paid: true };
     if (VIETQR_BLOCKED_STATUSES.includes(order.status) || VIETQR_BLOCKED_PAYMENT_STATUSES.includes(order.paymentStatus ?? '')) {
       return { enabled: false, reason: 'LAUNDRY_ORDER_NOT_PAYABLE' };
     }
-    if (!(Number(order.total) > 0)) return { enabled: false, reason: 'LAUNDRY_ORDER_NOT_PAYABLE' };
+    // Đợt 2b: QR theo số còn thiếu (đã trả một phần thì chỉ chuyển phần còn lại).
+    const remaining = order.balance?.remaining ?? 0;
+    if (!(remaining > 0)) return { enabled: false, reason: 'LAUNDRY_ORDER_NOT_PAYABLE' };
     const config = {
       ...(hotel.settings?.laundry?.vietqr ?? {}),
       descriptionPrefix: hotel.settings?.laundry?.vietqr?.descriptionPrefix ?? 'LAUNDRY',
     };
     const paymentRequest = this.vietqr.createPaymentRequest(config, {
-      amount: order.total,
+      amount: remaining,
       currency: order.currency,
       reference: order.orderCode,
     });
@@ -135,7 +144,7 @@ export class LaundryController {
         targetType: 'laundry_order',
         targetId: order.id,
         reference: order.orderCode,
-        expectedAmount: order.total,
+        expectedAmount: remaining,
         currency: order.currency,
         transferContent: paymentRequest.transferContent,
         source: 'vietqr',
@@ -183,9 +192,10 @@ export class LaundryController {
     const context = req.user?.context ?? {};
     // Key gắn phòng: phòng lấy từ key, bỏ qua giá trị client gửi (A2).
     // Key không gắn phòng: khách tự nhập, đánh dấu chưa xác thực.
-    const roomBound = Boolean(context.roomNumber);
+    const roomBound = this.roomBound(req);
     const roomNumber = roomBound ? `${context.roomNumber}` : dto.roomNumber?.trim() || undefined;
-    const { settings, timeZone } = await this.orderingContext(req.user.hotelId);
+    const { settings, timeZone, billing, policy } = await this.orderingContext(req.user.hotelId);
+    if (dto.paymentPreference === 'room_charge' && !(roomBound && policy.roomCharge.enabled)) throw new BadRequestException('ROOM_CHARGE_NOT_AVAILABLE');
     const now = new Date();
     const pickupSlot = dto.pickupSlotStart ? resolvePickupSlot(settings, dto.pickupSlotStart, now, timeZone) : null;
     if (dto.pickupSlotStart && !pickupSlot) throw new BadRequestException('LAUNDRY_PICKUP_SLOT_INVALID');
@@ -205,7 +215,7 @@ export class LaundryController {
         apiKeyContext: context,
         actor: req.user?.keyLabel ?? 'guest',
       },
-    }, { express: dto.express === true, pickupSlot, settings, timeZone, now });
+    }, { express: dto.express === true, pickupSlot, settings, timeZone, now, billing, paymentPreference: dto.paymentPreference });
     this.notifications.notifyLaundryOrderEvent({
       eventType: 'laundry_order.submitted',
       order,
@@ -225,7 +235,14 @@ export class LaundryController {
     return {
       settings: normalizeLaundrySettings(hotel?.settings?.laundry),
       timeZone: hotel?.settings?.timezone || DEFAULT_HOTEL_TIMEZONE,
+      billing: resolveServiceBilling(hotel?.settings, 'laundry'),
+      policy: normalizeHotelBillingPolicy(hotel?.settings),
     };
+  }
+
+  /** Key/token gắn cố định với phòng (không phải QR bàn): phòng lấy từ key là phòng đã xác thực. */
+  private roomBound(req: any) {
+    return req.user?.keyType !== 'table_qr' && Boolean(req.user?.context?.roomNumber);
   }
 
   private guestActor(req: any, guestToken?: string): LaundryGuestActor {

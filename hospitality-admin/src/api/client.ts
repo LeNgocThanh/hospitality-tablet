@@ -338,6 +338,13 @@ export const restaurantApi = {
     api.get(`/v1/admin/hotels/${slug}/restaurant/reports/summary`, { params }),
 };
 
+/** Khoản ghi vào phòng còn chờ thu (đợt 2b), lễ tân thu lúc checkout. */
+export const roomChargesApi = {
+  list: (slug: string, params?: { roomNumber?: string }) => api.get(`/v1/admin/hotels/${slug}/room-charges`, { params }),
+  settle: (slug: string, roomNumber: string, data: { method: string; reference?: string; note?: string }) =>
+    api.post(`/v1/admin/hotels/${slug}/room-charges/${encodeURIComponent(roomNumber)}/settle`, data),
+};
+
 export const laundryApi = {
   listCategories: (slug: string) => api.get(`/v1/admin/hotels/${slug}/laundry/categories`),
   createCategory: (slug: string, data: any) => api.post(`/v1/admin/hotels/${slug}/laundry/categories`, data),
@@ -362,8 +369,17 @@ export const laundryApi = {
     api.get(`/v1/admin/hotels/${slug}/laundry/payment-transactions`, { params }),
   confirmPaymentTransaction: (slug: string, id: string, data: { note?: string; acceptShortfall?: boolean }) =>
     api.post(`/v1/admin/hotels/${slug}/laundry/payment-transactions/${id}/confirm`, data),
-  updatePaymentStatus: (slug: string, id: string, data: { paymentStatus: string; method?: string; reference?: string; note?: string }) =>
-    api.patch(`/v1/admin/hotels/${slug}/laundry/orders/${id}/payment-status`, data),
+  // Đợt 2b: thu/hoàn/ghi phòng ghi vào sổ giao dịch; trạng thái thanh toán tính từ sổ.
+  recordPayment: (slug: string, id: string, data: { amount?: number; method: string; reference?: string; note?: string }) =>
+    api.post(`/v1/admin/hotels/${slug}/laundry/orders/${id}/payments`, data),
+  refundPayment: (slug: string, id: string, data: { amount?: number; voidPaymentId?: string; method?: string; reason: string }) =>
+    api.post(`/v1/admin/hotels/${slug}/laundry/orders/${id}/refunds`, data),
+  chargeToRoom: (slug: string, id: string, data: { verifyRoom?: boolean; note?: string }) =>
+    api.post(`/v1/admin/hotels/${slug}/laundry/orders/${id}/room-charge`, data),
+  voidRoomCharge: (slug: string, id: string, data: { reason: string }) =>
+    api.post(`/v1/admin/hotels/${slug}/laundry/orders/${id}/room-charge/void`, data),
+  writeOff: (slug: string, id: string, data: { reason: string }) =>
+    api.post(`/v1/admin/hotels/${slug}/laundry/orders/${id}/write-off`, data),
   reportSummary:  (slug: string, params?: { from?: string; to?: string }) =>
     api.get(`/v1/admin/hotels/${slug}/laundry/reports/summary`, { params }),
 };

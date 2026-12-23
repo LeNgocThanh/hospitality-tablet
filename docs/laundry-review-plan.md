@@ -180,16 +180,89 @@ Test: `laundry-schedule.spec.ts`, `laundry.service.spec.ts` (giặt nhanh, hạn
 - Đổi cài đặt giờ/giặt nhanh chỉ áp dụng cho order mới (phụ phí và hạn trả được chụp vào order).
 
 **2b. Sổ giao dịch dịch vụ dùng chung và bộ tính phí/thuế** (Q35, Q36; ảnh hưởng cả restaurant)
-- Bảng dùng chung cho mọi dịch vụ có tiền: laundry trước, transport sau, restaurant chuyển dần.
-  - Mỗi dòng có: loại dịch vụ, id đơn, phòng, loại dòng (thu / hoàn / điều chỉnh / ghi vào phòng), số tiền thật, phương thức, mã tham chiếu, người làm.
-  - Cách ghi giống `dining_payments`.
-- Ghi vào phòng (`room_charge`):
-  - ghi một khoản còn mở theo số phòng;
-  - lễ tân có màn "khoản còn mở theo phòng" để thu lúc checkout;
-  - khi có PMS, các khoản này đẩy vào folio (lượt lưu trú vẫn để sau, theo hướng PMS).
-- Trạng thái thanh toán của order tính từ sổ: `unpaid` / `partial` / `paid` / `room_charged` / `refunded`. Không còn chuyển cờ tự do (C2). Chuyển thiếu/thừa qua webhook được ghi đúng số.
-- Bộ tính phí/thuế: tách phần phí phục vụ + VAT của restaurant (Q29) thành module dùng chung, mỗi dịch vụ có cấu hình riêng (C3).
-- Báo cáo (C5) đọc từ sổ, theo ngày thu và giờ khách sạn.
+
+Đã chốt (23/12/2026):
+- Restaurant trong 2b chỉ dùng chung bộ tính; gộp `dining_payments` vào sổ chung để sau.
+- Ghi vào phòng chỉ khi số phòng đã xác thực (tablet/key gắn phòng, hoặc staff xác nhận); có hạn mức mỗi phòng.
+- Hoàn tiền/điều chỉnh: staff có quyền thu tiền laundry làm được; vượt ngưỡng thì phải là quản lý (quyền `billing:refund:approve`).
+- Thuế mặc định laundry: VAT 8%, giá đã gồm VAT, không phí phục vụ.
+- Order cũ có cờ `paid`/`refunded`: tự tạo dòng sổ chuyển đổi.
+
+Thiết kế:
+
+1. Lib mới `libs/billing` (`@app/billing`):
+   - Bộ tính `computeBill`, `normalizeBillingSettings`, `roundMoney`, `zonedRange` chuyển từ restaurant sang; `restaurant-billing.ts` chỉ re-export nên restaurant tính y như cũ.
+   - `resolveServiceBilling(settings, service)`: đọc `settings.<service>.billing`, laundry thiếu cấu hình thì dùng mặc định laundry.
+   - Bảng `service_payments` và `ServiceLedgerService`.
+
+2. Bảng `service_payments`:
+
+   | Cột | Ý nghĩa |
+   |---|---|
+   | `hotelId`, `targetType`, `targetId`, `targetCode` | đơn của dịch vụ nào (`laundry_order`, sau này `transport_request`…) |
+   | `roomNumber` | phòng (dùng cho khoản ghi phòng) |
+   | `kind` | `payment`, `refund`, `adjustment`, `room_charge`, `room_settlement`, `room_charge_void` |
+   | `amount` | số có dấu: thu/ghi phòng/điều chỉnh giảm nợ là dương, hoàn/huỷ ghi phòng là âm |
+   | `method` | `cash`, `bank_transfer`, `card`, `qr`, `room`, `other` |
+   | `reference` | mã giao dịch ngân hàng; một mã QR chỉ ghi một lần (unique theo khách sạn) |
+   | `note`, `actor`, `metadata`, `createdAt` | lý do, người làm, ngày ghi (báo cáo theo ngày này) |
+
+   Không sửa/xoá dòng cũ: sai thì ghi thêm dòng âm.
+
+3. Từ sổ tính ra số của đơn:
+   - Tiền đã thu = payment + room_settlement + refund.
+   - Đang ghi phòng = room_charge − room_settlement − room_charge_void.
+   - Đã phủ = tiền đã thu + đang ghi phòng + điều chỉnh.
+   - Phải trả = tổng đơn (đơn huỷ: 0); còn thiếu = phải trả − đã phủ; thừa nếu âm.
+   - Trạng thái thanh toán:
+     - đơn huỷ: còn tiền → `refund_due` (cần hoàn), đã hoàn hết → `refunded`, chưa từng thu → `voided`;
+     - chưa phủ gì: `refunded` nếu đã hoàn, ngược lại `unpaid`;
+     - còn thiếu → `partial`;
+     - đủ: còn khoản ghi phòng → `room_charged`, không → `paid`.
+   - Order lưu lại `paidTotal`, `roomChargeOpen`, `adjustmentTotal`, `paymentStatus` sau mỗi lần ghi (cùng transaction có khoá dòng order). Không còn API đặt cờ tự do (C2).
+
+4. Thao tác (admin, quyền `miniapp:laundry:payment:update`):
+   - Thu tiền: mặc định số còn thiếu; không cho thu quá số còn thiếu (`PAYMENT_EXCEEDS_BALANCE`).
+   - Hoàn tiền: bắt buộc lý do; không quá số đã thu; huỷ đúng một khoản thu nhập nhầm (`voidPaymentId`); vượt `billing.refundApprovalThreshold` (mặc định 500 000) mà không có quyền `billing:refund:approve` → `REFUND_NEEDS_MANAGER_APPROVAL`.
+   - Ghi vào phòng: số còn thiếu; đơn phải có phòng đã xác thực hoặc staff tick "đã xác nhận khách ở phòng này" (ghi `roomVerifiedBy`); tổng khoản đang mở của phòng (mọi dịch vụ) không vượt `billing.roomCharge.limitPerRoom` (mặc định 5 000 000, 0 = không giới hạn); tắt được bằng `billing.roomCharge.enabled`.
+   - Huỷ ghi phòng: bắt buộc lý do.
+   - Huỷ đơn khi đã thu hoặc đang ghi phòng → `LAUNDRY_ORDER_HAS_PAYMENT` (phải hoàn/huỷ ghi phòng trước).
+
+5. Khách chọn "ghi vào phòng" lúc đặt (chỉ hiện khi key gắn phòng): lưu `paymentPreference`, staff thấy nhãn và bấm ghi phòng lúc trả đồ. Tự ghi phòng khi trả đồ để sau.
+
+6. Màn "Khoản ghi phòng" (admin, quyền `billing:read`; thu bằng `billing:room_charge:settle`): danh sách phòng có khoản mở, chi tiết từng đơn; thu một lần cho cả phòng (ghi `room_settlement` cho từng đơn, chọn phương thức). Lễ tân có hai quyền này.
+
+7. VietQR laundry:
+   - Mã QR theo số còn thiếu, không theo tổng.
+   - Webhook ghi đúng số tiền về vào sổ (như restaurant, Q28): thiếu → `partial`, thừa → hiện tiền thừa, lệch trong tolerance → ghi điều chỉnh phần thiếu. Đơn đã huỷ mà tiền về → ghi vào sổ, đơn thành `refund_due`, giao dịch chờ tra soát.
+   - Xác nhận tay giao dịch: tiền chưa vào sổ thì ghi; thiếu phải chọn "chấp nhận thiếu" (ghi điều chỉnh).
+
+8. Thuế/phí laundry: `settings.laundry.billing` (cùng dạng restaurant). Chụp vào order (`billingSnapshot`), tách `serviceChargeTotal`, `vatTotal`, `roundingTotal`. Tổng = (tiền món + phụ phí nhanh) qua `computeBill`. Order cũ không tính lại.
+
+9. Báo cáo laundry đọc từ sổ theo ngày ghi, giờ khách sạn: đã thu (theo phương thức), đã hoàn, điều chỉnh, đang ghi phòng, còn phải thu, VAT/phí phục vụ.
+
+10. Chuyển dữ liệu cũ (chạy lúc khởi động, chạy lại không tạo trùng): order `paid` chưa có dòng sổ → một dòng `payment` bằng tổng (ngày = `paidAt`); `refunded` → thêm dòng `refund` cùng số; đánh dấu `metadata.migratedFrom = 'payment_status_flag'`.
+
+Tiến độ 2b (đã code, chưa chạy gateway thật):
+
+| Phần | Trạng thái |
+|---|---|
+| Lib `@app/billing`: bộ tính chung, bảng `service_payments`, `ServiceLedgerService`, chính sách `settings.billing` | xong |
+| Restaurant dùng bộ tính chung qua re-export, test cũ vẫn qua | xong |
+| Laundry: thuế/phí chụp vào order, thu/hoàn/điều chỉnh/ghi phòng/huỷ ghi phòng/thu lúc checkout qua sổ, trạng thái tính từ sổ | xong |
+| Bỏ API đặt cờ `PATCH orders/:id/payment-status` (C2) | xong |
+| Webhook + xác nhận tay VietQR ghi vào sổ; QR theo số còn thiếu; đơn huỷ có tiền về → `refund_due` | xong |
+| Quyền `billing:read`, `billing:room_charge:settle` (lễ tân, quản trị), `billing:refund:approve` (quản trị) | xong |
+| Admin: trang Giặt là (thu/hoàn/ghi phòng, xem sổ, báo cáo mới), trang Khoản ghi phòng, cài đặt thuế laundry + chính sách thu tiền | xong |
+| Mini-app: tạm tính VAT/phí, chọn ghi vào phòng (thiết bị gắn phòng), nhãn thanh toán | xong |
+| Chuyển dữ liệu cũ (chạy khi gateway khởi động) | xong, chưa chạy trên DB thật |
+
+Để lại:
+- Tự ghi phòng khi trả đồ theo lựa chọn của khách: hiện staff bấm.
+- Duyệt hoàn tiền dạng hàng chờ (staff gửi, quản lý duyệt): hiện vượt ngưỡng thì quản lý tự làm.
+- Kiểm hạn mức phòng chưa khoá theo phòng: hai lần ghi phòng đồng thời có thể vượt nhẹ hạn mức.
+- Staff app chưa có thao tác thu tiền laundry (chỉ admin web).
+- Gộp `dining_payments` của restaurant vào sổ chung.
 
 **2c. Kiểm đồ, tình trạng đồ, bồi thường** (B1, Q32, Q38)
 - Màn kiểm đồ cho staff:

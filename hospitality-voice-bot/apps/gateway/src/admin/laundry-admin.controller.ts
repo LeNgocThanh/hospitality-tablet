@@ -1,7 +1,10 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, Request, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { IsBoolean, IsIn, IsOptional, IsString } from 'class-validator';
-import { LAUNDRY_ORDER_STATUSES, LAUNDRY_ORDERABLE_SERVICE_TYPES, LaundryOrderStatus, LaundryPaymentMethod, LaundryPaymentStatus, LaundryService, LaundryServiceType } from '@app/laundry';
+import { IsBoolean, IsIn, IsNumber, IsOptional, IsPositive, IsString, IsUUID, MaxLength } from 'class-validator';
+import { Type } from 'class-transformer';
+import { BILLING_PERMISSIONS, normalizeHotelBillingPolicy, SERVICE_MONEY_METHODS, ServicePaymentMethod } from '@app/billing';
+import { HotelService } from '@app/hotel';
+import { ApprovalLimit, LAUNDRY_ORDER_STATUSES, LAUNDRY_ORDERABLE_SERVICE_TYPES, LAUNDRY_PAYMENT_STATUSES, LaundryOrderStatus, LaundryPaymentStatus, LaundryService, LaundryServiceType } from '@app/laundry';
 import { VietqrService } from '@app/vietqr';
 import { PaymentTransactionStatus } from '@app/vietqr/entities/payment-transaction.entity';
 import { JwtAuthGuard } from '../auth/auth.guard';
@@ -48,15 +51,30 @@ class UpdateLaundryOrderStatusDto {
   @IsOptional() @IsString() note?: string;
 }
 
-class UpdateLaundryPaymentStatusDto {
-  @IsString()
-  @IsIn(['unpaid', 'paid', 'refunded', 'voided'])
-  paymentStatus: LaundryPaymentStatus;
-  @IsOptional()
-  @IsIn(['cash', 'bank_transfer', 'card', 'qr', 'room_charge', 'other'])
-  method?: LaundryPaymentMethod;
-  @IsOptional() @IsString() reference?: string;
-  @IsOptional() @IsString() note?: string;
+/** Thu tiền (đợt 2b): ghi một dòng vào sổ. Không có `amount` thì thu đúng số còn thiếu. */
+class RecordLaundryPaymentDto {
+  @IsOptional() @Type(() => Number) @IsNumber() @IsPositive() amount?: number;
+  @IsString() @IsIn(SERVICE_MONEY_METHODS) method: ServicePaymentMethod;
+  @IsOptional() @IsString() @MaxLength(120) reference?: string;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+/** Hoàn tiền: bắt buộc lý do; `voidPaymentId` để huỷ đúng một khoản thu nhập nhầm. */
+class RefundLaundryPaymentDto {
+  @IsOptional() @Type(() => Number) @IsNumber() @IsPositive() amount?: number;
+  @IsOptional() @IsUUID() voidPaymentId?: string;
+  @IsOptional() @IsString() @IsIn(SERVICE_MONEY_METHODS) method?: ServicePaymentMethod;
+  @IsString() @MaxLength(500) reason: string;
+}
+
+class RoomChargeLaundryDto {
+  /** Staff xác nhận khách đang ở phòng ghi trên order (khi order không đặt từ key gắn phòng). */
+  @IsOptional() @IsBoolean() verifyRoom?: boolean;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+class ReasonDto {
+  @IsString() @MaxLength(500) reason: string;
 }
 
 class ConfirmPaymentTransactionDto {
@@ -75,6 +93,7 @@ export class LaundryAdminController {
     private readonly laundry: LaundryService,
     private readonly vietqr: VietqrService,
     private readonly notifications: NotificationsService,
+    private readonly hotels: HotelService,
   ) {}
 
   @Get('categories')
@@ -154,25 +173,26 @@ export class LaundryAdminController {
 
   @Get('orders')
   @ApiOperation({ summary: 'Danh sách order giặt là' })
-  listOrders(@Param('slug') slug: string, @Query('status') status?: LaundryOrderStatus, @Query('from') from?: string, @Query('to') to?: string) {
-    return this.laundry.listOrders(slug, { status, from, to });
+  async listOrders(@Param('slug') slug: string, @Query('status') status?: LaundryOrderStatus, @Query('from') from?: string, @Query('to') to?: string) {
+    return this.laundry.listOrders(slug, { status, from, to, timeZone: await this.timeZone(slug) });
   }
 
   @Get('bills')
   @ApiOperation({ summary: 'Danh sách bill giặt là' })
-  listBills(
+  async listBills(
     @Param('slug') slug: string,
     @Query('paymentStatus') paymentStatus?: LaundryPaymentStatus,
     @Query('from') from?: string,
     @Query('to') to?: string,
   ) {
-    return this.laundry.listBills(slug, { paymentStatus, from, to });
+    const filter = paymentStatus && LAUNDRY_PAYMENT_STATUSES.includes(paymentStatus) ? paymentStatus : undefined;
+    return this.laundry.listBills(slug, { paymentStatus: filter, from, to, timeZone: await this.timeZone(slug) });
   }
 
   @Get('reports/summary')
   @ApiOperation({ summary: 'Báo cáo tổng hợp giặt là' })
-  getReport(@Param('slug') slug: string, @Query('from') from?: string, @Query('to') to?: string) {
-    return this.laundry.getReport(slug, from, to);
+  async getReport(@Param('slug') slug: string, @Query('from') from?: string, @Query('to') to?: string) {
+    return this.laundry.getReport(slug, from, to, await this.timeZone(slug));
   }
 
   @Get('payment-transactions')
@@ -198,23 +218,37 @@ export class LaundryAdminController {
     const actor = buildAuditActorLabel(req.user);
     const current = await this.vietqr.findTransaction(slug, id);
     if (!current || current.targetType !== 'laundry_order') throw new BadRequestException('PAYMENT_TRANSACTION_NOT_FOUND');
-    const order = await this.laundry.getOrder(slug, current.targetId);
-    const settlement = laundryManualSettlement(order, current.receivedAmount);
-    // C1: tiền nhận thiếu thì không tự đánh dấu đã trả; staff phải chọn chấp nhận thiếu.
+    const summary = await this.laundry.getPaymentSummary(slug, current.targetId);
+    // Webhook đã ghi tiền vào sổ (theo mã giao dịch ngân hàng) thì không ghi lại.
+    const alreadyRecorded = current.providerTransactionId
+      ? Boolean(await this.laundry.findPaymentByQrReference(slug, current.providerTransactionId))
+      : false;
+    const settlement = laundryManualSettlement(summary, current.receivedAmount, alreadyRecorded);
+    // C1: tiền nhận thiếu thì không tự coi là đủ; staff phải chọn chấp nhận thiếu.
     if (settlement.shortfall > 0 && !dto.acceptShortfall) throw new BadRequestException('PAYMENT_AMOUNT_SHORT');
-    const transaction = await this.vietqr.confirmTransactionManually(slug, id, actor, dto.note);
-    if (settlement.markPaid) {
-      const detail = settlement.shortfall > 0
-        ? `Chấp nhận thiếu ${settlement.shortfall} ${order.currency}`
-        : settlement.overpaid > 0 ? `Khách chuyển thừa ${settlement.overpaid} ${order.currency}, cần hoàn` : '';
-      const paidOrder = await this.laundry.updatePaymentStatus(slug, order.id, 'paid', {
+    if (settlement.record > 0) {
+      await this.laundry.recordPayment(slug, current.targetId, {
+        amount: settlement.record,
         method: 'qr',
-        reference: transaction.providerTransactionId || transaction.reference,
-        note: [dto.note || transaction.note, detail].filter(Boolean).join(' · ') || undefined,
-      }, actor);
-      this.notifyPayment(paidOrder, buildAuditActor(req.user));
+        reference: current.providerTransactionId || `manual:${current.id}`,
+        note: dto.note || current.note,
+        actor,
+        metadata: { paymentTransactionId: current.id, confirmedManually: true },
+      });
     }
-    return { ...transaction, orderMarkedPaid: settlement.markPaid, shortfall: settlement.shortfall, overpaid: settlement.overpaid };
+    if (settlement.shortfall > 0) {
+      await this.laundry.writeOffShortfall(slug, current.targetId, {
+        amount: settlement.shortfall,
+        reason: dto.note?.trim() || `Chấp nhận khách chuyển thiếu (giao dịch ${current.reference ?? current.id})`,
+        actor,
+        approvalLimit: await this.approvalLimit(slug, req.user),
+        metadata: { paymentTransactionId: current.id },
+      });
+    }
+    const transaction = await this.vietqr.confirmTransactionManually(slug, id, actor, dto.note);
+    const order = await this.laundry.getOrder(slug, current.targetId);
+    this.notifyPayment(order, buildAuditActor(req.user));
+    return { ...transaction, paymentStatus: order.paymentStatus, recorded: settlement.record, shortfall: settlement.shortfall, overpaid: settlement.overpaid };
   }
 
   @Get('orders/:id')
@@ -240,17 +274,89 @@ export class LaundryAdminController {
     return result.order;
   }
 
-  @Patch('orders/:id/payment-status')
+  @Post('orders/:id/payments')
   @RequirePermissions('miniapp:laundry:payment:update')
-  @ApiOperation({ summary: 'Cập nhật thanh toán bill giặt là' })
-  async updatePaymentStatus(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: UpdateLaundryPaymentStatusDto, @Request() req: any) {
-    const order = await this.laundry.updatePaymentStatus(slug, id, dto.paymentStatus, {
+  @ApiOperation({ summary: 'Thu tiền order giặt là (ghi vào sổ giao dịch)' })
+  async recordPayment(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: RecordLaundryPaymentDto, @Request() req: any) {
+    const result = await this.laundry.recordPayment(slug, id, {
+      amount: dto.amount,
       method: dto.method,
       reference: dto.reference,
       note: dto.note,
-    }, buildAuditActorLabel(req.user));
+      actor: buildAuditActorLabel(req.user),
+      rejectOverBalance: true,
+    });
+    if (result.status === 'duplicate') throw new BadRequestException('PAYMENT_ALREADY_RECORDED');
+    return this.afterPayment(slug, id, req);
+  }
+
+  @Post('orders/:id/refunds')
+  @RequirePermissions('miniapp:laundry:payment:update')
+  @ApiOperation({ summary: 'Hoàn tiền / huỷ khoản thu nhập nhầm (bắt buộc lý do)' })
+  async refundPayment(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: RefundLaundryPaymentDto, @Request() req: any) {
+    await this.laundry.refundPayment(slug, id, {
+      amount: dto.amount,
+      voidPaymentId: dto.voidPaymentId,
+      method: dto.method,
+      reason: dto.reason,
+      actor: buildAuditActorLabel(req.user),
+      approvalLimit: await this.approvalLimit(slug, req.user),
+    });
+    return this.afterPayment(slug, id, req);
+  }
+
+  @Post('orders/:id/room-charge')
+  @RequirePermissions('miniapp:laundry:payment:update')
+  @ApiOperation({ summary: 'Ghi số còn thiếu vào phòng, thu lúc checkout' })
+  async chargeToRoom(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: RoomChargeLaundryDto, @Request() req: any) {
+    const hotel = await this.hotels.findBySlug(slug);
+    await this.laundry.chargeToRoom(slug, id, {
+      policy: normalizeHotelBillingPolicy(hotel.settings),
+      verifyRoom: dto.verifyRoom === true,
+      note: dto.note,
+      actor: buildAuditActorLabel(req.user),
+    });
+    return this.afterPayment(slug, id, req);
+  }
+
+  @Post('orders/:id/room-charge/void')
+  @RequirePermissions('miniapp:laundry:payment:update')
+  @ApiOperation({ summary: 'Huỷ khoản ghi phòng còn mở (bắt buộc lý do)' })
+  async voidRoomCharge(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: ReasonDto, @Request() req: any) {
+    await this.laundry.voidRoomCharge(slug, id, {
+      reason: dto.reason,
+      actor: buildAuditActorLabel(req.user),
+      approvalLimit: await this.approvalLimit(slug, req.user),
+    });
+    return this.afterPayment(slug, id, req);
+  }
+
+  @Post('orders/:id/write-off')
+  @RequirePermissions('miniapp:laundry:payment:update')
+  @ApiOperation({ summary: 'Bỏ phần còn thiếu (chấp nhận khách trả thiếu), bắt buộc lý do' })
+  async writeOff(@Param('slug') slug: string, @Param('id') id: string, @Body() dto: ReasonDto, @Request() req: any) {
+    await this.laundry.writeOffShortfall(slug, id, {
+      reason: dto.reason,
+      actor: buildAuditActorLabel(req.user),
+      approvalLimit: await this.approvalLimit(slug, req.user),
+    });
+    return this.afterPayment(slug, id, req);
+  }
+
+  private async afterPayment(slug: string, id: string, req: any) {
+    const order = await this.laundry.getOrder(slug, id);
     this.notifyPayment(order, buildAuditActor(req.user));
     return order;
+  }
+
+  /** Hoàn/điều chỉnh vượt ngưỡng phải có quyền quản lý (`billing:refund:approve`). */
+  private async approvalLimit(slug: string, user: any): Promise<ApprovalLimit> {
+    return laundryApprovalLimit(user, normalizeHotelBillingPolicy((await this.hotels.findBySlug(slug)).settings).refundApprovalThreshold);
+  }
+
+  private async timeZone(slug: string) {
+    const hotel = await this.hotels.findBySlug(slug).catch(() => null);
+    return hotel?.settings?.timezone || undefined;
   }
 
   private notifyPayment(order: any, actor: any) {
@@ -271,19 +377,29 @@ export class LaundryAdminController {
   }
 }
 
+/** Người có quyền duyệt (hoặc quản trị nền tảng) không bị giới hạn; người khác bị giới hạn ở ngưỡng. */
+export function laundryApprovalLimit(user: any, threshold: number): ApprovalLimit {
+  const permissions: string[] = Array.isArray(user?.permissions) ? user.permissions : [];
+  if (user?.type === 'env_admin' || permissions.includes('platform:manage') || permissions.includes(BILLING_PERMISSIONS.approveRefund)) return null;
+  return threshold;
+}
+
 /**
- * Xác nhận tay một giao dịch laundry: so số tiền thực nhận với tổng order.
- * - chưa ghi nhận số tiền (giao dịch `pending`, staff tự đối chiếu sao kê) → coi là đủ;
- * - order đã `paid` → không đổi gì (giao dịch là tiền thừa, chỉ ghi nhận).
+ * Xác nhận tay một giao dịch laundry (đợt 2b):
+ * - webhook đã ghi tiền vào sổ → không ghi lại, chỉ xét phần còn thiếu;
+ * - chưa ghi, có số tiền thực nhận → ghi đúng số đó;
+ * - chưa ghi, không có số tiền (giao dịch `pending`, staff tự đối chiếu sao kê) → ghi đúng số còn thiếu.
+ * `shortfall` > 0 thì staff phải chọn chấp nhận thiếu (ghi điều chỉnh).
  */
-export function laundryManualSettlement(order: { total?: string | number; paymentStatus?: string }, receivedAmount?: string | number | null) {
-  const due = Number(order.total ?? 0);
-  const received = receivedAmount === null || receivedAmount === undefined || receivedAmount === '' ? null : Number(receivedAmount);
-  if (order.paymentStatus === 'paid') return { markPaid: false, shortfall: 0, overpaid: received ?? 0 };
-  if (received === null || !Number.isFinite(received)) return { markPaid: true, shortfall: 0, overpaid: 0 };
+export function laundryManualSettlement(summary: { remaining: number }, receivedAmount?: string | number | null, alreadyRecorded = false) {
+  const remaining = Math.max(0, Number(summary.remaining ?? 0));
+  const parsed = receivedAmount === null || receivedAmount === undefined || receivedAmount === '' ? null : Number(receivedAmount);
+  const received = parsed !== null && Number.isFinite(parsed) ? parsed : null;
+  if (alreadyRecorded) return { record: 0, shortfall: remaining, overpaid: 0 };
+  const record = received ?? remaining;
   return {
-    markPaid: true,
-    shortfall: Math.max(0, due - received),
-    overpaid: Math.max(0, received - due),
+    record,
+    shortfall: Math.max(0, Math.round((remaining - record) * 100) / 100),
+    overpaid: Math.max(0, Math.round((record - remaining) * 100) / 100),
   };
 }

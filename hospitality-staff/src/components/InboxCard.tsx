@@ -15,6 +15,7 @@ import {
   ORDER_STATUSES,
   LAUNDRY_STATUSES,
   LAUNDRY_STATUS_LABEL,
+  PAYMENT_STATUS_LABEL,
   TRANSPORT_STATUSES,
   MAINTENANCE_STATUSES,
   MAINTENANCE_STAGES,
@@ -303,7 +304,7 @@ export function InboxCard({
                 </Badge>
                 {raw.paymentStatus && (
                   <Badge tone={raw.paymentStatus === 'paid' ? 'green' : 'slate'} className="font-extrabold scale-90">
-                    {raw.paymentStatus}
+                    {PAYMENT_STATUS_LABEL[raw.paymentStatus] ?? raw.paymentStatus}
                   </Badge>
                 )}
                 {raw.partnerName && (

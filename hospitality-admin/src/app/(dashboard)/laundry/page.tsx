@@ -26,13 +26,27 @@ type LaundryOrder = {
   expressSurcharge?: string;
   promisedAt?: string;
   total: string;
+  vatTotal?: string;
+  serviceChargeTotal?: string;
+  paidTotal?: string;
+  roomChargeOpen?: string;
+  adjustmentTotal?: string;
   currency: string;
   createdAt: string;
+  metadata?: Record<string, any>;
 };
+/** Một dòng sổ giao dịch (đợt 2b). */
+type LedgerRow = { id: string; kind: string; amount: string; currency: string; method: string; reference?: string; note?: string; actor?: string; createdAt: string; metadata?: Record<string, any> };
 type LaundryReport = {
   totalOrders: number;
   totalRevenue: number;
   unpaidAmount: number;
+  orderValue?: number;
+  vatTotal?: number;
+  serviceChargeTotal?: number;
+  refundDueAmount?: number;
+  roomChargeOpen?: number;
+  money?: { collected: number; refunded: number; netCollected: number; adjustments: number; roomCharged: number; roomSettled: number; byMethod: Record<string, number> };
   byStatus: Record<string, number>;
   byPaymentStatus: Record<string, number>;
   itemSales: Array<{ itemId: string; name: LocalizedText; quantity: number; revenue: number }>;
@@ -81,21 +95,74 @@ function orderStatusOptions(current: string) {
   return [...next, ORDER_STATUSES.find(status => status.value === 'cancelled')!];
 }
 
+/** Trạng thái thanh toán tính từ sổ giao dịch (đợt 2b), không chọn tay. */
 const PAYMENT_STATUSES = [
   { value: 'unpaid', label: 'Chưa thanh toán' },
+  { value: 'partial', label: 'Trả một phần' },
   { value: 'paid', label: 'Đã thanh toán' },
+  { value: 'room_charged', label: 'Ghi vào phòng' },
+  { value: 'refund_due', label: 'Cần hoàn tiền' },
   { value: 'refunded', label: 'Đã hoàn tiền' },
-  { value: 'voided', label: 'Đã hủy thanh toán' },
+  { value: 'voided', label: 'Huỷ, chưa thu' },
 ];
 
+/** Phương thức thu tiền thật. Ghi vào phòng là thao tác riêng. */
 const PAYMENT_METHODS = [
   { value: 'cash', label: 'Tiền mặt' },
   { value: 'bank_transfer', label: 'Chuyển khoản' },
   { value: 'card', label: 'Thẻ' },
   { value: 'qr', label: 'QR' },
-  { value: 'room_charge', label: 'Ghi nợ phòng' },
   { value: 'other', label: 'Khác' },
 ];
+
+const LEDGER_KIND_LABEL: Record<string, string> = {
+  payment: 'Thu tiền',
+  refund: 'Hoàn tiền',
+  adjustment: 'Điều chỉnh',
+  room_charge: 'Ghi vào phòng',
+  room_settlement: 'Thu khoản ghi phòng',
+  room_charge_void: 'Huỷ ghi phòng',
+};
+
+const METHOD_LABEL: Record<string, string> = { cash: 'Tiền mặt', bank_transfer: 'Chuyển khoản', card: 'Thẻ', qr: 'QR', room: 'Phòng', other: 'Khác', room_charge: 'Ghi nợ phòng' };
+
+const PAYMENT_ERROR: Record<string, string> = {
+  PAYMENT_EXCEEDS_BALANCE: 'Số tiền vượt số còn thiếu.',
+  PAYMENT_ALREADY_RECORDED: 'Mã giao dịch này đã được ghi.',
+  INVALID_PAYMENT_AMOUNT: 'Số tiền không hợp lệ.',
+  LAUNDRY_ORDER_CANCELLED: 'Order đã huỷ.',
+  REFUND_REASON_REQUIRED: 'Cần nhập lý do.',
+  REFUND_EXCEEDS_PAID: 'Số hoàn vượt số đã thu.',
+  REFUND_NEEDS_MANAGER_APPROVAL: 'Vượt ngưỡng: cần quản lý thực hiện.',
+  LAUNDRY_PAYMENT_ALREADY_VOIDED: 'Khoản này đã được huỷ.',
+  ROOM_CHARGE_DISABLED: 'Khách sạn đang tắt ghi vào phòng.',
+  ROOM_CHARGE_NO_ROOM: 'Order không có số phòng.',
+  ROOM_NOT_VERIFIED: 'Phòng chưa xác thực.',
+  ROOM_CHARGE_LIMIT_EXCEEDED: 'Vượt hạn mức ghi phòng của phòng này.',
+  NOTHING_TO_CHARGE: 'Order không còn tiền phải thu.',
+  NO_OPEN_ROOM_CHARGE: 'Không có khoản ghi phòng đang mở.',
+  NOTHING_TO_WRITE_OFF: 'Không còn phần thiếu.',
+  PAYMENT_AMOUNT_SHORT: 'Khách chuyển thiếu.',
+};
+
+function errorMessage(err: any, fallback: string) {
+  const code = err?.response?.data?.message;
+  return PAYMENT_ERROR[code] ?? (typeof code === 'string' ? code : fallback);
+}
+
+/** Số còn thiếu tính như backend (`summarizeLedger`). */
+function orderRemaining(order: LaundryOrder) {
+  if (order.status === 'cancelled') return 0;
+  const covered = Number(order.paidTotal ?? 0) + Number(order.roomChargeOpen ?? 0) + Number(order.adjustmentTotal ?? 0);
+  return Math.max(0, Math.round((Number(order.total ?? 0) - covered) * 100) / 100);
+}
+
+function paymentVariant(status?: string): 'success' | 'warning' | 'gray' | 'info' {
+  if (status === 'paid') return 'success';
+  if (status === 'partial' || status === 'refund_due') return 'warning';
+  if (status === 'room_charged') return 'info';
+  return 'gray';
+}
 
 function pickText(value: LocalizedText | undefined) {
   if (!value) return '';
@@ -123,6 +190,10 @@ function paymentTransactionLabel(value: string) {
   return {
     pending: 'Chờ đối soát',
     matched: 'Đã khớp',
+    within_tolerance: 'Lệch trong ngưỡng',
+    partial: 'Chuyển thiếu',
+    overpaid: 'Chuyển thừa',
+    unmatched: 'Không khớp order',
     amount_mismatch: 'Lệch tiền',
     manual_confirmed: 'Xác nhận tay',
     cancelled: 'Đã hủy',
@@ -279,18 +350,57 @@ export default function LaundryPage() {
       const code = err?.response?.data?.message;
       const messages: Record<string, string> = {
         LAUNDRY_STATUS_TRANSITION_INVALID: 'Trạng thái chỉ được đi tiến.',
-        LAUNDRY_ORDER_HAS_PAYMENT: 'Order đã thu tiền: hoàn tiền trước khi huỷ.',
+        LAUNDRY_ORDER_HAS_PAYMENT: 'Order còn tiền đã thu hoặc khoản ghi phòng: hoàn/huỷ ghi phòng trước khi huỷ.',
       };
       setToast({ msg: messages[code] ?? (typeof code === 'string' ? code : 'Không đổi được trạng thái'), type: 'error' });
     }
     await loadData();
   }
 
-  async function updatePaymentStatus(order: LaundryOrder, paymentStatus: string, method?: string) {
-    const reference = paymentStatus === 'paid' ? prompt('Mã tham chiếu thanh toán nếu có') ?? undefined : undefined;
-    const note = prompt('Ghi chú thanh toán nếu có') ?? undefined;
-    await laundryApi.updatePaymentStatus(hotelSlug, order.id, { paymentStatus, method, reference, note });
+  /** Chạy một thao tác thu/hoàn, báo lỗi theo mã backend rồi tải lại. */
+  async function runPayment(action: () => Promise<unknown>, success: string) {
+    try {
+      await action();
+      setToast({ msg: success, type: 'success' });
+    } catch (err: any) {
+      setToast({ msg: errorMessage(err, 'Không thực hiện được'), type: 'error' });
+    }
     await loadData();
+  }
+
+  async function onPaymentAction(order: LaundryOrder, action: PaymentAction, method: string) {
+    const remaining = orderRemaining(order);
+    if (action === 'pay') {
+      const input = prompt(`Số tiền thu (còn thiếu ${money(remaining, order.currency)})`, String(remaining));
+      if (input === null) return;
+      const reference = method === 'cash' ? undefined : prompt('Mã tham chiếu nếu có') ?? undefined;
+      await runPayment(() => laundryApi.recordPayment(hotelSlug, order.id, { amount: Number(input), method, reference: reference || undefined }), 'Đã ghi khoản thu');
+    } else if (action === 'room') {
+      const verified = order.metadata?.roomVerified === true;
+      if (!verified && !confirm(`Order chưa đặt từ thiết bị gắn phòng. Anh/chị xác nhận khách đang ở phòng ${order.roomNumber ?? '?'}?`)) return;
+      await runPayment(() => laundryApi.chargeToRoom(hotelSlug, order.id, { verifyRoom: !verified }), `Đã ghi ${money(remaining, order.currency)} vào phòng ${order.roomNumber}`);
+    } else if (action === 'refund') {
+      const paid = Number(order.paidTotal ?? 0);
+      const input = prompt(`Số tiền hoàn (đã thu ${money(paid, order.currency)})`, String(paid));
+      if (input === null) return;
+      const reason = prompt('Lý do hoàn tiền (bắt buộc)');
+      if (!reason?.trim()) return;
+      await runPayment(() => laundryApi.refundPayment(hotelSlug, order.id, { amount: Number(input), method, reason }), 'Đã ghi hoàn tiền');
+    } else if (action === 'voidRoom') {
+      const reason = prompt('Lý do huỷ khoản ghi phòng (bắt buộc)');
+      if (!reason?.trim()) return;
+      await runPayment(() => laundryApi.voidRoomCharge(hotelSlug, order.id, { reason }), 'Đã huỷ khoản ghi phòng');
+    } else if (action === 'writeOff') {
+      const reason = prompt(`Bỏ phần còn thiếu ${money(remaining, order.currency)}. Lý do (bắt buộc)`);
+      if (!reason?.trim()) return;
+      await runPayment(() => laundryApi.writeOff(hotelSlug, order.id, { reason }), 'Đã bỏ phần thiếu');
+    }
+  }
+
+  async function voidLedgerRow(order: LaundryOrder, row: LedgerRow) {
+    const reason = prompt(`Huỷ khoản ${LEDGER_KIND_LABEL[row.kind] ?? row.kind} ${money(row.amount, row.currency)}. Lý do (bắt buộc)`);
+    if (!reason?.trim()) return;
+    await runPayment(() => laundryApi.refundPayment(hotelSlug, order.id, { voidPaymentId: row.id, reason }), 'Đã huỷ khoản thu');
   }
 
   async function confirmPaymentTransaction(transaction: PaymentTransaction) {
@@ -306,13 +416,13 @@ export default function LaundryPage() {
       }
       // Khách chuyển thiếu: chỉ đánh dấu đã trả khi staff chấp nhận phần thiếu.
       const received = transaction.receivedAmount ? money(transaction.receivedAmount, transaction.currency) : '?';
-      const ok = confirm(`Khách chuyển thiếu (nhận ${received}, cần ${money(transaction.expectedAmount, transaction.currency)}). Vẫn coi order là đã trả đủ?`);
+      const ok = confirm(`Khách chuyển thiếu (nhận ${received}, cần ${money(transaction.expectedAmount, transaction.currency)}). Vẫn coi order là đã trả đủ? (ghi điều chỉnh phần thiếu)`);
       if (!ok) return;
       try {
         await laundryApi.confirmPaymentTransaction(hotelSlug, transaction.id, { note, acceptShortfall: true });
         setToast({ msg: 'Đã xác nhận, chấp nhận khách trả thiếu', type: 'success' });
-      } catch {
-        setToast({ msg: 'Không xác nhận được thanh toán', type: 'error' });
+      } catch (err: any) {
+        setToast({ msg: errorMessage(err, 'Không xác nhận được thanh toán'), type: 'error' });
         return;
       }
     }
@@ -381,7 +491,9 @@ export default function LaundryPage() {
               filter={billFilter}
               onFilter={setBillFilter}
               onReload={reloadBills}
-              onPayment={updatePaymentStatus}
+              hotelSlug={hotelSlug}
+              onPaymentAction={onPaymentAction}
+              onVoidRow={voidLedgerRow}
               onConfirmPaymentTransaction={confirmPaymentTransaction}
             />
           )}
@@ -538,7 +650,7 @@ function OrdersTab({ orders, filter, onFilter, onReload, onStatus }: {
               {money(order.total, order.currency)}
               {order.express && Number(order.expressSurcharge ?? 0) > 0 ? <p className="text-xs text-gray-500">gồm phụ phí {money(order.expressSurcharge ?? 0, order.currency)}</p> : null}
             </div>,
-            <Badge key="payment" variant={order.paymentStatus === 'paid' ? 'success' : 'gray'}>{paymentLabel(order.paymentStatus)}</Badge>,
+            <Badge key="payment" variant={paymentVariant(order.paymentStatus)}>{paymentLabel(order.paymentStatus)}</Badge>,
             <div key="status" className="flex items-center gap-2">
               <Badge variant="info">{statusLabel(order.status)}</Badge>
               <Select value={order.status} onChange={e => onStatus(order, e.target.value)} className="w-40">
@@ -552,26 +664,33 @@ function OrdersTab({ orders, filter, onFilter, onReload, onStatus }: {
   );
 }
 
-function BillsTab({ bills, paymentTransactions, filter, onFilter, onReload, onPayment, onConfirmPaymentTransaction }: {
+type PaymentAction = 'pay' | 'room' | 'refund' | 'voidRoom' | 'writeOff';
+
+function BillsTab({ bills, paymentTransactions, filter, onFilter, onReload, hotelSlug, onPaymentAction, onVoidRow, onConfirmPaymentTransaction }: {
   bills: LaundryOrder[];
   paymentTransactions: PaymentTransaction[];
   filter: { paymentStatus: string; from: string; to: string };
   onFilter: (filter: { paymentStatus: string; from: string; to: string }) => void;
   onReload: () => void;
-  onPayment: (order: LaundryOrder, paymentStatus: string, method?: string) => void;
+  hotelSlug: string;
+  onPaymentAction: (order: LaundryOrder, action: PaymentAction, method: string) => void;
+  onVoidRow: (order: LaundryOrder, row: LedgerRow) => void;
   onConfirmPaymentTransaction: (transaction: PaymentTransaction) => void;
 }) {
   const [methodDraft, setMethodDraft] = useState<Record<string, string>>({});
-  useEffect(() => {
-    setMethodDraft(current => ({
-      ...Object.fromEntries(bills.map(order => [order.id, order.paymentMethod || 'cash'])),
-      ...current,
-    }));
-  }, [bills]);
+  const [openLedger, setOpenLedger] = useState<{ order: LaundryOrder; rows: LedgerRow[] } | null>(null);
+
+  async function showLedger(order: LaundryOrder) {
+    const res = await laundryApi.getOrder(hotelSlug, order.id);
+    setOpenLedger({ order, rows: res.data?.payments ?? [] });
+  }
 
   return (
     <Card>
-      <CardHeader><CardTitle className="flex items-center gap-2"><CreditCard className="h-5 w-5" /> Bills giặt là</CardTitle></CardHeader>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><CreditCard className="h-5 w-5" /> Bills giặt là</CardTitle>
+        <p className="text-xs text-gray-500">Trạng thái thanh toán tính từ sổ giao dịch: mỗi lần thu, hoàn, ghi phòng là một dòng, không sửa tay.</p>
+      </CardHeader>
       <CardContent className="space-y-4">
         <FilterBar>
           <Select value={filter.paymentStatus} onChange={e => onFilter({ ...filter, paymentStatus: e.target.value })}>
@@ -584,20 +703,65 @@ function BillsTab({ bills, paymentTransactions, filter, onFilter, onReload, onPa
         </FilterBar>
         <DataTable
           empty="Chưa có bill giặt là"
-          headers={['Bill', 'Khách/phòng', 'Tổng', 'Phương thức', 'Thanh toán', 'Cập nhật']}
-          rows={bills.map(order => [
-            <div key="bill"><p className="font-semibold">{order.orderCode}</p><p className="text-xs text-gray-500">{dateTime(order.createdAt)}</p></div>,
-            <div key="guest">{order.guestName || 'Khách'}{order.roomNumber ? <p className="text-xs text-gray-500">Phòng {order.roomNumber}</p> : null}</div>,
-            money(order.total, order.currency),
-            <Select key="method" value={methodDraft[order.id] ?? order.paymentMethod ?? 'cash'} onChange={e => setMethodDraft(current => ({ ...current, [order.id]: e.target.value }))} className="w-40">
-              {PAYMENT_METHODS.map(method => <option key={method.value} value={method.value}>{method.label}</option>)}
-            </Select>,
-            <Badge key="payment" variant={order.paymentStatus === 'paid' ? 'success' : 'gray'}>{paymentLabel(order.paymentStatus)}</Badge>,
-            <Select key="update" value={order.paymentStatus ?? 'unpaid'} onChange={e => onPayment(order, e.target.value, methodDraft[order.id] ?? order.paymentMethod ?? 'cash')} className="w-44">
-              {PAYMENT_STATUSES.map(status => <option key={status.value} value={status.value}>{status.label}</option>)}
-            </Select>,
-          ])}
+          headers={['Bill', 'Khách/phòng', 'Tiền', 'Thanh toán', 'Thao tác']}
+          rows={bills.map(order => {
+            const remaining = orderRemaining(order);
+            const paid = Number(order.paidTotal ?? 0);
+            const roomOpen = Number(order.roomChargeOpen ?? 0);
+            const method = methodDraft[order.id] ?? 'cash';
+            const cancelled = order.status === 'cancelled';
+            return [
+              <div key="bill"><p className="font-semibold">{order.orderCode}</p><p className="text-xs text-gray-500">{dateTime(order.createdAt)}</p></div>,
+              <div key="guest">
+                {order.guestName || 'Khách'}
+                {order.roomNumber ? <p className="text-xs text-gray-500">Phòng {order.roomNumber}{order.metadata?.roomVerified ? ' · đã xác thực' : ''}</p> : null}
+                {order.metadata?.paymentPreference === 'room_charge' ? <Badge variant="info">Khách chọn ghi phòng</Badge> : null}
+              </div>,
+              <div key="money" className="text-sm">
+                <p className="font-medium">{money(order.total, order.currency)}</p>
+                {Number(order.vatTotal ?? 0) > 0 ? <p className="text-xs text-gray-500">VAT {money(order.vatTotal ?? 0, order.currency)}</p> : null}
+                {paid ? <p className="text-xs text-gray-500">Đã thu {money(paid, order.currency)}</p> : null}
+                {roomOpen ? <p className="text-xs text-indigo-600">Ghi phòng {money(roomOpen, order.currency)}</p> : null}
+                {remaining ? <p className="text-xs text-amber-700">Còn thiếu {money(remaining, order.currency)}</p> : null}
+              </div>,
+              <Badge key="payment" variant={paymentVariant(order.paymentStatus)}>{paymentLabel(order.paymentStatus)}</Badge>,
+              <div key="actions" className="flex max-w-md flex-wrap items-center gap-2">
+                <Select value={method} onChange={e => setMethodDraft(current => ({ ...current, [order.id]: e.target.value }))} className="w-36">
+                  {PAYMENT_METHODS.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+                </Select>
+                {!cancelled && remaining > 0 ? <Button size="sm" onClick={() => onPaymentAction(order, 'pay', method)}>Thu tiền</Button> : null}
+                {!cancelled && remaining > 0 && order.roomNumber ? <Button size="sm" variant="outline" onClick={() => onPaymentAction(order, 'room', method)}>Ghi vào phòng</Button> : null}
+                {!cancelled && remaining > 0 && (paid > 0 || roomOpen > 0) ? <Button size="sm" variant="outline" onClick={() => onPaymentAction(order, 'writeOff', method)}>Bỏ phần thiếu</Button> : null}
+                {paid > 0 ? <Button size="sm" variant="outline" onClick={() => onPaymentAction(order, 'refund', method)}>Hoàn tiền</Button> : null}
+                {roomOpen > 0 ? <Button size="sm" variant="outline" onClick={() => onPaymentAction(order, 'voidRoom', method)}>Huỷ ghi phòng</Button> : null}
+                <Button size="sm" variant="ghost" onClick={() => showLedger(order)}>Sổ</Button>
+              </div>,
+            ];
+          })}
         />
+        {openLedger ? (
+          <div className="rounded-xl border bg-gray-50 p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-base font-semibold text-gray-900">Sổ giao dịch {openLedger.order.orderCode}</h3>
+              <Button size="sm" variant="ghost" onClick={() => setOpenLedger(null)}>Đóng</Button>
+            </div>
+            <DataTable
+              empty="Chưa có dòng nào"
+              headers={['Thời gian', 'Loại', 'Số tiền', 'Phương thức', 'Ghi chú', 'Người làm', '']}
+              rows={openLedger.rows.map(row => [
+                dateTime(row.createdAt),
+                <span key="kind">{LEDGER_KIND_LABEL[row.kind] ?? row.kind}{row.metadata?.migratedFrom ? <span className="block text-xs text-gray-400">chuyển từ dữ liệu cũ</span> : null}</span>,
+                money(row.amount, row.currency),
+                METHOD_LABEL[row.method] ?? row.method,
+                <span key="note" className="text-xs text-gray-600">{[row.note, row.reference].filter(Boolean).join(' · ') || '—'}</span>,
+                row.actor || '—',
+                ['payment', 'room_settlement'].includes(row.kind) && !row.metadata?.voidedByPaymentId
+                  ? <Button key="void" size="sm" variant="ghost" onClick={() => onVoidRow(openLedger.order, row)}>Huỷ khoản này</Button>
+                  : row.metadata?.voidedByPaymentId ? <span key="voided" className="text-xs text-gray-400">đã huỷ</span> : null,
+              ])}
+            />
+          </div>
+        ) : null}
         <div className="pt-2">
           <h3 className="mb-3 text-base font-semibold text-gray-900">Giao dịch VietQR / đối soát</h3>
           <DataTable
@@ -612,10 +776,10 @@ function BillsTab({ bills, paymentTransactions, filter, onFilter, onReload, onPa
                 <p>{money(transaction.expectedAmount, transaction.currency)}</p>
                 {transaction.receivedAmount ? <p className="text-xs text-gray-500">Nhận: {money(transaction.receivedAmount, transaction.currency)}</p> : null}
               </div>,
-              <Badge key="status" variant={transaction.status === 'matched' || transaction.status === 'manual_confirmed' ? 'success' : transaction.status === 'amount_mismatch' ? 'warning' : 'gray'}>{paymentTransactionLabel(transaction.status)}</Badge>,
+              <Badge key="status" variant={transaction.status === 'matched' || transaction.status === 'manual_confirmed' ? 'success' : ['amount_mismatch', 'partial', 'overpaid', 'within_tolerance'].includes(transaction.status) ? 'warning' : 'gray'}>{paymentTransactionLabel(transaction.status)}</Badge>,
               <span key="content" className="text-sm text-gray-600">{transaction.transferContent || '—'}</span>,
               dateTime(transaction.updatedAt ?? transaction.createdAt),
-              transaction.status === 'pending' || transaction.status === 'amount_mismatch'
+              ['pending', 'amount_mismatch', 'partial', 'overpaid', 'within_tolerance'].includes(transaction.status)
                 ? <Button key="confirm" variant="outline" size="sm" onClick={() => onConfirmPaymentTransaction(transaction)}>Xác nhận tay</Button>
                 : <span key="done" className="text-xs text-gray-400">Đã xử lý</span>,
             ])}
@@ -642,10 +806,18 @@ function ReportsTab({ report, filter, onFilter, onReload }: {
             <Input type="date" value={filter.to} onChange={e => onFilter({ ...filter, to: e.target.value })} />
             <Button variant="outline" onClick={onReload}><RefreshCw className="h-4 w-4" /> Xem báo cáo</Button>
           </FilterBar>
-          <div className="grid gap-4 md:grid-cols-3">
+          <p className="text-xs text-gray-500">Tiền đọc từ sổ giao dịch theo ngày ghi (giờ khách sạn). Số order, VAT theo ngày tạo order.</p>
+          <div className="grid gap-4 md:grid-cols-4">
             <Metric title="Tổng order" value={report?.totalOrders ?? 0} />
-            <Metric title="Doanh thu đã thanh toán" value={money(report?.totalRevenue ?? 0)} />
-            <Metric title="Chưa thu" value={money(report?.unpaidAmount ?? 0)} tone="amber" />
+            <Metric title="Giá trị order" value={money(report?.orderValue ?? 0)} />
+            <Metric title="Thực thu (đã trừ hoàn)" value={money(report?.totalRevenue ?? 0)} />
+            <Metric title="Còn phải thu" value={money(report?.unpaidAmount ?? 0)} tone="amber" />
+            <Metric title="Đã hoàn" value={money(report?.money?.refunded ?? 0)} />
+            <Metric title="Điều chỉnh (bỏ thiếu)" value={money(report?.money?.adjustments ?? 0)} />
+            <Metric title="Đang ghi phòng" value={money(report?.roomChargeOpen ?? 0)} />
+            <Metric title="Cần hoàn (order huỷ)" value={money(report?.refundDueAmount ?? 0)} tone="amber" />
+            <Metric title="VAT" value={money(report?.vatTotal ?? 0)} />
+            <Metric title="Phí phục vụ" value={money(report?.serviceChargeTotal ?? 0)} />
           </div>
         </CardContent>
       </Card>
@@ -653,6 +825,7 @@ function ReportsTab({ report, filter, onFilter, onReload }: {
       <div className="grid gap-6 lg:grid-cols-2">
         <SummaryCard title="Theo trạng thái order" data={report?.byStatus ?? {}} label={statusLabel} />
         <SummaryCard title="Theo thanh toán" data={report?.byPaymentStatus ?? {}} label={paymentLabel} />
+        <SummaryCard title="Thực thu theo phương thức" data={Object.fromEntries(Object.entries(report?.money?.byMethod ?? {}).map(([key, value]) => [key, money(value)]))} label={key => METHOD_LABEL[key] ?? key} />
       </div>
 
       <Card>
@@ -698,7 +871,7 @@ function Metric({ title, value, tone }: { title: string; value: string | number;
   );
 }
 
-function SummaryCard({ title, data, label }: { title: string; data: Record<string, number>; label: (value: string) => string }) {
+function SummaryCard({ title, data, label }: { title: string; data: Record<string, number | string>; label: (value: string) => string }) {
   const entries = Object.entries(data);
   return (
     <Card>

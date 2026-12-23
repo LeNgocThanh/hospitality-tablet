@@ -58,7 +58,13 @@ export interface LaundryOrder {
   /** Giặt nhanh: phụ phí % trên giá thường. */
   express?: boolean;
   expressSurcharge?: string;
+  serviceChargeTotal?: string;
+  vatTotal?: string;
   total: string;
+  /** Tính từ sổ giao dịch (đợt 2b). */
+  paidTotal?: string;
+  roomChargeOpen?: string;
+  adjustmentTotal?: string;
   currency: string;
   /** Khung lấy đồ đã chọn (nhãn) và hạn trả do khách sạn tính. */
   pickupTime?: string;
@@ -107,6 +113,10 @@ export interface LaundryOrdering {
   returnTime: string;
   timeZone: string;
   pickupSlots: LaundryPickupSlot[];
+  /** Phí phục vụ/VAT (Q36). */
+  billing?: { serviceChargePercent: number; vatPercent: number; pricesIncludeVat: boolean };
+  /** Ghi vào phòng chỉ có khi thiết bị gắn phòng. */
+  roomCharge?: { available: boolean };
 }
 
 export const laundryApi = {

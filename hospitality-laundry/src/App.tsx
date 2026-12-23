@@ -71,7 +71,36 @@ const ERROR_MESSAGE: Record<string, string> = {
   LAUNDRY_PRICE_NOT_FOUND: 'Bảng giá vừa thay đổi. Vui lòng tải lại.',
   LAUNDRY_SERVICE_TYPE_INVALID: 'Bảng giá vừa thay đổi. Vui lòng tải lại.',
   LAUNDRY_ORDER_CANNOT_CANCEL: 'Bộ phận giặt là đã nhận yêu cầu, không huỷ được nữa. Vui lòng gọi lễ tân.',
+  ROOM_CHARGE_NOT_AVAILABLE: 'Thiết bị này không ghi vào phòng được. Vui lòng chọn trả khi nhận đồ.',
+  ROOM_NOT_VERIFIED: 'Thiết bị này không ghi vào phòng được. Vui lòng chọn trả khi nhận đồ.',
 };
+
+/** Trạng thái thanh toán (tính ở khách sạn từ các lần thu/hoàn). */
+const PAYMENT_LABEL: Record<string, string> = {
+  unpaid: 'Chưa thanh toán',
+  partial: 'Đã trả một phần',
+  paid: 'Đã thanh toán',
+  room_charged: 'Ghi vào phòng',
+  refund_due: 'Khách sạn sẽ hoàn tiền',
+  refunded: 'Đã hoàn tiền',
+  voided: 'Không thu',
+};
+
+/** Còn cần chuyển khoản không (đã trả đủ/ghi phòng/huỷ thì không). */
+function canPayByQr(order: LaundryOrder) {
+  return order.status !== 'cancelled' && !['paid', 'room_charged', 'refund_due', 'refunded', 'voided'].includes(order.paymentStatus ?? 'unpaid');
+}
+
+/** Ước tính phí phục vụ + VAT như backend (số chính xác do backend tính). */
+function estimateBill(net: number, billing?: LaundryOrdering['billing']) {
+  if (!billing) return { serviceCharge: 0, vat: 0, total: net };
+  const serviceCharge = Math.round((net * billing.serviceChargePercent) / 100);
+  const base = net + serviceCharge;
+  const vat = billing.vatPercent > 0
+    ? Math.round(billing.pricesIncludeVat ? (base * billing.vatPercent) / (100 + billing.vatPercent) : (base * billing.vatPercent) / 100)
+    : 0;
+  return { serviceCharge, vat, total: base + (billing.pricesIncludeVat ? 0 : vat) };
+}
 
 function errorMessage(error: any, fallback: string) {
   const code = error?.response?.data?.message;
@@ -169,6 +198,7 @@ export default function App() {
   const [lastOrderCode, setLastOrderCode] = useState('');
   const [ordering, setOrdering] = useState<LaundryOrdering | null>(null);
   const [express, setExpress] = useState(false);
+  const [chargeToRoom, setChargeToRoom] = useState(false);
   /** Rỗng = lấy đồ sớm nhất có thể. */
   const [pickupSlotStart, setPickupSlotStart] = useState('');
 
@@ -191,7 +221,9 @@ export default function App() {
   const expressOn = express && Boolean(ordering?.express.enabled);
   // Ước tính để khách xem trước; số chính xác do backend tính.
   const expressSurcharge = expressOn ? Math.round((subtotal * (ordering?.express.surchargePercent ?? 0)) / 100) : 0;
-  const total = subtotal + expressSurcharge;
+  const bill = estimateBill(subtotal + expressSurcharge, ordering?.billing);
+  const total = bill.total;
+  const roomChargeOn = chargeToRoom && Boolean(ordering?.roomCharge?.available);
 
   useEffect(() => {
     postMiniAppEvent('miniapp.ready', { appKey: APP_KEY }, { refreshActivities: false });
@@ -275,6 +307,7 @@ export default function App() {
         note,
         express: expressOn,
         pickupSlotStart: pickupSlotStart || undefined,
+        paymentPreference: roomChargeOn ? 'room_charge' : undefined,
         lines: cart.map(line => ({
           itemId: line.item.id,
           priceId: line.price.id,
@@ -286,6 +319,7 @@ export default function App() {
       setLastOrderCode(res.data.orderCode);
       setCart([]);
       setExpress(false);
+      setChargeToRoom(false);
       setPickupSlotStart('');
       setCartOpen(false);
       upsertHistory(res.data);
@@ -501,6 +535,9 @@ export default function App() {
           totalQuantity={totalQuantity}
           ordering={ordering}
           express={expressOn}
+          bill={bill}
+          chargeToRoom={roomChargeOn}
+          onChargeToRoomChange={setChargeToRoom}
           pickupSlotStart={pickupSlotStart}
           onExpressChange={setExpress}
           onPickupSlotChange={setPickupSlotStart}
@@ -584,6 +621,9 @@ function CartSheet({
   totalQuantity,
   ordering,
   express,
+  bill,
+  chargeToRoom,
+  onChargeToRoomChange,
   pickupSlotStart,
   onExpressChange,
   onPickupSlotChange,
@@ -608,6 +648,9 @@ function CartSheet({
   totalQuantity: number;
   ordering: LaundryOrdering | null;
   express: boolean;
+  bill: { serviceCharge: number; vat: number; total: number };
+  chargeToRoom: boolean;
+  onChargeToRoomChange: (value: boolean) => void;
   pickupSlotStart: string;
   onExpressChange: (value: boolean) => void;
   onPickupSlotChange: (value: string) => void;
@@ -712,16 +755,30 @@ function CartSheet({
                   </span>
                 </label>
               )}
+              {ordering.roomCharge?.available && (
+                <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-2xl border border-indigo-200 bg-indigo-50 p-3">
+                  <input type="checkbox" className="mt-1 h-4 w-4" checked={chargeToRoom} onChange={e => onChargeToRoomChange(e.target.checked)} />
+                  <span className="text-sm">
+                    <span className="font-bold text-indigo-900">Ghi vào phòng</span>
+                    <span className="block text-indigo-800">Không trả lúc nhận đồ: khoản này được cộng vào hoá đơn phòng, thanh toán khi trả phòng.</span>
+                  </span>
+                </label>
+              )}
             </div>
           )}
         </SheetContent>
 
         <SheetFooter>
-          {expressSurcharge > 0 && (
+          {(expressSurcharge > 0 || bill.serviceCharge > 0 || (bill.vat > 0 && !ordering?.billing?.pricesIncludeVat)) && (
             <div className="mb-1 space-y-1 text-sm text-slate-500">
               <div className="flex justify-between"><span>Tiền giặt</span><span>{money(subtotal)}</span></div>
-              <div className="flex justify-between"><span>Phụ phí giặt nhanh</span><span>{money(expressSurcharge)}</span></div>
+              {expressSurcharge > 0 && <div className="flex justify-between"><span>Phụ phí giặt nhanh</span><span>{money(expressSurcharge)}</span></div>}
+              {bill.serviceCharge > 0 && <div className="flex justify-between"><span>Phí phục vụ {ordering?.billing?.serviceChargePercent}%</span><span>{money(bill.serviceCharge)}</span></div>}
+              {bill.vat > 0 && !ordering?.billing?.pricesIncludeVat && <div className="flex justify-between"><span>VAT {ordering?.billing?.vatPercent}%</span><span>{money(bill.vat)}</span></div>}
             </div>
+          )}
+          {bill.vat > 0 && ordering?.billing?.pricesIncludeVat && (
+            <p className="mb-1 text-xs text-slate-400">Giá đã gồm VAT {ordering.billing.vatPercent}% ({money(bill.vat)}).</p>
           )}
           <div className="mb-3 flex items-center justify-between">
             <span className="text-sm font-semibold text-slate-500">Tổng tạm tính</span>
@@ -783,6 +840,13 @@ function HistoryList({ orders, cancellingId, vietqrByOrderId, onCancel, onVietqr
               <span className="text-slate-500">Tổng tiền</span>
               <span className="font-semibold text-slate-900">{money(order.total, order.currency)}</span>
             </div>
+            <div className="mt-2 flex justify-between gap-3">
+              <span className="text-slate-500">Thanh toán</span>
+              <span className="font-semibold text-slate-900">
+                {PAYMENT_LABEL[order.paymentStatus ?? 'unpaid'] ?? order.paymentStatus}
+                {order.paymentStatus === 'partial' && Number(order.paidTotal ?? 0) > 0 ? ` (${money(order.paidTotal ?? 0, order.currency)})` : ''}
+              </span>
+            </div>
             {order.promisedAt && !['completed', 'cancelled', 'delivered'].includes(order.status) && (
               <div className="mt-2 flex justify-between gap-3">
                 <span className="text-slate-500">Dự kiến trả đồ</span>
@@ -802,7 +866,7 @@ function HistoryList({ orders, cancellingId, vietqrByOrderId, onCancel, onVietqr
               ))}
             </div>
           )}
-          {order.paymentStatus !== 'paid' && order.status !== 'cancelled' && (
+          {canPayByQr(order) && (
             <div className="mt-3 rounded-2xl border border-indigo-100 bg-indigo-50 p-3">
               <div className="flex items-center justify-between gap-3">
                 <div>

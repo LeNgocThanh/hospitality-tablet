@@ -1127,6 +1127,8 @@ export class NotificationsService {
     if (eventType === 'laundry_order.cancelled') return `Order giặt là đã huỷ: ${code}`;
     if (eventType === 'laundry_order.pickup_overdue') return `Quá giờ lấy đồ giặt: ${code}`;
     if (eventType === 'laundry_order.overdue') return `Quá hạn trả đồ giặt${express}: ${code}`;
+    if (eventType === 'laundry_order.payment.needs_review') return `Tiền giặt là cần tra soát: ${code}`;
+    if (eventType === 'laundry_order.payment.refund_due') return `Order giặt là đã huỷ cần hoàn tiền: ${code}`;
     if (eventType.startsWith('laundry_order.payment.')) return `Thanh toán giặt là: ${code}`;
     return `Cập nhật order giặt là: ${code}`;
   }
@@ -1173,6 +1175,8 @@ export class NotificationsService {
   private priorityForEvent(eventType: string): NotificationPriority {
     if (eventType.includes('overdue') || eventType.includes('failed') || eventType.includes('escalation')) return 'urgent';
     if (eventType.includes('submitted') || eventType.includes('cancelled')) return 'high';
+    // Tiền cần tra soát hoặc cần hoàn cho khách (đợt 2b).
+    if (eventType.endsWith('.needs_review') || eventType.endsWith('.refund_due')) return 'high';
     return 'normal';
   }
 

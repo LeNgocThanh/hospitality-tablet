@@ -197,8 +197,10 @@ export class VietqrPaymentWebhookService {
   }
 
   /**
-   * Laundry: giao dịch được ghi và phân loại như nhà hàng. Order chỉ chuyển `paid` khi đủ tiền
-   * (hoặc thiếu trong ngưỡng); thiếu/thừa thì chờ staff tra soát.
+   * Laundry (đợt 2b): tiền về luôn được ghi vào sổ đúng số thực nhận, như nhà hàng (Q28).
+   * - đủ → `paid`; lệch trong tolerance → ghi điều chỉnh phần thiếu, `paid`;
+   * - thiếu → `partial`; thừa → order hiện tiền thừa;
+   * - order đã huỷ → vẫn ghi (tiền đã về), order thành `refund_due` và giao dịch chờ tra soát.
    */
   private async processLaundry(
     hotelId: string,
@@ -211,8 +213,22 @@ export class VietqrPaymentWebhookService {
     const order = await this.laundry.getOrderByCode(hotelId, reference).catch(() => null);
     if (!order) return this.recordUnmatched('laundry', hotelId, parsed, providerTransactionId, reference, 'LAUNDRY_ORDER_NOT_FOUND', log);
 
-    // Order đã trả thì mọi khoản tiền mới là tiền thừa, cần tra soát.
-    const expectedAmount = order.paymentStatus === 'paid' ? 0 : Number(order.total ?? 0);
+    const remainingNow = order.balance?.remaining ?? 0;
+    const preliminary = classifyReceivedAmount(Number(parsed.amount), remainingNow, tolerance);
+    const recorded = await this.laundry.recordPayment(hotelId, order.id, {
+      amount: parsed.amount,
+      method: 'qr',
+      reference: providerTransactionId,
+      note: parsed.content,
+      actor: `vietqr:${parsed.provider}`,
+      allowCancelled: true,
+      writeOffShortfallUpTo: preliminary === 'within_tolerance' ? tolerance : 0,
+      metadata: { provider: parsed.provider, transferContent: parsed.content, bankReference: parsed.reference, transactionDate: parsed.transactionDate },
+    });
+    if (recorded.status === 'duplicate') return log('duplicate', { reference });
+
+    // Số còn thiếu đọc trong transaction có khoá order, chính xác hơn số đọc trước đó.
+    const expectedAmount = recorded.remainingBefore ?? remainingNow;
     let transaction = await this.vietqr.findPendingForTarget(hotelId, 'laundry_order', order.id);
     if (!transaction) {
       transaction = await this.vietqr.createOrUpdatePendingTransaction({
@@ -228,21 +244,21 @@ export class VietqrPaymentWebhookService {
         allowZeroExpected: true,
       });
     }
-    const applied = await this.vietqr.applyIncomingToTransaction(transaction, { parsed, providerTransactionId, expectedAmount, tolerance });
-    if (applied.status === 'matched' || applied.status === 'within_tolerance') {
-      const paidOrder = await this.laundry.updatePaymentStatus(hotelId, order.id, 'paid', {
-        method: 'qr',
-        reference: providerTransactionId,
-        note: parsed.content,
-      }, `vietqr:${parsed.provider}`);
-      this.notifications.notifyLaundryOrderEvent({
-        eventType: 'laundry_order.payment.paid',
-        order: paidOrder,
-        status: paidOrder.status,
-        paymentStatus: 'paid',
-        actor: { source: `vietqr:${parsed.provider}` },
-      }).catch(err => this.logger.warn(`Notify failed: ${err?.message}`));
-    }
+    const applied = await this.vietqr.applyIncomingToTransaction(transaction, {
+      parsed,
+      providerTransactionId,
+      expectedAmount,
+      tolerance,
+      extraMetadata: { servicePaymentId: recorded.paymentId, writtenOff: recorded.writtenOff ?? 0, orderCancelled: order.status === 'cancelled' },
+    });
+    const fresh = await this.laundry.getOrder(hotelId, order.id);
+    this.notifications.notifyLaundryOrderEvent({
+      eventType: applied.needsReview ? 'laundry_order.payment.needs_review' : `laundry_order.payment.${fresh.paymentStatus}`,
+      order: fresh,
+      status: fresh.status,
+      paymentStatus: fresh.paymentStatus,
+      actor: { source: `vietqr:${parsed.provider}` },
+    }).catch(err => this.logger.warn(`Notify failed: ${err?.message}`));
     return log(applied.status as VietqrWebhookLogStatus, { reference, error: applied.needsReview ? applied.reviewReason : undefined });
   }
 }

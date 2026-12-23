@@ -8,7 +8,7 @@ import { cn } from '@/lib/utils';
 import {
   Hotel, BarChart3, Webhook, Clapperboard, BookOpen, MessageSquare, Settings,
   LogOut, Activity, ChevronRight, ClipboardList, Utensils, History, BookMarked, UserCog, Route, FlaskConical, Inbox, UserRound, Bell, WashingMachine, CreditCard, CarFront,
-  Wrench, Search,
+  Wrench, Search, Receipt,
 } from 'lucide-react';
 
 const NAV = [
@@ -51,6 +51,7 @@ const NAV = [
     items: [
       { href: '/restaurant', icon: Utensils, label: 'Nhà hàng', permissions: ['miniapp:food_order:read', 'miniapp:food_order:manage'] },
       { href: '/laundry', icon: WashingMachine, label: 'Giặt là', permissions: ['miniapp:laundry:read', 'miniapp:laundry:manage'] },
+      { href: '/room-charges', icon: Receipt, label: 'Khoản ghi phòng', permissions: ['billing:read'] },
       { href: '/transport', icon: CarFront, label: 'Đặt xe', permissions: ['miniapp:transport:read', 'miniapp:transport:manage'] },
       { href: '/maintenance', icon: Wrench, label: 'Bảo trì', permissions: ['miniapp:maintenance:read', 'miniapp:maintenance:manage'] },
       { href: '/lost-found', icon: Search, label: 'Lost & Found', permissions: ['miniapp:lost_found:read', 'miniapp:lost_found:manage'] },

@@ -51,8 +51,12 @@ const eventOptions = [
   'laundry_order.cancelled',
   'laundry_order.status_changed',
   'laundry_order.payment.paid',
-  'laundry_order.payment.unpaid',
+  'laundry_order.payment.partial',
+  'laundry_order.payment.room_charged',
+  'laundry_order.payment.needs_review',
+  'laundry_order.payment.refund_due',
   'laundry_order.payment.refunded',
+  'laundry_order.payment.voided',
   'laundry_order.pickup_overdue',
   'laundry_order.overdue',
 ];

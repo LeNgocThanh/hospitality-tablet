@@ -30,6 +30,17 @@ type StatusGroup = 'active' | 'ended' | 'all';
 const MAINTENANCE_STATUSES: MaintenanceTicketStatus[] = ['submitted', 'triaged', 'inspection_started', 'inspected', 'approval_required', 'approved', 'rejected', 'accepted', 'inspecting', 'repair_started', 'waiting_parts', 'fixing', 'repaired', 'verification_required', 'resolved', 'verified', 'completed', 'cancelled', 'cannot_access_room', 'duplicate', 'external_vendor_required', 'on_hold'];
 const CONVERSATION_ASSIST_PERMISSION = 'conversation:assist';
 
+
+/** Nhãn thanh toán laundry (tính từ sổ giao dịch, đợt 2b). */
+const LAUNDRY_PAYMENT_SUMMARY: Record<string, string> = {
+  unpaid: 'Chưa thanh toán',
+  partial: 'Trả một phần',
+  paid: 'Đã thanh toán',
+  room_charged: 'Ghi vào phòng',
+  refund_due: 'Cần hoàn tiền',
+  refunded: 'Đã hoàn tiền',
+  voided: 'Không thu',
+};
 @ApiTags('Staff')
 @Controller('v1/staff')
 export class StaffController {
@@ -1690,7 +1701,7 @@ export class StaffController {
       order.roomNumber ? `Phòng ${order.roomNumber}` : null,
       order.guestName,
       `${Number(order.total ?? 0).toLocaleString('vi-VN')} ${order.currency ?? 'VND'}`,
-      order.paymentStatus === 'paid' ? 'Đã thanh toán' : 'Chưa thanh toán',
+      LAUNDRY_PAYMENT_SUMMARY[order.paymentStatus] ?? 'Chưa thanh toán',
     ].filter(Boolean).join(' · ');
   }
 

@@ -372,6 +372,8 @@ export class HotelService {
       if (!laundrySla.inspected) laundryApp.sla = { ...laundrySla, inspected: (laundryDefaults?.sla as any)?.inspected };
       laundryApp.notificationRules = { ...(laundryApp.notificationRules ?? {}), events: (laundryDefaults?.notificationRules as any)?.events };
       laundryApp.eventSchema = { ...(laundryApp.eventSchema ?? {}), events: (laundryDefaults?.eventSchema as any)?.events };
+      // Đợt 2b: trạng thái thanh toán tính từ sổ.
+      laundryApp.paymentStatuses = (laundryDefaults as any)?.paymentStatuses ?? laundryApp.paymentStatuses;
       await this.miniAppCatalogRepo.save(laundryApp);
     }
     const maintenanceApp = await this.miniAppCatalogRepo.findOne({ where: { appKey: 'maintenance' } });
@@ -1883,7 +1885,8 @@ export class HotelService {
         defaultAssigneePolicy: { mode: 'department_pool', departmentKeys: ['housekeeping'] },
         terminalStatuses: ['completed', 'cancelled'],
         cancelableStatuses: ['submitted'],
-        paymentStatuses: ['unpaid', 'partially_paid', 'paid', 'refunded', 'voided'],
+        // Đợt 2b: tính từ sổ giao dịch (`summarizeLedger`).
+        paymentStatuses: ['unpaid', 'partial', 'paid', 'room_charged', 'refund_due', 'refunded', 'voided'],
         sla: {
           submitted: { responseDueMin: 5 },
           accepted: { nextStepDueMin: 30 },
@@ -1892,7 +1895,7 @@ export class HotelService {
           ready: { nextStepDueMin: 30 },
         },
         notificationRules: {
-          events: ['laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status_changed', 'laundry_order.payment.paid', 'laundry_order.pickup_overdue', 'laundry_order.overdue'],
+          events: ['laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status_changed', 'laundry_order.payment.paid', 'laundry_order.payment.partial', 'laundry_order.payment.needs_review', 'laundry_order.payment.refund_due', 'laundry_order.pickup_overdue', 'laundry_order.overdue'],
           channels: ['telegram'],
           escalation: { overdueMin: 10 },
         },
@@ -1915,7 +1918,7 @@ export class HotelService {
           optional: ['roomNumber', 'displayLabel'],
         },
         eventSchema: {
-          events: ['miniapp.ready', 'miniapp.error', 'laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status.updated', 'laundry_order.payment.updated', 'laundry_order.completed', 'laundry_order.pickup_overdue', 'laundry_order.overdue'],
+          events: ['miniapp.ready', 'miniapp.error', 'laundry_order.submitted', 'laundry_order.cancelled', 'laundry_order.status.updated', 'laundry_order.payment.paid', 'laundry_order.payment.partial', 'laundry_order.payment.room_charged', 'laundry_order.payment.refund_due', 'laundry_order.payment.refunded', 'laundry_order.payment.needs_review', 'laundry_order.completed', 'laundry_order.pickup_overdue', 'laundry_order.overdue'],
         },
         inboxMapping: {
           source: 'laundry_orders',

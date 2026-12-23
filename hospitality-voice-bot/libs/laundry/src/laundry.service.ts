@@ -1,6 +1,22 @@
-import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { EntityManager, In, Repository } from 'typeorm';
+import {
+  BillingSnapshot,
+  computeBill,
+  DEFAULT_BILLING_TIMEZONE,
+  HotelBillingPolicy,
+  ledgerHasMoney,
+  LedgerSummary,
+  resolveServiceBilling,
+  roundMoney,
+  ServiceLedgerService,
+  ServicePayment,
+  ServicePaymentMethod,
+  summarizeLedger,
+  summarizeLedgerRows,
+  zonedRange,
+} from '@app/billing';
 import {
   LAUNDRY_ORDER_STATUS_SEQUENCE,
   LAUNDRY_ORDERABLE_SERVICE_TYPES,
@@ -8,7 +24,7 @@ import {
   LaundryCategory,
   LaundryItem,
   LaundryOrder,
-  LaundryPaymentMethod,
+  LaundryPaymentPreference,
   LaundryPaymentStatus,
   LaundryOrderLine,
   LaundryOrderStatus,
@@ -62,9 +78,50 @@ export type CreateLaundryOrderOptions = {
   /** Khung giờ lấy đồ đã kiểm hợp lệ (Q34); không có thì lấy đồ sớm nhất có thể. */
   pickupSlot?: LaundryPickupSlot | null;
   settings?: LaundryOrderingSettings;
+  /** Phí/thuế laundry (Q36); không có thì dùng mặc định laundry (VAT 8% đã gồm trong giá). */
+  billing?: BillingSnapshot;
+  /** Khách chọn ghi vào phòng; chỉ nhận khi phòng đã xác thực. */
+  paymentPreference?: LaundryPaymentPreference;
   timeZone?: string;
   now?: Date;
 };
+
+const LEDGER_TARGET = 'laundry_order' as const;
+
+export type RecordLaundryPaymentInput = {
+  /** Không có thì thu đúng số còn thiếu. */
+  amount?: string | number;
+  method: ServicePaymentMethod;
+  reference?: string;
+  note?: string;
+  actor?: string;
+  /** Tiền đã về tài khoản (webhook): vẫn ghi dù đơn đã huỷ (đơn thành `refund_due`). */
+  allowCancelled?: boolean;
+  /** Thu tay: không cho thu quá số còn thiếu. */
+  rejectOverBalance?: boolean;
+  /** Thiếu ≤ mức này thì ghi điều chỉnh phần thiếu (tolerance VietQR). */
+  writeOffShortfallUpTo?: number;
+  metadata?: Record<string, any>;
+};
+
+/** Giới hạn duyệt: `null` = được làm mọi mức (quản lý); số = mức tối đa không cần quản lý. */
+export type ApprovalLimit = number | null;
+
+function assertWithinApproval(amount: number, limit: ApprovalLimit | undefined) {
+  if (limit === null || limit === undefined) return;
+  if (amount > limit + 0.005) throw new ForbiddenException('REFUND_NEEDS_MANAGER_APPROVAL');
+}
+
+function requireReason(reason?: string) {
+  const trimmed = reason?.trim();
+  if (!trimmed) throw new BadRequestException('REFUND_REASON_REQUIRED');
+  return trimmed;
+}
+
+/** Dòng sổ trả cho khách: bỏ người làm và metadata nội bộ. */
+function guestPaymentView(row: ServicePayment) {
+  return { id: row.id, kind: row.kind, amount: row.amount, currency: row.currency, method: row.method, createdAt: row.createdAt };
+}
 
 /** Chỉ đi tiến (được nhảy bước); huỷ được từ trạng thái chưa kết thúc. */
 export function canTransitionLaundryStatus(from: LaundryOrderStatus, to: LaundryOrderStatus) {
@@ -97,6 +154,7 @@ export class LaundryService implements OnModuleInit {
     @InjectRepository(LaundryOrder) private readonly orderRepo: Repository<LaundryOrder>,
     @InjectRepository(LaundryOrderLine) private readonly lineRepo: Repository<LaundryOrderLine>,
     @InjectRepository(LaundryStatusLog) private readonly logRepo: Repository<LaundryStatusLog>,
+    private readonly ledger: ServiceLedgerService,
   ) {}
 
   /**
@@ -116,6 +174,65 @@ export class LaundryService implements OnModuleInit {
     } catch (err: any) {
       this.logger.warn(`Không chuyển được giá giặt nhanh cũ: ${err?.message}`);
     }
+    try {
+      const migrated = await this.migrateLegacyPaymentFlags();
+      if (migrated) this.logger.log(`Đã tạo dòng sổ chuyển đổi cho ${migrated} order giặt là cũ (cờ paid/refunded).`);
+    } catch (err: any) {
+      this.logger.warn(`Không chuyển được thanh toán laundry cũ sang sổ: ${err?.message}`);
+    }
+  }
+
+  /**
+   * Đợt 2b (điểm 5): order cũ chỉ có cờ `paid`/`refunded` thì tạo dòng sổ bằng đúng tổng tiền,
+   * ngày ghi = lúc trả (để báo cáo không hụt). Chỉ làm với order chưa có dòng sổ nào, nên chạy lại không trùng.
+   */
+  async migrateLegacyPaymentFlags(limit = 500) {
+    const candidates = await this.orderRepo.createQueryBuilder('order')
+      .where('order.paymentStatus IN (:...statuses)', { statuses: ['paid', 'refunded'] })
+      .andWhere('order.paidTotal = 0')
+      .andWhere(`(order.metadata ->> 'ledgerMigratedAt') IS NULL`)
+      .orderBy('order.createdAt', 'ASC')
+      .limit(limit)
+      .getMany();
+    let migrated = 0;
+    for (const candidate of candidates) {
+      const done = await this.orderRepo.manager.transaction(async manager => {
+        const orderRepo = manager.getRepository(LaundryOrder);
+        const order = await orderRepo.findOne({ where: { id: candidate.id, hotelId: candidate.hotelId }, lock: { mode: 'pessimistic_write' } });
+        if (!order || order.metadata?.ledgerMigratedAt) return false;
+        const existing = await this.ledger.listForTarget(order.hotelId, LEDGER_TARGET, order.id, manager);
+        const at = new Date().toISOString();
+        if (existing.length) {
+          order.metadata = { ...(order.metadata ?? {}), ledgerMigratedAt: at };
+          await orderRepo.save(order);
+          return false;
+        }
+        const total = Number(order.total ?? 0);
+        const paidAt = order.paidAt ?? order.updatedAt ?? order.createdAt;
+        const base = {
+          hotelId: order.hotelId,
+          targetType: LEDGER_TARGET,
+          targetId: order.id,
+          targetCode: order.orderCode,
+          roomNumber: order.roomNumber,
+          currency: order.currency,
+          actor: 'migration',
+          metadata: { migratedFrom: 'payment_status_flag', legacyPaymentStatus: order.paymentStatus, legacyMethod: order.paymentMethod },
+        };
+        if (total > 0) {
+          const method: ServicePaymentMethod = order.paymentMethod && ['cash', 'bank_transfer', 'card', 'qr'].includes(order.paymentMethod) ? order.paymentMethod as ServicePaymentMethod : 'other';
+          await this.ledger.record(manager, { ...base, kind: 'payment', amount: total, method, reference: order.paymentReference ? `legacy:${order.paymentReference}` : undefined, createdAt: paidAt, note: 'Chuyển từ cờ thanh toán cũ' });
+          if (order.paymentStatus === 'refunded') {
+            await this.ledger.record(manager, { ...base, kind: 'refund', amount: -total, method, createdAt: order.updatedAt ?? paidAt, note: 'Chuyển từ cờ thanh toán cũ (đã hoàn)' });
+          }
+        }
+        order.metadata = { ...(order.metadata ?? {}), ledgerMigratedAt: at };
+        await this.applyLedgerState(manager, order, { silent: true });
+        return true;
+      });
+      if (done) migrated += 1;
+    }
+    return migrated;
   }
 
   listCategories(hotelId: string) {
@@ -247,6 +364,12 @@ export class LaundryService implements OnModuleInit {
     const currency = builtLines[0].price.currency || 'VND';
     const subtotal = builtLines.reduce((sum, line) => sum + line.lineTotal, 0);
     const expressSurcharge = express ? expressSurchargeAmount(subtotal, settings.express.surchargePercent, currency) : 0;
+    // Q36: phí phục vụ + VAT tính bằng bộ tính chung, trên (tiền món + phụ phí giặt nhanh).
+    const billingSnapshot = options.billing ?? resolveServiceBilling({}, 'laundry');
+    const bill = computeBill({ subtotal: subtotal + expressSurcharge, discountTotal: 0, snapshot: billingSnapshot, currency });
+    // Ghi vào phòng chỉ khi số phòng đã xác thực (key/tablet gắn phòng).
+    const roomVerified = data.metadata?.roomVerified === true && Boolean(data.roomNumber);
+    if (options.paymentPreference === 'room_charge' && !roomVerified) throw new BadRequestException('ROOM_NOT_VERIFIED');
     const pickupStart = options.pickupSlot ? new Date(options.pickupSlot.start) : now;
     const pickupEnd = options.pickupSlot
       ? new Date(options.pickupSlot.end)
@@ -276,7 +399,11 @@ export class LaundryService implements OnModuleInit {
         subtotal: subtotal.toFixed(2),
         express,
         expressSurcharge: expressSurcharge.toFixed(2),
-        total: (subtotal + expressSurcharge).toFixed(2),
+        serviceChargeTotal: bill.serviceChargeTotal.toFixed(2),
+        vatTotal: bill.vatTotal.toFixed(2),
+        roundingTotal: bill.roundingTotal.toFixed(2),
+        billingSnapshot,
+        total: bill.total.toFixed(2),
         pickupWindowStart: pickupStart,
         pickupWindowEnd: pickupEnd,
         promisedAt,
@@ -284,7 +411,8 @@ export class LaundryService implements OnModuleInit {
         paymentStatus: 'unpaid',
         metadata: {
           ...(data.metadata ?? {}),
-          snapshotVersion: 2,
+          snapshotVersion: 3,
+          paymentPreference: options.paymentPreference ?? 'pay_on_delivery',
           expressSurchargePercent: express ? settings.express.surchargePercent : undefined,
           pickupSlotSelected: Boolean(options.pickupSlot),
           itemCount: builtLines.reduce((sum, line) => sum + line.quantity, 0),
@@ -337,11 +465,13 @@ export class LaundryService implements OnModuleInit {
   async getOrder(hotelId: string, id: string) {
     const order = await this.orderRepo.findOne({ where: { id, hotelId } });
     if (!order) throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
-    const [lines, logs] = await Promise.all([
+    const [lines, logs, payments] = await Promise.all([
       this.lineRepo.find({ where: { hotelId, orderId: id }, order: { createdAt: 'ASC' } }),
       this.logRepo.find({ where: { hotelId, orderId: id }, order: { createdAt: 'DESC' } }),
+      this.ledger.listForTarget(hotelId, LEDGER_TARGET, id),
     ]);
-    return { ...order, lines, logs };
+    const balance = summarizeLedger({ total: order.total, cancelled: order.status === 'cancelled', currency: order.currency, rows: payments });
+    return { ...order, lines, logs, payments, balance };
   }
 
   async getOrderByCode(hotelId: string, orderCode: string) {
@@ -362,7 +492,7 @@ export class LaundryService implements OnModuleInit {
   async getGuestOrder(hotelId: string, id: string, actor: LaundryGuestActor = {}) {
     const order = await this.getOrder(hotelId, id);
     if (!canGuestAccessLaundryOrder(order, actor)) throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
-    return { ...order, guestPhone: maskPhone(order.guestPhone) };
+    return { ...order, guestPhone: maskPhone(order.guestPhone), payments: order.payments.map(guestPaymentView) };
   }
 
   async listRecentOrdersForSource(hotelId: string, query: { sourceApiKeyId?: string; sessionId?: string; endedSinceDays?: number } = {}) {
@@ -398,54 +528,256 @@ export class LaundryService implements OnModuleInit {
     return result.order;
   }
 
-  listOrders(hotelId: string, query: { status?: LaundryOrderStatus; from?: string; to?: string } = {}) {
+  /** `from`/`to` dạng `YYYY-MM-DD` hiểu theo ngày của khách sạn (C5). */
+  listOrders(hotelId: string, query: { status?: LaundryOrderStatus; from?: string; to?: string; timeZone?: string } = {}) {
+    const range = zonedRange(query.from, query.to, query.timeZone || DEFAULT_BILLING_TIMEZONE);
     const qb = this.orderRepo.createQueryBuilder('order').where('order.hotelId = :hotelId', { hotelId });
     if (query.status) qb.andWhere('order.status = :status', { status: query.status });
-    if (query.from) qb.andWhere('order.createdAt >= :from', { from: new Date(query.from) });
-    if (query.to) qb.andWhere('order.createdAt <= :to', { to: new Date(query.to) });
+    if (range.from) qb.andWhere('order.createdAt >= :from', { from: range.from });
+    if (range.to) qb.andWhere('order.createdAt <= :to', { to: range.to });
     return qb.orderBy('order.createdAt', 'DESC').getMany();
   }
 
-  async listBills(hotelId: string, query: { paymentStatus?: LaundryPaymentStatus; from?: string; to?: string } = {}) {
+  async listBills(hotelId: string, query: { paymentStatus?: LaundryPaymentStatus; from?: string; to?: string; timeZone?: string } = {}) {
+    const range = zonedRange(query.from, query.to, query.timeZone || DEFAULT_BILLING_TIMEZONE);
     const qb = this.orderRepo.createQueryBuilder('order').where('order.hotelId = :hotelId', { hotelId });
     if (query.paymentStatus) qb.andWhere('order.paymentStatus = :paymentStatus', { paymentStatus: query.paymentStatus });
-    if (query.from) qb.andWhere('order.createdAt >= :from', { from: new Date(query.from) });
-    if (query.to) qb.andWhere('order.createdAt <= :to', { to: new Date(query.to) });
+    if (range.from) qb.andWhere('order.createdAt >= :from', { from: range.from });
+    if (range.to) qb.andWhere('order.createdAt <= :to', { to: range.to });
     return qb.orderBy('order.createdAt', 'DESC').getMany();
   }
 
-  async updatePaymentStatus(
-    hotelId: string,
-    id: string,
-    paymentStatus: LaundryPaymentStatus,
-    data: { method?: LaundryPaymentMethod; reference?: string; note?: string } = {},
-    actor?: string,
-  ) {
+  // ─── Thu tiền qua sổ giao dịch (đợt 2b) ────────────────────────────────────
+
+  /** Khoá dòng order, đọc sổ của order trong cùng transaction. */
+  private withLockedOrder<T>(hotelId: string, id: string, fn: (manager: EntityManager, order: LaundryOrder, rows: ServicePayment[]) => Promise<T>) {
+    return this.orderRepo.manager.transaction(async manager => {
+      const order = await manager.getRepository(LaundryOrder).findOne({ where: { id, hotelId }, lock: { mode: 'pessimistic_write' } });
+      if (!order) throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
+      const rows = await this.ledger.listForTarget(hotelId, LEDGER_TARGET, id, manager);
+      return fn(manager, order, rows);
+    });
+  }
+
+  private summarize(order: LaundryOrder, rows: Array<Pick<ServicePayment, 'kind' | 'amount'>>): LedgerSummary {
+    return summarizeLedger({ total: order.total, cancelled: order.status === 'cancelled', currency: order.currency, rows });
+  }
+
+  /** Tính lại số dư từ sổ, lưu vào order và ghi log khi trạng thái thanh toán đổi. */
+  private async applyLedgerState(manager: EntityManager, order: LaundryOrder, options: { actor?: string; note?: string; last?: ServicePayment; silent?: boolean } = {}) {
+    const rows = await this.ledger.listForTarget(order.hotelId, LEDGER_TARGET, order.id, manager);
+    const summary = this.summarize(order, rows);
+    const previous = order.paymentStatus ?? 'unpaid';
+    order.paymentStatus = summary.status;
+    order.paidTotal = summary.paidTotal.toFixed(2);
+    order.roomChargeOpen = summary.roomChargeOpen.toFixed(2);
+    order.adjustmentTotal = summary.adjustmentTotal.toFixed(2);
+    if (summary.status === 'paid' || summary.status === 'room_charged') order.paidAt = order.paidAt ?? options.last?.createdAt ?? new Date();
+    else if (['unpaid', 'refunded', 'voided'].includes(summary.status)) order.paidAt = null as any;
+    if (options.last) {
+      order.paymentMethod = options.last.method === 'room' ? 'room' : options.last.method;
+      order.paymentReference = options.last.reference ?? order.paymentReference;
+    }
+    await manager.getRepository(LaundryOrder).save(order);
+    if (!options.silent && previous !== summary.status) {
+      await manager.getRepository(LaundryStatusLog).save(manager.getRepository(LaundryStatusLog).create({
+        hotelId: order.hotelId,
+        orderId: order.id,
+        fromStatus: `payment.${previous}`,
+        toStatus: `payment.${summary.status}`,
+        actor: options.actor,
+        note: options.note,
+        metadata: { paymentId: options.last?.id, kind: options.last?.kind, amount: options.last?.amount, method: options.last?.method },
+      }));
+    }
+    return { summary, previousPaymentStatus: previous };
+  }
+
+  private rowBase(order: LaundryOrder) {
+    return { hotelId: order.hotelId, targetType: LEDGER_TARGET, targetId: order.id, targetCode: order.orderCode, roomNumber: order.roomNumber, currency: order.currency };
+  }
+
+  async getPaymentSummary(hotelId: string, id: string) {
     const order = await this.orderRepo.findOne({ where: { id, hotelId } });
     if (!order) throw new NotFoundException('LAUNDRY_ORDER_NOT_FOUND');
-    const previous = order.paymentStatus ?? 'unpaid';
-    order.paymentStatus = paymentStatus;
-    order.paymentMethod = data.method ?? order.paymentMethod;
-    order.paymentReference = data.reference ?? order.paymentReference;
-    order.paidAt = paymentStatus === 'paid' ? new Date() : order.paidAt;
-    order.metadata = {
-      ...(order.metadata ?? {}),
-      lastPaymentStatus: paymentStatus,
-      lastPaymentStatusAt: new Date().toISOString(),
-      lastPaymentStatusActor: actor,
-      lastPaymentStatusNote: data.note,
-    };
-    const saved = await this.orderRepo.save(order);
-    await this.logRepo.save(this.logRepo.create({
-      hotelId,
-      orderId: id,
-      fromStatus: `payment.${previous}`,
-      toStatus: `payment.${paymentStatus}`,
-      actor,
-      note: data.note,
-      metadata: { paymentMethod: data.method, paymentReference: data.reference },
-    }));
-    return this.getOrder(hotelId, saved.id);
+    const rows = await this.ledger.listForTarget(hotelId, LEDGER_TARGET, id);
+    return this.summarize(order, rows);
+  }
+
+  findPaymentByQrReference(hotelId: string, reference: string) {
+    return this.ledger.findQrReference(hotelId, reference);
+  }
+
+  /**
+   * Ghi một khoản thu đúng số thực nhận (Q28): thiếu → `partial`, thừa → hiện tiền thừa.
+   * Mã giao dịch QR trùng trả `duplicate`.
+   */
+  async recordPayment(hotelId: string, id: string, input: RecordLaundryPaymentInput) {
+    const reference = input.reference?.trim() || undefined;
+    try {
+      const result = await this.withLockedOrder(hotelId, id, async (manager, order, rows) => {
+        if (input.method === 'qr' && reference) {
+          const existing = await this.ledger.findQrReference(hotelId, reference, manager);
+          if (existing) return { status: 'duplicate' as const, paymentId: existing.id };
+        }
+        if (order.status === 'cancelled' && !input.allowCancelled) throw new BadRequestException('LAUNDRY_ORDER_CANCELLED');
+        if ((input.method as string) === 'room') throw new BadRequestException('PAYMENT_METHOD_INVALID');
+        const before = this.summarize(order, rows);
+        const amount = roundMoney(Number(input.amount ?? before.remaining), order.currency);
+        if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
+        if (input.rejectOverBalance && amount > before.remaining + 0.005) throw new BadRequestException('PAYMENT_EXCEEDS_BALANCE');
+        const payment = await this.ledger.record(manager, {
+          ...this.rowBase(order),
+          kind: 'payment',
+          amount,
+          method: input.method,
+          reference,
+          note: input.note,
+          actor: input.actor,
+          metadata: input.metadata,
+        });
+        const shortfall = roundMoney(before.remaining - amount, order.currency);
+        const writeOffLimit = Math.max(0, Number(input.writeOffShortfallUpTo ?? 0));
+        let writtenOff = 0;
+        if (order.status !== 'cancelled' && shortfall > 0 && writeOffLimit > 0 && shortfall <= writeOffLimit + 0.005) {
+          writtenOff = shortfall;
+          await this.ledger.record(manager, {
+            ...this.rowBase(order),
+            kind: 'adjustment',
+            amount: shortfall,
+            method: 'other',
+            note: 'Bỏ qua phần thiếu trong ngưỡng tolerance',
+            actor: input.actor,
+            metadata: { reason: 'tolerance_write_off', paymentId: payment.id },
+          });
+        }
+        const { summary } = await this.applyLedgerState(manager, order, { actor: input.actor, note: input.note, last: payment });
+        return { status: 'recorded' as const, paymentId: payment.id, remainingBefore: before.remaining, writtenOff, summary };
+      });
+      return result;
+    } catch (error: any) {
+      // Hai request ghi cùng một giao dịch QR đồng thời: unique index chặn bản thứ hai.
+      if (isUniqueViolation(error) && input.method === 'qr') return { status: 'duplicate' as const };
+      throw error;
+    }
+  }
+
+  /** Bỏ phần còn thiếu (staff chấp nhận khách trả thiếu): ghi dòng điều chỉnh, bắt buộc lý do. */
+  async writeOffShortfall(hotelId: string, id: string, input: { amount?: number; reason?: string; actor?: string; approvalLimit?: ApprovalLimit; metadata?: Record<string, any> }) {
+    const reason = requireReason(input.reason);
+    await this.withLockedOrder(hotelId, id, async (manager, order, rows) => {
+      const before = this.summarize(order, rows);
+      const amount = roundMoney(Math.min(before.remaining, Number(input.amount ?? before.remaining)), order.currency);
+      if (!(amount > 0)) throw new BadRequestException('NOTHING_TO_WRITE_OFF');
+      assertWithinApproval(amount, input.approvalLimit);
+      const row = await this.ledger.record(manager, {
+        ...this.rowBase(order), kind: 'adjustment', amount, method: 'other', note: reason, actor: input.actor,
+        metadata: { reason: 'shortfall_accepted', ...(input.metadata ?? {}) },
+      });
+      await this.applyLedgerState(manager, order, { actor: input.actor, note: reason, last: row });
+    });
+    return this.getOrder(hotelId, id);
+  }
+
+  /**
+   * Hoàn tiền (ghi dòng âm, không sửa dòng cũ). Hệ thống chỉ ghi nhận: lễ tân hoàn ngoài hệ thống.
+   * - `voidPaymentId`: huỷ đúng một khoản thu nhập nhầm (mỗi khoản chỉ huỷ một lần);
+   * - không có: hoàn `amount` (mặc định toàn bộ tiền đã thu), không quá số đã thu.
+   */
+  async refundPayment(hotelId: string, id: string, input: { amount?: string | number; voidPaymentId?: string; method?: ServicePaymentMethod; reason?: string; actor?: string; approvalLimit?: ApprovalLimit }) {
+    const reason = requireReason(input.reason);
+    await this.withLockedOrder(hotelId, id, async (manager, order, rows) => {
+      const before = this.summarize(order, rows);
+      let amount: number;
+      let method: ServicePaymentMethod = input.method ?? 'cash';
+      let original: ServicePayment | undefined;
+      if (input.voidPaymentId) {
+        original = rows.find(row => row.id === input.voidPaymentId);
+        if (!original || !['payment', 'room_settlement'].includes(original.kind)) throw new NotFoundException('LAUNDRY_PAYMENT_NOT_FOUND');
+        if (original.metadata?.voidedByPaymentId) throw new BadRequestException('LAUNDRY_PAYMENT_ALREADY_VOIDED');
+        amount = Number(original.amount);
+        method = original.method;
+      } else {
+        amount = roundMoney(Number(input.amount ?? before.paidTotal), order.currency);
+      }
+      if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('INVALID_PAYMENT_AMOUNT');
+      if (method === 'room') throw new BadRequestException('PAYMENT_METHOD_INVALID');
+      if (amount > before.paidTotal + 0.005) throw new BadRequestException('REFUND_EXCEEDS_PAID');
+      assertWithinApproval(amount, input.approvalLimit);
+      const refund = await this.ledger.record(manager, {
+        ...this.rowBase(order),
+        kind: 'refund',
+        amount: -amount,
+        method,
+        reference: original ? `void:${original.id}` : undefined,
+        note: reason,
+        actor: input.actor,
+        metadata: { reason, voidOfPaymentId: original?.id },
+      });
+      if (original) await this.ledger.markMetadata(manager, original, { voidedByPaymentId: refund.id });
+      await this.applyLedgerState(manager, order, { actor: input.actor, note: reason, last: refund });
+    });
+    return this.getOrder(hotelId, id);
+  }
+
+  /**
+   * Ghi số còn thiếu vào phòng, thu lúc checkout (Q35).
+   * Chỉ khi phòng đã xác thực (key gắn phòng) hoặc staff xác nhận khách ở phòng này; không vượt hạn mức phòng.
+   */
+  async chargeToRoom(hotelId: string, id: string, input: { policy: HotelBillingPolicy; verifyRoom?: boolean; note?: string; actor?: string }) {
+    if (!input.policy.roomCharge.enabled) throw new BadRequestException('ROOM_CHARGE_DISABLED');
+    await this.withLockedOrder(hotelId, id, async (manager, order, rows) => {
+      if (order.status === 'cancelled') throw new BadRequestException('LAUNDRY_ORDER_CANCELLED');
+      if (!order.roomNumber) throw new BadRequestException('ROOM_CHARGE_NO_ROOM');
+      const verified = order.metadata?.roomVerified === true;
+      if (!verified && !input.verifyRoom) throw new BadRequestException('ROOM_NOT_VERIFIED');
+      const before = this.summarize(order, rows);
+      const amount = before.remaining;
+      if (!(amount > 0)) throw new BadRequestException('NOTHING_TO_CHARGE');
+      const limit = input.policy.roomCharge.limitPerRoom;
+      if (limit > 0) {
+        const open = await this.ledger.openRoomChargeTotal(hotelId, order.roomNumber, manager);
+        if (open + amount > limit + 0.005) throw new BadRequestException('ROOM_CHARGE_LIMIT_EXCEEDED');
+      }
+      if (!verified) {
+        order.metadata = { ...(order.metadata ?? {}), roomVerified: true, roomVerifiedBy: input.actor, roomVerifiedAt: new Date().toISOString() };
+      }
+      const row = await this.ledger.record(manager, {
+        ...this.rowBase(order), kind: 'room_charge', amount, method: 'room', note: input.note, actor: input.actor,
+        metadata: { roomVerifiedBy: verified ? 'source_key' : input.actor },
+      });
+      await this.applyLedgerState(manager, order, { actor: input.actor, note: input.note, last: row });
+    });
+    return this.getOrder(hotelId, id);
+  }
+
+  /** Huỷ khoản ghi phòng còn mở (bắt buộc lý do). */
+  async voidRoomCharge(hotelId: string, id: string, input: { reason?: string; actor?: string; approvalLimit?: ApprovalLimit }) {
+    const reason = requireReason(input.reason);
+    await this.withLockedOrder(hotelId, id, async (manager, order, rows) => {
+      const open = this.summarize(order, rows).roomChargeOpen;
+      if (!(open > 0)) throw new BadRequestException('NO_OPEN_ROOM_CHARGE');
+      assertWithinApproval(open, input.approvalLimit);
+      const row = await this.ledger.record(manager, { ...this.rowBase(order), kind: 'room_charge_void', amount: -open, method: 'room', note: reason, actor: input.actor, metadata: { reason } });
+      await this.applyLedgerState(manager, order, { actor: input.actor, note: reason, last: row });
+    });
+    return this.getOrder(hotelId, id);
+  }
+
+  /** Lễ tân thu khoản ghi phòng còn mở của order (lúc checkout). */
+  async settleRoomCharge(hotelId: string, id: string, input: { method: ServicePaymentMethod; reference?: string; note?: string; actor?: string }) {
+    if (input.method === 'room') throw new BadRequestException('PAYMENT_METHOD_INVALID');
+    return this.withLockedOrder(hotelId, id, async (manager, order, rows) => {
+      const open = this.summarize(order, rows).roomChargeOpen;
+      if (!(open > 0)) return { settled: 0, orderId: id };
+      const row = await this.ledger.record(manager, {
+        ...this.rowBase(order),
+        roomNumber: rows.find(r => r.kind === 'room_charge')?.roomNumber ?? order.roomNumber,
+        kind: 'room_settlement', amount: open, method: input.method, reference: input.reference?.trim() || undefined, note: input.note, actor: input.actor,
+      });
+      await this.applyLedgerState(manager, order, { actor: input.actor, note: input.note, last: row });
+      return { settled: open, orderId: id };
+    });
   }
 
   async listStaffOrdersInbox(hotelId: string, query: { statusGroup?: 'active' | 'ended' | 'all'; limit?: number } = {}) {
@@ -471,8 +803,20 @@ export class LaundryService implements OnModuleInit {
     }));
   }
 
-  async getReport(hotelId: string, from?: string, to?: string) {
-    const orders = await this.listOrders(hotelId, { from, to });
+  /**
+   * Báo cáo (C5, đợt 2b):
+   * - số order, trạng thái, món, VAT/phí phục vụ: theo order tạo trong khoảng;
+   * - tiền: đọc từ sổ theo ngày ghi (thu, hoàn, điều chỉnh, ghi phòng), giờ khách sạn;
+   * - còn phải thu: số còn thiếu của order (chưa huỷ) tạo trong khoảng; đang ghi phòng: toàn khách sạn hiện tại.
+   */
+  async getReport(hotelId: string, from?: string, to?: string, timeZone?: string) {
+    const tz = timeZone || DEFAULT_BILLING_TIMEZONE;
+    const range = zonedRange(from, to, tz);
+    const [orders, ledgerRows, openRoomCharges] = await Promise.all([
+      this.listOrders(hotelId, { from, to, timeZone: tz }),
+      this.ledger.listInRange(hotelId, { targetType: LEDGER_TARGET, from: range.from, to: range.to }),
+      this.ledger.listOpenRoomCharges(hotelId),
+    ]);
     const orderIds = orders.map(order => order.id);
     const lines = orderIds.length
       ? await this.lineRepo.find({ where: { hotelId, orderId: In(orderIds) } })
@@ -486,9 +830,6 @@ export class LaundryService implements OnModuleInit {
       acc[status] = (acc[status] ?? 0) + 1;
       return acc;
     }, {});
-    const totalRevenue = orders
-      .filter(order => order.paymentStatus === 'paid' && !['cancelled'].includes(order.status))
-      .reduce((sum, order) => sum + Number(order.total ?? 0), 0);
     const itemSalesMap = new Map<string, { itemId: string; name: any; quantity: number; revenue: number }>();
     for (const line of lines) {
       const key = line.itemId;
@@ -502,12 +843,21 @@ export class LaundryService implements OnModuleInit {
       current.revenue += Number(line.lineTotal ?? 0);
       itemSalesMap.set(key, current);
     }
+    const active = orders.filter(order => order.status !== 'cancelled');
+    const money = summarizeLedgerRows(ledgerRows);
+    const sum = (list: LaundryOrder[], pick: (order: LaundryOrder) => number) => roundMoney(list.reduce((acc, order) => acc + pick(order), 0));
     return {
+      timeZone: tz,
       totalOrders: orders.length,
-      totalRevenue,
-      unpaidAmount: orders
-        .filter(order => order.paymentStatus !== 'paid' && !['cancelled'].includes(order.status))
-        .reduce((sum, order) => sum + Number(order.total ?? 0), 0),
+      /** Tiền thật thu trong khoảng, trừ hoàn (từ sổ). */
+      totalRevenue: money.netCollected,
+      money,
+      orderValue: sum(active, order => Number(order.total ?? 0)),
+      vatTotal: sum(active, order => Number(order.vatTotal ?? 0)),
+      serviceChargeTotal: sum(active, order => Number(order.serviceChargeTotal ?? 0)),
+      unpaidAmount: sum(active, order => Math.max(0, Number(order.total ?? 0) - Number(order.paidTotal ?? 0) - Number(order.roomChargeOpen ?? 0) - Number(order.adjustmentTotal ?? 0))),
+      refundDueAmount: sum(orders.filter(order => order.paymentStatus === 'refund_due'), order => Number(order.paidTotal ?? 0) + Number(order.roomChargeOpen ?? 0)),
+      roomChargeOpen: roundMoney(openRoomCharges.filter(row => row.targetType === LEDGER_TARGET).reduce((acc, row) => acc + row.amount, 0)),
       byStatus,
       byPaymentStatus,
       itemSales: Array.from(itemSalesMap.values()).sort((a, b) => b.quantity - a.quantity),
@@ -543,7 +893,11 @@ export class LaundryService implements OnModuleInit {
       }
       if (input.onlyFrom && !input.onlyFrom.includes(previous)) throw new BadRequestException('LAUNDRY_ORDER_CANNOT_CANCEL');
       if (!canTransitionLaundryStatus(previous, status)) throw new BadRequestException('LAUNDRY_STATUS_TRANSITION_INVALID');
-      if (status === 'cancelled' && order.paymentStatus === 'paid') throw new BadRequestException('LAUNDRY_ORDER_HAS_PAYMENT');
+      // Còn tiền của khách hoặc khoản ghi phòng: phải hoàn/huỷ ghi phòng trước (đợt 2b, đọc từ sổ).
+      if (status === 'cancelled') {
+        const rows = await this.ledger.listForTarget(hotelId, LEDGER_TARGET, id, manager);
+        if (ledgerHasMoney(this.summarize(order, rows))) throw new BadRequestException('LAUNDRY_ORDER_HAS_PAYMENT');
+      }
       order.status = status;
       order.metadata = {
         ...(order.metadata ?? {}),
@@ -555,6 +909,8 @@ export class LaundryService implements OnModuleInit {
       };
       await orderRepo.save(order);
       await logRepo.save(logRepo.create({ hotelId, orderId: id, fromStatus: previous, toStatus: status, actor: input.actor, note: input.note }));
+      // Huỷ đơn chưa thu → `voided`.
+      if (status === 'cancelled') await this.applyLedgerState(manager, order, { actor: input.actor, silent: true });
       return { changed: true, previousStatus: previous };
     });
     return { ...result, order: await this.getOrder(hotelId, id) };

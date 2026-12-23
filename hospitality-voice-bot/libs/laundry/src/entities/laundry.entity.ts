@@ -1,4 +1,5 @@
 import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
+import type { BillingSnapshot, LedgerPaymentStatus } from '@app/billing';
 
 /**
  * Trạng thái order giặt là, theo thứ tự đi tiến (đợt 2a):
@@ -13,8 +14,13 @@ export const LAUNDRY_TERMINAL_STATUSES: LaundryOrderStatus[] = ['completed', 'ca
  */
 export type LaundryServiceType = 'wash' | 'dry_clean' | 'iron' | 'wash_iron' | 'express';
 export const LAUNDRY_ORDERABLE_SERVICE_TYPES: LaundryServiceType[] = ['wash', 'dry_clean', 'iron', 'wash_iron'];
-export type LaundryPaymentStatus = 'unpaid' | 'paid' | 'refunded' | 'voided';
-export type LaundryPaymentMethod = 'cash' | 'bank_transfer' | 'card' | 'qr' | 'room_charge' | 'other';
+/** Tính từ sổ giao dịch (đợt 2b), xem `summarizeLedger`. */
+export type LaundryPaymentStatus = LedgerPaymentStatus;
+export const LAUNDRY_PAYMENT_STATUSES: LaundryPaymentStatus[] = ['unpaid', 'partial', 'paid', 'room_charged', 'refund_due', 'refunded', 'voided'];
+/** Phương thức của lần thu gần nhất (hiển thị). Chi tiết từng lần thu nằm trong `service_payments`. */
+export type LaundryPaymentMethod = 'cash' | 'bank_transfer' | 'card' | 'qr' | 'room' | 'room_charge' | 'other';
+/** Khách chọn lúc đặt: trả khi nhận đồ hoặc ghi vào phòng (chỉ khi phòng đã xác thực). */
+export type LaundryPaymentPreference = 'pay_on_delivery' | 'room_charge';
 
 @Entity('laundry_categories')
 export class LaundryCategory {
@@ -181,8 +187,33 @@ export class LaundryOrder {
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   expressSurcharge: string;
 
+  /** Phí phục vụ/VAT/làm tròn tính bằng bộ tính chung (đợt 2b), chụp lúc tạo order. */
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  serviceChargeTotal: string;
+
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  vatTotal: string;
+
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  roundingTotal: string;
+
+  @Column({ type: 'jsonb', nullable: true })
+  billingSnapshot?: BillingSnapshot | null;
+
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   total: string;
+
+  /** Số tính lại từ sổ sau mỗi lần ghi (đợt 2b): tiền thật đã thu (trừ hoàn). */
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  paidTotal: string;
+
+  /** Khoản ghi phòng còn chờ thu lúc checkout. */
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  roomChargeOpen: string;
+
+  /** Điều chỉnh giảm số phải trả (bỏ phần thiếu, bồi thường…). */
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  adjustmentTotal: string;
 
   /** Khung giờ lấy đồ khách chọn (Q34). Không chọn thì bắt đầu = lúc đặt. */
   @Column({ type: 'timestamptz', nullable: true })

@@ -1187,6 +1187,97 @@ export default function HotelDetailPage() {
                   </label>
                 </div>
                 <FieldHint text="Giặt thường: đồ lấy trước giờ chốt được trả trong ngày vào giờ trả, sau giờ chốt trả ngày hôm sau; giặt khô cộng thêm số ngày ở trên. Giặt nhanh: trả sau số giờ cấu hình kể từ cuối khung lấy đồ. Phụ phí và hạn trả được chụp vào order lúc khách đặt." />
+                <div className="space-y-3 rounded-lg border border-indigo-100 bg-white/70 p-3">
+                  <Label>Phí phục vụ &amp; VAT của giặt là</Label>
+                  <div className="grid grid-cols-2 gap-3">
+                    {([
+                      ['serviceChargePercent', 'Phí phục vụ (%)', '0'],
+                      ['vatPercent', 'VAT (%)', '8'],
+                      ['roundingUnit', 'Làm tròn tổng tới (VND)', 'trống = không làm tròn'],
+                    ] as const).map(([key, label, placeholder]) => (
+                      <div key={key} className="space-y-1.5">
+                        <Label>{label}</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          value={settings.laundry?.billing?.[key] ?? ''}
+                          onChange={e => setSettings(s => ({
+                            ...s,
+                            laundry: {
+                              ...(s.laundry ?? {}),
+                              billing: { ...(s.laundry?.billing ?? {}), [key]: e.target.value === '' ? undefined : Number(e.target.value) },
+                            },
+                          }))}
+                          placeholder={placeholder}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  {([
+                    ['pricesIncludeVat', 'Giá giặt đã gồm VAT', true],
+                    ['vatOnServiceCharge', 'Tính VAT trên cả phí phục vụ', true],
+                  ] as const).map(([key, label, fallback]) => (
+                    <label key={key} className="flex items-center gap-2 text-sm text-gray-700">
+                      <input
+                        type="checkbox"
+                        checked={settings.laundry?.billing?.[key] ?? fallback}
+                        onChange={e => setSettings(s => ({
+                          ...s,
+                          laundry: { ...(s.laundry ?? {}), billing: { ...(s.laundry?.billing ?? {}), [key]: e.target.checked } },
+                        }))}
+                      />
+                      {label}
+                    </label>
+                  ))}
+                  <FieldHint text="Mặc định: VAT 8% đã gồm trong giá, không phí phục vụ (tổng khách trả không đổi, chỉ tách VAT). Tính trên tiền món + phụ phí giặt nhanh, chụp vào order lúc khách đặt." />
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 space-y-4">
+                <div>
+                  <p className="text-sm font-medium text-gray-900">Thu tiền dịch vụ: ghi vào phòng và hoàn tiền</p>
+                  <p className="text-xs text-gray-500">Áp dụng cho các dịch vụ dùng sổ giao dịch chung (hiện là giặt là).</p>
+                </div>
+                <label className="flex items-center gap-2 text-sm text-gray-700">
+                  <input
+                    type="checkbox"
+                    checked={settings.billing?.roomCharge?.enabled ?? true}
+                    onChange={e => setSettings(s => ({
+                      ...s,
+                      billing: { ...(s.billing ?? {}), roomCharge: { ...(s.billing?.roomCharge ?? {}), enabled: e.target.checked } },
+                    }))}
+                  />
+                  Cho ghi vào phòng (thu lúc checkout)
+                </label>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label>Hạn mức ghi phòng mỗi phòng (VND)</Label>
+                    <Input
+                      type="number"
+                      min={0}
+                      value={settings.billing?.roomCharge?.limitPerRoom ?? ''}
+                      onChange={e => setSettings(s => ({
+                        ...s,
+                        billing: { ...(s.billing ?? {}), roomCharge: { ...(s.billing?.roomCharge ?? {}), limitPerRoom: e.target.value === '' ? undefined : Number(e.target.value) } },
+                      }))}
+                      placeholder="5000000; 0 = không giới hạn"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Hoàn/điều chỉnh trên mức này cần quản lý (VND)</Label>
+                    <Input
+                      type="number"
+                      min={0}
+                      value={settings.billing?.refundApprovalThreshold ?? ''}
+                      onChange={e => setSettings(s => ({
+                        ...s,
+                        billing: { ...(s.billing ?? {}), refundApprovalThreshold: e.target.value === '' ? undefined : Number(e.target.value) },
+                      }))}
+                      placeholder="500000"
+                    />
+                  </div>
+                </div>
+                <FieldHint text="Chỉ ghi vào phòng khi số phòng đã xác thực (đặt từ tablet/key gắn phòng, hoặc staff xác nhận). Hạn mức tính tổng các khoản đang mở của phòng. Vượt ngưỡng hoàn tiền thì chỉ người có quyền billing:refund:approve (quản trị khách sạn) làm được." />
               </div>
 
               <div className="rounded-xl border border-cyan-200 bg-cyan-50/60 p-4 space-y-4">

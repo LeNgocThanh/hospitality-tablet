@@ -49,7 +49,8 @@ function setup(options: { prices?: any[]; failCodesOnce?: boolean } = {}) {
   const priceRepo = { findBy: jest.fn(async () => prices) };
   const lineRepo = { find: jest.fn(async () => saved.line) };
   const logRepo = { find: jest.fn(async () => saved.log) };
-  const service = new LaundryService({} as any, itemRepo as any, priceRepo as any, orderRepo as any, lineRepo as any, logRepo as any);
+  const ledger = { listForTarget: jest.fn(async () => []) };
+  const service = new LaundryService({} as any, itemRepo as any, priceRepo as any, orderRepo as any, lineRepo as any, logRepo as any, ledger as any);
   return { service, saved, manager, orderRepo };
 }
 
@@ -205,7 +206,7 @@ describe('Luật chuyển trạng thái (B2)', () => {
     expect(canTransitionLaundryStatus('cancelled', 'submitted')).toBe(false);
   });
 
-  function transitionSetup(order: Record<string, any>) {
+  function transitionSetup(order: Record<string, any>, ledgerRows: any[] = []) {
     const stored: Record<string, any> = { id: 'order-1', hotelId: 'hotel-a', metadata: {}, ...order };
     const logs: any[] = [];
     const lockedFind = jest.fn(async (_query: any) => stored);
@@ -218,7 +219,8 @@ describe('Luật chuyển trạng thái (B2)', () => {
     };
     const orderRepo = { manager, findOne: jest.fn(async () => stored) };
     const repo = { find: jest.fn(async () => []) };
-    const service = new LaundryService({} as any, {} as any, {} as any, orderRepo as any, repo as any, repo as any);
+    const ledger = { listForTarget: jest.fn(async () => ledgerRows) };
+    const service = new LaundryService({} as any, {} as any, {} as any, orderRepo as any, repo as any, repo as any, ledger as any);
     return { service, stored, logs, lockedFind };
   }
 
@@ -234,8 +236,11 @@ describe('Luật chuyển trạng thái (B2)', () => {
   it('chặn lùi bước và huỷ order đã thu tiền', async () => {
     const back = transitionSetup({ status: 'processing' });
     await expect(back.service.transitionOrderStatus('hotel-a', 'order-1', 'accepted')).rejects.toThrow('LAUNDRY_STATUS_TRANSITION_INVALID');
-    const paid = transitionSetup({ status: 'accepted', paymentStatus: 'paid' });
+    // Đợt 2b: "đã thu tiền" đọc từ sổ, không đọc cờ.
+    const paid = transitionSetup({ status: 'accepted', total: '50000', paymentStatus: 'unpaid' }, [{ kind: 'payment', amount: '20000' }]);
     await expect(paid.service.transitionOrderStatus('hotel-a', 'order-1', 'cancelled')).rejects.toThrow('LAUNDRY_ORDER_HAS_PAYMENT');
+    const roomCharged = transitionSetup({ status: 'accepted', total: '50000' }, [{ kind: 'room_charge', amount: '50000' }]);
+    await expect(roomCharged.service.transitionOrderStatus('hotel-a', 'order-1', 'cancelled')).rejects.toThrow('LAUNDRY_ORDER_HAS_PAYMENT');
   });
 
   it('giữ nguyên trạng thái: không đổi nhưng vẫn lưu ghi chú', async () => {
@@ -249,5 +254,33 @@ describe('Luật chuyển trạng thái (B2)', () => {
     const { service } = transitionSetup({ status: 'accepted' });
     await expect(service.transitionOrderStatus('hotel-a', 'order-1', 'cancelled', { onlyFrom: ['submitted'] }))
       .rejects.toThrow('LAUNDRY_ORDER_CANNOT_CANCEL');
+  });
+});
+
+describe('Thuế/phí và lựa chọn ghi phòng khi tạo order (đợt 2b)', () => {
+  it('mặc định VAT 8% đã gồm trong giá: tổng không đổi, tách VAT, chụp cấu hình', async () => {
+    const { service, saved } = setup();
+    await service.createOrder('hotel-a', { lines: [{ itemId: ITEM_ID, quantity: 3 }] });
+    expect(saved.order[0]).toMatchObject({ total: '150000.00', vatTotal: '11111.00', serviceChargeTotal: '0.00' });
+    expect(saved.order[0].billingSnapshot).toMatchObject({ vatPercent: 8, pricesIncludeVat: true });
+  });
+
+  it('giá chưa gồm VAT + phí phục vụ 5%: tính trên tiền món + phụ phí giặt nhanh', async () => {
+    const { service, saved } = setup();
+    await service.createOrder('hotel-a', { lines: [{ itemId: ITEM_ID, quantity: 2 }] }, {
+      express: true,
+      billing: { serviceChargePercent: 5, vatPercent: 8, pricesIncludeVat: false, vatOnServiceCharge: true, roundingUnit: 0 },
+    });
+    // net 150000, phí 7500, VAT 8% × 157500 = 12600 → 170100
+    expect(saved.order[0]).toMatchObject({ subtotal: '100000.00', expressSurcharge: '50000.00', serviceChargeTotal: '7500.00', vatTotal: '12600.00', total: '170100.00' });
+  });
+
+  it('chọn ghi vào phòng khi phòng chưa xác thực thì chặn', async () => {
+    const { service } = setup();
+    await expect(service.createOrder('hotel-a', { roomNumber: '101', lines: [{ itemId: ITEM_ID }] }, { paymentPreference: 'room_charge' }))
+      .rejects.toThrow('ROOM_NOT_VERIFIED');
+    const ok = setup();
+    await ok.service.createOrder('hotel-a', { roomNumber: '101', metadata: { roomVerified: true }, lines: [{ itemId: ITEM_ID }] }, { paymentPreference: 'room_charge' });
+    expect(ok.saved.order[0].metadata.paymentPreference).toBe('room_charge');
   });
 });

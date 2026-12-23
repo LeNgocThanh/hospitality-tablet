@@ -50,6 +50,10 @@ export const PLATFORM_ADMIN_PERMISSIONS = [
   'miniapp:laundry:status:update',
   'miniapp:laundry:payment:update',
   'miniapp:laundry:manage',
+  // Đợt 2b: sổ giao dịch dịch vụ, khoản ghi phòng, duyệt hoàn tiền vượt ngưỡng.
+  'billing:read',
+  'billing:room_charge:settle',
+  'billing:refund:approve',
   'miniapp:maintenance:read',
   'miniapp:maintenance:create',
   'miniapp:maintenance:status:update',

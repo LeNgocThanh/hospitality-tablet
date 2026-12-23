@@ -83,6 +83,8 @@ import { AdminController } from './admin/admin.controller';
 import { ScenarioController } from './admin/scenario.controller';
 import { RestaurantAdminController } from './admin/restaurant-admin.controller';
 import { LaundryAdminController } from './admin/laundry-admin.controller';
+import { RoomChargesAdminController } from './admin/room-charges-admin.controller';
+import { BillingModule, ServicePayment } from '@app/billing';
 import { TransportAdminController } from './admin/transport-admin.controller';
 import { MaintenanceAdminController } from './admin/maintenance-admin.controller';
 import { LostFoundAdminController } from './admin/lost-found-admin.controller';
@@ -130,7 +132,7 @@ import { BotQualityService } from './bot-quality/bot-quality.service';
         entities:    [
           Hotel, ApiKey, LiveApiRuleEntity, ServiceRegistry, ServiceCatalog, StatusCatalog, DepartmentCatalog, MiniAppCatalog, HotelDepartment, ServiceSubmission, ServiceSubmissionEvent,
           Conversation, ConversationSession, ConversationSurvey, Webhook, WebhookDelivery, Scenario, ScenarioVersion,
-          FoodCategory, FoodItem, FoodMenu, FoodMenuEntry, RestaurantTable, FoodOrder, FoodOrderItem, FoodOrderStatusLog, FoodPromotionRule, DiningSession, DiningPayment, DiningSessionEvent,
+          FoodCategory, FoodItem, FoodMenu, FoodMenuEntry, RestaurantTable, FoodOrder, FoodOrderItem, FoodOrderStatusLog, FoodPromotionRule, DiningSession, DiningPayment, DiningSessionEvent, ServicePayment,
           LaundryCategory, LaundryItem, LaundryPrice, LaundryOrder, LaundryOrderLine, LaundryStatusLog,
           TransportPartner, TransportRequest, TransportRequestEvent,
           MaintenanceCategory, MaintenanceTicket, MaintenanceTicketEvent, MaintenanceKnowledgeCase, MaintenanceKnowledgePublication,
@@ -151,11 +153,11 @@ import { BotQualityService } from './bot-quality/bot-quality.service';
     ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: 60 }]),
     MulterModule.register({ storage: undefined }),
     SttModule, TtsModule, LlmModule, RagModule,
-    SessionModule, HotelModule, AnalyticsModule, WebhookModule, ScenarioModule, RestaurantModule, LaundryModule, TransportModule, MaintenanceModule, LostFoundModule, ExpenseModule, VietqrModule, SignageModule,
+    SessionModule, HotelModule, AnalyticsModule, WebhookModule, ScenarioModule, RestaurantModule, BillingModule, LaundryModule, TransportModule, MaintenanceModule, LostFoundModule, ExpenseModule, VietqrModule, SignageModule,
     TypeOrmModule.forFeature([StaffAvailabilitySetting, StaffAvailabilityOverride, StaffAvailabilityEvent, StaffAttendanceRecord, HotelUserMembership, IdentityUser, ServiceSubmission, FoodOrder, LaundryOrder, TransportRequest, MaintenanceTicket, BotTestCase]),
     AuthModule, IdentityModule, NotificationsModule,
   ],
-  controllers: [VoiceChatController, AdminController, ScenarioController, RestaurantAdminController, LaundryAdminController, TransportAdminController, MaintenanceAdminController, LostFoundAdminController, ExpenseAdminController, RestaurantController, LaundryController, VietqrWebhookController, SignageController, SignageAdminController, TransportController, MaintenanceController, LostFoundController, StaffController, StaffQuickReportController, MonitorController],
+  controllers: [VoiceChatController, AdminController, ScenarioController, RestaurantAdminController, LaundryAdminController, RoomChargesAdminController, TransportAdminController, MaintenanceAdminController, LostFoundAdminController, ExpenseAdminController, RestaurantController, LaundryController, VietqrWebhookController, SignageController, SignageAdminController, TransportController, MaintenanceController, LostFoundController, StaffController, StaffQuickReportController, MonitorController],
   providers: [
     OrchestratorService,
     LifecycleService,

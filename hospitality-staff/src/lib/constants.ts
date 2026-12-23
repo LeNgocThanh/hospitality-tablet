@@ -11,6 +11,17 @@ export const LAUNDRY_STATUS_LABEL: Record<string, string> = {
   completed: 'Hoàn tất',
   cancelled: 'Đã hủy',
 };
+/** Trạng thái thanh toán (giặt là tính từ sổ giao dịch; nhà hàng dùng `partially_paid`). */
+export const PAYMENT_STATUS_LABEL: Record<string, string> = {
+  unpaid: 'Chưa thanh toán',
+  partial: 'Trả một phần',
+  partially_paid: 'Trả một phần',
+  paid: 'Đã thanh toán',
+  room_charged: 'Ghi vào phòng',
+  refund_due: 'Cần hoàn tiền',
+  refunded: 'Đã hoàn tiền',
+  voided: 'Không thu',
+};
 export const TRANSPORT_STATUSES = ['submitted', 'checking', 'quote_pending', 'quoted', 'quote_rejected', 'guest_confirmed', 'partner_confirmed', 'scheduled', 'in_progress', 'completed', 'cancelled', 'no_show'];
 export const MAINTENANCE_STATUSES = ['submitted', 'triaged', 'inspection_started', 'inspected', 'approval_required', 'approved', 'rejected', 'accepted', 'inspecting', 'repair_started', 'waiting_parts', 'fixing', 'repaired', 'verification_required', 'resolved', 'verified', 'completed', 'cancelled', 'cannot_access_room', 'duplicate', 'external_vendor_required', 'on_hold'];
 export const MAINTENANCE_STAGES = ['triage', 'inspection', 'approval', 'repair', 'parts', 'verification', 'completion', 'general'];
